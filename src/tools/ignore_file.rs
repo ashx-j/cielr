@@ -295,6 +295,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::limits::PROJECT_FILE_MAX_BYTES;
     use crate::tools::test_support::{Numbers, Scratch};
 
     const CONFIGS: &str = "CIELR_TEST_GIT_CONFIGS";
@@ -396,10 +397,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_has_rules_only_when_it_is_a_regular_one() {
+    fn a_file_has_rules_only_when_it_is_a_regular_one_that_is_not_too_large() {
         let scratch = Scratch::new();
         let file = scratch.path("rules");
         let has_rules = |file: &Path| !IgnoreFile::read(&scratch.0, file).is_empty();
+        for (size, expected) in [
+            (PROJECT_FILE_MAX_BYTES, true),
+            (PROJECT_FILE_MAX_BYTES + 1, false),
+        ] {
+            fs::write(&file, &"a\n".repeat(size).as_bytes()[..size]).unwrap();
+            assert_eq!(has_rules(&file), expected, "{size}");
+        }
         fs::write(&file, "a").unwrap();
         assert!(!has_rules(&scratch.0));
         #[cfg(unix)]

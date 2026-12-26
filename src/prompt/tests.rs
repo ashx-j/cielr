@@ -446,6 +446,28 @@ fn a_head_that_is_a_pipe_or_has_no_end_is_unknown() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_worktree_leads_only_to_a_drive() {
+    let tmp = TempDir::new();
+    tmp.write("main/HEAD", "ref: refs/heads/topic");
+    let main = tmp.0.join("main");
+    let (drive, rest) = main.to_str().unwrap().split_at(2);
+    let share = format!("{}$", &drive[..1]);
+    for (start, expected) in [
+        (drive.to_owned(), Head::Branch("topic".into())),
+        // As git in WSL writes it.
+        (String::new(), Head::Branch("topic".into())),
+        (format!(r"\??\UNC\localhost\{share}"), Head::Unknown),
+        (format!(r"\\localhost\{share}"), Head::Unknown),
+        (format!(r"\\?\UNC\localhost\{share}"), Head::Unknown),
+        (format!(r"\\.\{drive}"), Head::Unknown),
+    ] {
+        tmp.write("wt/.git", &format!("gitdir: {start}{rest}"));
+        assert_eq!(git_head(&tmp.0.join("wt")), Some(expected), "{start}");
+    }
+}
+
 #[test]
 fn outside_a_repository_the_environment_says_so() {
     let tmp = TempDir::new();

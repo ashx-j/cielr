@@ -20,7 +20,7 @@ use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
 use super::open::{self, Kind, Purpose};
 use crate::limits::{WALK_OPEN_FOLDERS, WALK_PATH_MAX};
-use crate::project::read_file;
+use crate::project::{may_follow, read_file};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -321,7 +321,8 @@ fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
 }
 
 /// The folder that all worktrees of the repository with `git`, its `.git`, share. In a worktree
-/// `.git` is a file that names the worktree's own folder, and that one names the shared one.
+/// `.git` is a file that names the worktree's own folder, and that one names the shared one. `None`
+/// when `may_follow` refuses 1 of the 2.
 fn shared_git_folder(git: &Path) -> Option<PathBuf> {
     if !git.is_file() {
         return Some(git.to_owned());
@@ -330,12 +331,17 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         let line = read_file(file)?.lines().next()?.ok()?;
         (!line.is_empty()).then_some(line)
     };
+    let folder = git.parent()?;
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
+    if !may_follow(&own, folder) {
+        return None;
+    }
     let shared = first_line(&own.join("commondir"))?;
-    Some(match shared.starts_with('.') {
+    let shared = match shared.starts_with('.') {
         true => own.join(shared),
         false => shared.into(),
-    })
+    };
+    may_follow(&shared, folder).then_some(shared)
 }
 
 #[cfg(test)]
@@ -582,6 +588,35 @@ mod tests {
                 walk.map(|entry| entry.name).collect::<Vec<_>>()
             });
             assert!(names.contains(&"a".into()), "{folder}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worktree_leads_only_to_a_drive() {
+        let scratch = Scratch::new();
+        let git = scratch.path(".git");
+        let own = scratch.path("own");
+        fs::create_dir(&own).unwrap();
+        let path = own.to_str().unwrap();
+        let (drive, rest) = path.split_at(2);
+        let share = format!("localhost\\{}$", &drive[..1]);
+        for (start, expected) in [
+            (drive.to_owned(), true),
+            (format!(r"\\?\{drive}"), true),
+            (format!(r"\\{share}"), false),
+            (format!("//{share}"), false),
+            (format!(r"\\?\UNC\{share}"), false),
+            (format!(r"\\.\{drive}"), false),
+            (format!(r"\??\{drive}"), false),
+            (format!(r"\??\UNC\{share}"), false),
+        ] {
+            for (of_git, of_own) in [(&*start, drive), (drive, &*start)] {
+                write_file(&git, format!("gitdir: {of_git}{rest}"));
+                write_file(&own.join("commondir"), format!("{of_own}{rest}"));
+                let found = shared_git_folder(&git).is_some();
+                assert_eq!(found, expected, "{of_git} {of_own}");
+            }
         }
     }
 }
