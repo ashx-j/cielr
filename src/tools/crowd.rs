@@ -1,5 +1,6 @@
 //! A trial: the rest of a walk on several threads, with its results in the order of the walk.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
@@ -20,8 +21,8 @@ enum Piece<F> {
 }
 
 struct State<F> {
-    /// The next one last.
-    parts: Vec<(Part, usize)>,
+    /// By their place in the output. The first one is next.
+    parts: BTreeMap<Vec<u32>, (Part, usize)>,
     done: Vec<Option<Vec<Piece<F>>>>,
 }
 
@@ -46,7 +47,9 @@ pub fn search<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync>(
         walk: walk.empty(),
         visit,
         state: Mutex::new(State {
-            parts: parts.into_iter().zip(0..count).rev().collect(),
+            parts: (parts.into_iter().enumerate())
+                .map(|(at, part)| (vec![at as u32], (part, at)))
+                .collect(),
             done: (0..count).map(|_| None).collect(),
         }),
         changed: Condvar::new(),
@@ -58,10 +61,10 @@ pub fn search<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync>(
                 let mut buffer = Vec::new();
                 let mut state = crowd.state.lock().unwrap();
                 while !crowd.stop.load(Relaxed) {
-                    match state.parts.pop() {
-                        Some((part, id)) => {
+                    match state.parts.pop_first() {
+                        Some((place, (part, id))) => {
                             drop(state);
-                            crowd.run(part, id, &mut buffer);
+                            crowd.run(place, part, id, &mut buffer);
                             state = crowd.state.lock().unwrap();
                         }
                         None => state = crowd.changed.wait(state).unwrap(),
@@ -86,7 +89,7 @@ pub fn search<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync>(
 }
 
 impl<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync> Crowd<'_, F, V> {
-    fn run(&self, part: Part, id: usize, buffer: &mut Vec<u8>) {
+    fn run(&self, place: Vec<u32>, part: Part, id: usize, buffer: &mut Vec<u8>) {
         let mut walk = self.walk.walk(part);
         let (mut pieces, mut folders) = (Vec::new(), Vec::new());
         while let Some(entry) = walk.next_entry() {
@@ -109,8 +112,10 @@ impl<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync> Crowd<'_, F, V> {
         }
         state.done[id] = Some(pieces);
         state.done.extend(folders.iter().map(|_| None));
-        let ids = first..state.done.len();
-        state.parts.extend(folders.into_iter().zip(ids).rev());
+        for (at, part) in folders.into_iter().enumerate() {
+            let place = [&place[..], &[at as u32]].concat();
+            state.parts.insert(place, (part, first + at));
+        }
         drop(state);
         self.changed.notify_all();
     }
@@ -121,10 +126,10 @@ impl<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync> Crowd<'_, F, V> {
             if let Some(pieces) = state.done[id].take() {
                 break pieces;
             }
-            match state.parts.pop() {
-                Some((part, id)) => {
+            match state.parts.pop_first() {
+                Some((place, (part, id))) => {
                     drop(state);
-                    self.run(part, id, buffer);
+                    self.run(place, part, id, buffer);
                     state = self.state.lock().unwrap();
                 }
                 None => state = self.changed.wait(state).unwrap(),
