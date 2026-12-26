@@ -272,6 +272,7 @@ The models come from the route's status cache. On the routes other than `claude`
   - A background command ends without its output.
   - A compaction comes as `completed`, with its summary.
   - Of an answer that broke off ("A broken answer") nothing comes, because the log holds only the one after it.
+  - Of an answer that the user stopped nothing comes, because the log does not hold it. The model does not get it either.
   - There is no `usage_update` and no `notice`.
   - The log of an older cielR does not say how a call ended. Such a call gets its output in an update without a `status`, and no diff, todo list or plan. Such a log also does not say what the user typed, so a message comes as the client sent it, without what cielR leaves out for the Auto reviewer ("What the user typed").
 
