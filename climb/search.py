@@ -1,7 +1,8 @@
 """The scene `search` of lab.py: `ls`, `find` and `grep` in a folder like a real project.
 
 It has a `.git`, GitHub's `.gitignore` for Node, a few nested ones, a `~/.gitconfig` and the user's own excludes, things to skip, and
-some text beyond ASCII. Each kind of call goes out alone in its answer, in turns, and `read` is a call that searches nothing. `ms` is the
+some text beyond ASCII. Next to it is a larger folder, `../large`, whose ignore file has 20 rules that say nothing about a name, for
+`find_rules` and `grep_lines`. Each kind of call goes out alone in its answer, in turns, and `read` is a call that searches nothing. `ms` is the
 time from the end of the answer to the next request, `cpu` that of the whole round, `first` the time of a process's first search, and the
 memory is that after 1 `ls` and after the first round of every kind. `gone` counts, over all rounds, results that differ from the first round's."""
 import shutil, statistics as st, time
@@ -20,6 +21,8 @@ KINDS = {
     "grep_words": ("grep", {"pattern": r"\w+Error\("}),
     "grep_digits": ("grep", {"pattern": r"\d+\.\d+\.\d+"}),
     "grep_start": ("grep", {"pattern": r"^\s*(async )?function\s+\w+", "ignoreCase": True}),
+    "find_rules": ("find", {"pattern": "*.zz", "path": "../large"}),
+    "grep_lines": ("grep", {"pattern": r"^\s*\w+\(\w*\)zz$", "path": "../large"}),
     "grep_glob": ("grep", {"pattern": r"let \w+_1\d* = zz", "glob": "*.{ts,tsx}"}),
 }
 
@@ -39,6 +42,10 @@ def project(l, rules, files=300, folders=40):
     for part in range(5):
         here = work / f"packages/part_{part}"; put(here / ".gitignore", INNER); put(here / "package.json", "{}\n"); put(here / "keep.log", "kept\n"); put(here / "npm-debug.log.1", "skipped\n"); put(here / ".env.local", "A=1\n")
         for i in range(10): put(here / f"dist/{i}.js", l.code(2000)); put(work / f"node_modules/dep_{part}/{i}.js", l.code(2000))
+
+    large = l.dir / "large"; put(large / ".git/HEAD", "ref: refs/heads/main\n"); put(large / ".gitignore", "".join(f"apps/app-{i}/build/*\n" for i in range(20)))
+    texts = [l.code(6000) for _ in range(20)]
+    for i in range(2000): put(large / f"apps/app-{i % 20}/part_{i % 100}/{i}.ts", texts[i % 20])
 
 def search(l, rules, rounds=12, starts=8):
     project(l, rules); firsts, ones, call = [], [], lambda k: {"call": KINDS[k][0], "args": KINDS[k][1]}
