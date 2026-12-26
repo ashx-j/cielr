@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::open::{self, Made};
 use super::{FileDiff, MayChange, Private, ToolContext, ToolOutput, resolve, text_output};
+use crate::approvals::path_text;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -63,16 +64,13 @@ pub(super) fn undo(
 /// Whether the system goes another way to `path` than straight to `real`, where it leads: through a link
 /// or a `..`, or to what can only be a folder, as `~/a.txt/`.
 fn is_roundabout(path: &Path, real: &Path) -> bool {
-    let named = path.as_os_str().as_encoded_bytes();
     match cfg!(windows) {
-        // `real` starts with `\\?\` there.
+        // The case of a letter changes nothing there, and the path of a file in `~` can have a `/`.
         true => {
-            path.ancestors().any(Path::is_symlink)
-                || path.components().any(|part| part == Component::ParentDir)
-                || named.ends_with(b"/")
-                || named.ends_with(br"\")
+            let named = path_text(path).replace('/', r"\");
+            !named.eq_ignore_ascii_case(&path_text(real))
         }
-        false => named != real.as_os_str().as_encoded_bytes(),
+        false => path.as_os_str().as_encoded_bytes() != real.as_os_str().as_encoded_bytes(),
     }
 }
 
