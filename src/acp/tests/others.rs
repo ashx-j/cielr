@@ -148,3 +148,39 @@ fn a_clients_stdio_and_http_servers_are_like_the_users_own() {
         acp.end().await;
     });
 }
+
+#[test]
+fn a_tool_call_names_its_tool_and_line_and_no_unknown_window_is_shown_but_to_ciel() {
+    for (client, details) in [("zed", true), ("t3-code", false)] {
+        let scratch = Scratch::new();
+        scratch.write("work/a.txt", "1\n2\n3\n");
+        let mut cache = status_cache();
+        cache["models"][0]["contextWindow"] = Value::Null;
+        scratch.write("home/status/chatgpt.json", &cache.to_string());
+        run(LIMIT, async {
+            let read = json!({"name": "read", "arguments": {"path": "a.txt", "offset": 2}});
+            let replies = vec![calls_reply(0, json!([read])), text_reply("Done.")];
+            let server = FakeServer::start(replies).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = client;
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "Read it.")]).await;
+            let lines = acp.lines_until(|line| line["id"] == 2).await;
+            acp.end().await;
+            let updates = |kind: &str| {
+                let updates = lines.iter().map(|line| &line["params"]["update"]);
+                let updates = updates.filter(|update| update["sessionUpdate"] == kind);
+                updates.cloned().collect::<Vec<_>>()
+            };
+            let call = &updates("tool_call")[0];
+            let shown = (call["name"].as_str(), call["locations"][0]["line"].as_u64());
+            let expected = if details {
+                (Some("read"), Some(2))
+            } else {
+                (None, None)
+            };
+            assert_eq!(shown, expected);
+            assert_eq!(updates("usage_update").is_empty(), details);
+        });
+    }
+}

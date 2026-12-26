@@ -570,7 +570,10 @@ fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
         auth_methods: sign_in.into_iter().collect(),
         agent_info: Implementation {
             name: NAME.to_owned(),
-            title: DISPLAY_NAME.to_owned(),
+            title: match ciel {
+                true => DISPLAY_NAME.to_owned(),
+                false => format!("{DISPLAY_NAME} ({})", route.label()),
+            },
             version: identity::VERSION.to_owned(),
         },
         meta: CielrMeta {

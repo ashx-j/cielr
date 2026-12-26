@@ -117,6 +117,16 @@ impl Mode {
         }
     }
 
+    /// What a client other than Ciel shows next to the name.
+    pub fn description(self) -> &'static str {
+        match self {
+            Mode::Ask => "Asks before commands, file changes and MCP tools",
+            Mode::Auto => "A reviewer decides, and asks you about what it does not approve",
+            Mode::Full => "Runs every tool without asking",
+            Mode::Plan => "Changes no files, asks before commands, and proposes a plan",
+        }
+    }
+
     pub fn parse(id: &str) -> Option<Mode> {
         Mode::ALL.into_iter().find(|mode| mode.id() == id)
     }

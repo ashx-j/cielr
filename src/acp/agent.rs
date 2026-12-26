@@ -205,6 +205,9 @@ pub enum ConfigKind {
 pub struct ConfigValue {
     pub value: String,
     pub name: String,
+    /// Of a mode, and not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// The answer to `session/prompt` that ended without an error.
@@ -389,6 +392,9 @@ pub enum SessionUpdate<'a> {
 pub struct ToolCall<'a> {
     pub tool_call_id: ToolCallId<'a>,
     pub title: Cow<'a, str>,
+    /// Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Cow<'a, str>>,
     pub kind: ToolKind,
     pub status: ToolCallStatus,
     /// The absolute path, for tools that read, search or change a file.
@@ -432,12 +438,16 @@ pub enum ToolCallStatus {
 #[cfg_attr(test, derive(Deserialize))]
 pub struct ToolCallLocation<'a> {
     pub path: Cow<'a, str>,
+    /// The line a `read` starts at. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
 }
 
 impl<'a> ToolCallLocation<'a> {
     pub fn new(path: &'a Path) -> Self {
         Self {
             path: path.to_string_lossy(),
+            line: None,
         }
     }
 }

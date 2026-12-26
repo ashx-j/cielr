@@ -189,6 +189,8 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
 - `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
+- These fields are left out: the `name` of a tool call, the `line` of a location, which is where a `read` starts, the `description` of a mode, and the route in `agentInfo.title`.
+- A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
