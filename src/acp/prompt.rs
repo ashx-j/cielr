@@ -371,7 +371,7 @@ mod tests {
     fn what_the_user_attached_reaches_the_model_and_is_not_their_words() {
         let scratch = Scratch::new();
         let catalog = catalog(&scratch);
-        let path = scratch.path("work/a b.rs");
+        let path = scratch.path("work").join("a b.rs");
         let path = path.to_str().unwrap();
         let link = http::file_url(path.as_ref()).unwrap();
         let resource = |uri: &str, text: &str| serde_json::json!({"type": "resource", "resource": {"uri": uri, "text": text}});
