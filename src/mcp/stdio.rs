@@ -30,12 +30,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-use super::blocking;
 use super::client::{Failure, Incoming, Kind, RpcError, answer_to_server, cancelled, incoming};
 use super::secrets::Secrets;
 use crate::http::file_url;
 use crate::limits::{MCP_ANSWER_MAX_BYTES, MCP_STOP_WAIT};
 use crate::proc;
+use crate::tasks::{self, blocking};
 
 /// Messages that wait for the task to take them.
 const QUEUE: usize = 16;
@@ -192,7 +192,7 @@ impl Stdio {
             .map(|uri| json!({"uri": uri}))
             .collect();
         let (queue, messages) = mpsc::channel(QUEUE);
-        let task = tokio::spawn(serve(child, messages, json!({"roots": roots})));
+        let task = tasks::spawn(serve(child, messages, json!({"roots": roots})));
         self.process.replace(Some(Process { queue, task }));
         Ok(())
     }

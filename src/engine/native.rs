@@ -125,6 +125,7 @@ use crate::session::record::{
     self, Header, Held, LOG_VERSION, LogItem, Record, Rejection, Subject, TurnEnd,
 };
 use crate::session::{self, Paths};
+use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
@@ -815,7 +816,7 @@ impl<C: Credentials> NativeThread<C> {
     ) {
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let (sender, prompt) = oneshot::channel();
-        let text = tokio::task::spawn_blocking(move || {
+        let text = tasks::spawn_blocking(move || {
             let _ = sender.send(match tools {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
@@ -1156,7 +1157,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             return;
         };
         let (http, limit) = (self.shared.http.clone(), self.shared.config.timing.connect);
-        *warming = Some(tokio::spawn(async move {
+        *warming = Some(tasks::spawn(async move {
             // The answer has no body, so its end gives the connection back.
             let head = http::Request::new("HEAD", url);
             let _ = timeout(limit, http.send(head, b"")).await;

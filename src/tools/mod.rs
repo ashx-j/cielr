@@ -44,6 +44,7 @@ use serde_json::Number;
 use tokio::sync::watch;
 
 use crate::engine::on_heap;
+use crate::tasks;
 
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
@@ -338,7 +339,7 @@ fn is_windows_device(path: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    tasks::spawn_blocking(work)
         .await
         .map_err(|e| format!("Tool task failed: {e}"))?
 }
