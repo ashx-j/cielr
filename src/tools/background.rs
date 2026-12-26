@@ -597,7 +597,7 @@ mod tests {
         COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES,
     };
     use crate::session::record::ExitReason;
-    use crate::tools::test_support::{Scratch, call, dead, os_pid, run_test, text};
+    use crate::tools::test_support::{Scratch, call, gone, os_pid, run_test, text};
     use crate::tools::{Background, ToolContext};
 
     /// Starts `command` in the background and returns its task id.
@@ -628,12 +628,6 @@ mod tests {
             {
                 return text.trim().parse().unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn gone(pid: u32) {
-        while !dead(pid) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

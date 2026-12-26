@@ -4,10 +4,10 @@
 //! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, when a write to stdout fails, or at a SIGTERM, every turn is cancelled, which
-//! kills the commands its tools run, every session is closed, which kills its background commands, a
-//! token refresh still running is awaited so a rotated token is saved, and the process exits. Without
-//! such a refresh it is gone within 1 s.
+//! When stdin closes, when a write to stdout fails, or at a signal to end, every turn is cancelled,
+//! which kills the commands its tools run, every session is closed, which kills its background
+//! commands, a token refresh still running is awaited so a rotated token is saved, and the process
+//! exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    /// Serves stdin until it closes, stdout breaks or a SIGTERM comes, then ends every session.
+    /// Serves stdin until it closes, stdout breaks or a signal to end comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = Input::start(ACP_LINE_MAX_BYTES);
         let terminated = terminated();
@@ -482,16 +482,20 @@ impl<E: Engine + 'static> Agent<E> {
     }
 }
 
-/// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
+/// Completes at a SIGTERM, a Ctrl-C or the end of cielR's terminal, which by themselves would end
+/// cielR and leave what its commands started.
 #[cfg(unix)]
 async fn terminated() {
-    match Signals::handle(&[libc::SIGTERM]) {
+    let mut signals = vec![libc::SIGINT, libc::SIGHUP];
+    signals.retain(|signal| !Signals::ignored(*signal));
+    signals.push(libc::SIGTERM);
+    match Signals::handle(&signals) {
         Ok(mut signals) => signals.next().await,
         Err(_) => std::future::pending().await,
     }
 }
 
-/// Windows has no SIGTERM, and there a command's job ends with cielR.
+/// Windows has no such signals, and there a command's job ends with cielR.
 #[cfg(windows)]
 async fn terminated() {
     std::future::pending().await

@@ -35,7 +35,7 @@ use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
-use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
+use crate::tools::test_support::{gone, in_json, in_shell, link_folder, os_pid};
 
 mod background;
 mod background_series;
@@ -781,7 +781,7 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
                 .unwrap();
             assert!(status.success(), "{status}");
             assert!(closed.elapsed() < Duration::from_secs(1));
-            assert!(dead(pid), "the command is gone");
+            gone(pid).await;
         });
     }
 }
@@ -806,7 +806,7 @@ fn a_stdout_that_closes_ends_the_process_and_its_command_while_stdin_stays_open(
                 .expect("the process ends")
                 .unwrap();
             assert!(status.success(), "{status}");
-            assert!(dead(pid), "the command is gone");
+            gone(pid).await;
         });
     }
 }
@@ -956,6 +956,8 @@ async fn read_pid(file: &Path) -> u32 {
 #[cfg(windows)]
 #[test]
 fn no_command_outlives_a_cancel_a_close_or_a_killed_cielr() {
+    use crate::tools::test_support::dead;
+
     for end in ["cancel", "close", "kill", "taskkill"] {
         let scratch = Scratch::new();
         run(LIMIT, async {
