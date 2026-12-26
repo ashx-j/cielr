@@ -31,7 +31,7 @@ pub struct Args {
 pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let root = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    private.check(root, args.path.as_deref().unwrap_or("."))?;
+    let real = private.check(root, args.path.as_deref().unwrap_or("."))?;
     if !root.exists() {
         return Err(format!("Path not found: {}", root.display()));
     }
@@ -50,7 +50,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     let glob = Pattern::new(&pattern)?;
 
     let mut found = Vec::new();
-    for entry in Walk::all(root, private, Override::empty()) {
+    for entry in Walk::all(root, &real, private, Override::empty()) {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }

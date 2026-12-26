@@ -22,13 +22,14 @@ pub struct Args {
 pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let dir = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    private.check(dir, args.path.as_deref().unwrap_or("."))?;
+    let real = private.check(dir, args.path.as_deref().unwrap_or("."))?;
     let metadata =
         std::fs::metadata(dir).map_err(|_| format!("Path not found: {}", dir.display()))?;
     if !metadata.is_dir() {
         return Err(format!("Not a directory: {}", dir.display()));
     }
-    let walk = Walk::folder(dir, private).map_err(|e| format!("Cannot read directory: {e}"))?;
+    let walk =
+        Walk::folder(dir, &real, private).map_err(|e| format!("Cannot read directory: {e}"))?;
     let limit = count(args.limit.as_ref())
         .unwrap_or(LS_DEFAULT_ENTRIES)
         .max(1);
