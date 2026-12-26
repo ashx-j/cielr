@@ -1,5 +1,5 @@
-//! The JSON of the lines cielR writes. It is what `serde_json::to_vec` gives, and takes a third of
-//! the time for the text of a whole file.
+//! The JSON of the lines cielR writes, and of tool results in the log. It is what
+//! `serde_json::to_vec` gives, and takes a third of the time for the text of a whole file.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -10,31 +10,39 @@ use std::io::{self, Write};
 
 use serde::{Serialize, Serializer};
 use serde_json::ser::Formatter;
+use serde_json::value::RawValue;
 
-/// A string that may be long. Only `to_vec` of this module writes it as one: every other serializer
-/// writes a list of its bytes.
+/// A string that may be long. Only `to_vec` and `to_raw_value` of this module write it as one: every
+/// other serializer writes a list of its bytes.
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub struct LongText<'a>(pub Cow<'a, str>);
 
 impl Serialize for LongText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        long_text(&self.0, serializer)
+        // Reaches `LongTexts::write_byte_array`, which nothing else cielR writes does.
+        serializer.serialize_bytes(self.0.as_bytes())
     }
 }
 
-/// `serialize_with` of a field that is a string in a client's messages and a `LongText` in cielR's.
-pub fn long_text<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
-    // Reaches `LongTexts::write_byte_array`, which nothing else cielR writes does.
-    serializer.serialize_bytes(text.as_bytes())
+impl<'a> From<&'a str> for LongText<'a> {
+    fn from(text: &'a str) -> LongText<'a> {
+        LongText(text.into())
+    }
 }
 
-/// `long_texts` is the length of all texts in `message` that `long_text` writes, so that the JSON
-/// rarely has to move while it grows.
+/// `long_texts` is the length of all `LongText`s in `message`, so that the JSON rarely has to move
+/// while it grows.
 pub fn to_vec(message: &impl Serialize, long_texts: usize) -> Vec<u8> {
     let mut json = Vec::with_capacity(128 + long_texts + long_texts / 8);
     let mut serializer = serde_json::Serializer::with_formatter(&mut json, LongTexts);
     (message.serialize(&mut serializer)).expect("cielR's messages serialize");
     json
+}
+
+/// `to_vec` for a part of the log.
+pub fn to_raw_value(value: &impl Serialize, long_texts: usize) -> Box<RawValue> {
+    let json = String::from_utf8(to_vec(value, long_texts)).expect("JSON is UTF-8");
+    RawValue::from_string(json).expect("what a serializer writes is JSON")
 }
 
 struct LongTexts;

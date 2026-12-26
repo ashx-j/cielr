@@ -443,7 +443,7 @@ pub struct ToolCallUpdate<'a> {
 )]
 pub enum ToolCallContent<'a> {
     Content {
-        content: ContentBlock<'a>,
+        content: ResultBlock<'a>,
     },
     /// The file's full old and new text. `old_text` is null for a new file.
     Diff {
@@ -453,8 +453,27 @@ pub enum ToolCallContent<'a> {
     },
 }
 
+/// A `ContentBlock` of a tool's result.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ResultBlock<'a> {
+    Text {
+        text: LongText<'a>,
+    },
+    /// In base64.
+    Image {
+        data: LongText<'a>,
+        mime_type: Cow<'a, str>,
+    },
+}
+
 impl SessionUpdate<'_> {
-    /// The length of its images and the texts of its diffs.
+    /// The length of the texts and images of a tool's result.
     pub fn long_texts(&self) -> usize {
         let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
             return 0;
@@ -465,9 +484,8 @@ impl SessionUpdate<'_> {
                     old_text, new_text, ..
                 } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
                 ToolCallContent::Content {
-                    content: ContentBlock::Image { data, .. },
-                } => data.len(),
-                ToolCallContent::Content { .. } => 0,
+                    content: ResultBlock::Text { text } | ResultBlock::Image { data: text, .. },
+                } => text.0.len(),
             })
             .sum()
     }
@@ -478,8 +496,8 @@ impl<'a> ToolCallContent<'a> {
     pub fn diff(path: &'a Path, old_text: Option<&'a str>, new_text: &'a str) -> Self {
         Self::Diff {
             path: path.to_string_lossy(),
-            old_text: old_text.map(|text| LongText(text.into())),
-            new_text: LongText(new_text.into()),
+            old_text: old_text.map(LongText::from),
+            new_text: new_text.into(),
         }
     }
 }

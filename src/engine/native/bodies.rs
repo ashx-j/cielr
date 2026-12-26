@@ -13,6 +13,7 @@ use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
 use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, ResultOf, raw, reading};
+use crate::acp::json::{self, LongText};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::image::BASE64;
@@ -382,21 +383,42 @@ pub(super) fn output_body(
     #[derive(Serialize)]
     #[serde(untagged)]
     enum OutputValue<'a> {
-        Text(&'a str),
-        Parts(&'a [PartBody<'a>]),
+        Text(LongText<'a>),
+        Parts(Vec<OutputPart<'a>>),
     }
+    /// `PartBody`, whose text only `json` can write.
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OutputPart<'a> {
+        InputText { text: LongText<'a> },
+        InputImage { blob: &'a str, mime: &'a str },
+    }
+    let texts = output.iter().map(|part| match part {
+        PartBody::InputText { text } => text.len(),
+        PartBody::InputImage { .. } => 0,
+    });
+    let long_texts = texts.sum();
     let output = match output {
-        [] => OutputValue::Text(""),
-        [PartBody::InputText { text }] => OutputValue::Text(text),
-        parts => OutputValue::Parts(parts),
+        [] => OutputValue::Text("".into()),
+        [PartBody::InputText { text }] => OutputValue::Text((&**text).into()),
+        parts => {
+            let parts = parts.iter().map(|part| match part {
+                PartBody::InputText { text } => OutputPart::InputText {
+                    text: (&**text).into(),
+                },
+                PartBody::InputImage { blob, mime } => OutputPart::InputImage { blob, mime },
+            });
+            OutputValue::Parts(parts.collect())
+        }
     };
-    raw(&Output {
+    let body = Output {
         r#type: "function_call_output",
         call_id,
         namespace,
         name,
         output,
-    })
+    };
+    json::to_raw_value(&body, long_texts)
 }
 
 /// A text-only result of `call`.
@@ -873,6 +895,35 @@ mod tests {
         let error = client.send(&request, |_| {}).await.unwrap_err();
         let body = server.seen().pop().map(|seen| seen.body);
         body.ok_or(error.message)
+    }
+
+    #[test]
+    fn a_stored_result_is_written_as_serde_json_does() {
+        let mut random = Random(7);
+        for _ in 0..300 {
+            let mut parts = Vec::new();
+            for _ in 0..random.below(4) {
+                parts.push(match random.below(4) {
+                    0 => PartBody::InputImage {
+                        blob: "1.png".into(),
+                        mime: "image/png".into(),
+                    },
+                    _ => PartBody::InputText {
+                        text: random.text().into(),
+                    },
+                });
+            }
+            let output = match parts.as_slice() {
+                [] => "\"\"".to_owned(),
+                [PartBody::InputText { text }] => serde_json::to_string(text).unwrap(),
+                parts => serde_json::to_string(parts).unwrap(),
+            };
+            let expected = format!(
+                r#"{{"type":"function_call_output","call_id":"call_1","namespace":"cielr","name":"read","output":{output}}}"#
+            );
+            let written = output_body("call_1", Some("cielr"), "read", &parts);
+            assert_eq!(written.get(), expected);
+        }
     }
 
     #[test]

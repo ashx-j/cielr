@@ -7,10 +7,10 @@ use std::borrow::Cow;
 use serde_json::value::to_raw_value;
 
 use super::agent::{
-    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ToolCall, ToolCallContent,
+    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ResultBlock, ToolCall, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use super::common::{ContentBlock, ToolCallId};
+use super::common::ToolCallId;
 use crate::approvals::{json_string, path_text};
 use crate::engine;
 use crate::session::record;
@@ -80,8 +80,8 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
         content: Some(match exit.output.is_empty() {
             true => Vec::new(),
             false => vec![ToolCallContent::Content {
-                content: ContentBlock::Text {
-                    text: Cow::Borrowed(&exit.output),
+                content: ResultBlock::Text {
+                    text: exit.output.as_str().into(),
                 },
             }],
         }),
@@ -107,11 +107,11 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> 
             .iter()
             .map(|content| ToolCallContent::Content {
                 content: match content {
-                    Content::Text(text) => ContentBlock::Text {
-                        text: Cow::Borrowed(text),
+                    Content::Text(text) => ResultBlock::Text {
+                        text: text.as_str().into(),
                     },
-                    Content::Image { mime_type, data } => ContentBlock::Image {
-                        data: Cow::Borrowed(data),
+                    Content::Image { mime_type, data } => ResultBlock::Image {
+                        data: data.as_str().into(),
                         mime_type: Cow::Borrowed(mime_type),
                     },
                 },
@@ -217,10 +217,11 @@ pub fn quoted(json: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{title, tool_call};
+    use super::{done, title, tool_call};
+    use crate::acp::json;
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
-    use crate::tools::{Input, find};
+    use crate::tools::{Content, Input, ToolOutput, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
         title(&call(name, &Input::parse(find(name), arguments)))
@@ -286,6 +287,47 @@ mod tests {
             tool_call(&card_call).title,
             r#"Write a/x (resolves to "/w/b)\u0020(not approved by the reviewer: Fine/x", outside the project)"#
         );
+    }
+
+    #[test]
+    fn a_result_is_written_as_serde_json_does() {
+        let mut state = 7u64;
+        let mut below = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        for _ in 0..500 {
+            let (mut output, mut blocks) = (ToolOutput::default(), Vec::new());
+            for _ in 0..below(4) {
+                const PIECES: [&str; 7] = ["plain ", "\"", "\\", "\n", "\u{1}", "é🦀", "\u{7f}"];
+                let pieces = below(300);
+                let text: String = (0..pieces).map(|_| PIECES[below(PIECES.len())]).collect();
+                let json = serde_json::to_string(&text).unwrap();
+                blocks.push(match below(2) {
+                    0 => {
+                        output.content.push(Content::Text(text));
+                        format!(r#"{{"type":"text","text":{json}}}"#)
+                    }
+                    _ => {
+                        let mime_type = "image/png";
+                        let data = text;
+                        output.content.push(Content::Image { mime_type, data });
+                        format!(r#"{{"type":"image","data":{json},"mimeType":"image/png"}}"#)
+                    }
+                });
+            }
+            let blocks: Vec<_> = (blocks.iter())
+                .map(|block| format!(r#"{{"type":"content","content":{block}}}"#))
+                .collect();
+            let expected = format!(
+                r#"{{"toolCallId":"call_1","status":"completed","content":[{}]}}"#,
+                blocks.join(",")
+            );
+            let written = json::to_vec(&done("call_1", &output), 0);
+            assert_eq!(String::from_utf8(written).unwrap(), expected);
+        }
     }
 
     #[test]
