@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustls::client::danger::ServerCertVerifier;
 use tokio::sync::Semaphore;
-use tokio::task;
+
+use crate::tasks;
 
 /// Checks with every root of the system.
 pub struct All {
@@ -68,6 +69,6 @@ impl Rest {
             }
             drop(alone);
         };
-        let _ = task::spawn_blocking(read).await;
+        let _ = tasks::spawn_blocking(read).await;
     }
 }

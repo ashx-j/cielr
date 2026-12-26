@@ -28,6 +28,7 @@ mod session;
 #[cfg(unix)]
 mod signals;
 mod status;
+mod tasks;
 mod tls;
 mod tools;
 mod unread;
@@ -53,11 +54,19 @@ fn main() -> ExitCode {
         .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["acp", rest @ ..] => acp::main(rest),
         ["--version", ..] => {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
-        ["acp", rest @ ..] => acp::main(rest),
+        other => short_command(other),
+    }
+}
+
+/// The commands that end soon. Not part of `main`, whose code every open thread holds.
+#[inline(never)]
+fn short_command(args: &[&str]) -> ExitCode {
+    match args {
         ["login", rest @ ..] => auth::login::main(rest),
         ["logout", rest @ ..] => auth::login::logout(rest),
         ["run", rest @ ..] => run::main(rest),
