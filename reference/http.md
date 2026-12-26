@@ -41,10 +41,13 @@ The bytes of a request and the texts of errors are the same, except here.
 
 This is about Linux. Elsewhere the system checks the certificates.
 
-The file with all roots is read when the process starts. The folder with a file for each root takes most of the time and rarely adds a root, so cielR reads it only once a certificate is refused, whatever the reason. That connection ends. The file and the folder are then read on the thread pool, within the deadline of the request, and a stop of the turn ends the wait. After that cielR connects once more, and from then on all roots decide together. A process does this once, and only when it meets a server that the file does not trust. When there is no folder, or no root in the file, cielR reads everything at the start.
+The file with all roots is read when cielR opens its first client that speaks TLS. On the ChatGPT route and the key routes that is when the process starts, and on the Claude route it is at the first `https` MCP server. The folder with a file for each root takes most of the time and rarely adds a root, so cielR reads it only once a certificate is refused, whatever the reason. That connection ends. The file and the folder are then read on the thread pool, within the deadline of the request, and a stop of the turn ends the wait. After that cielR connects once more, and from then on all roots decide together. A process does this once, and only when it meets a server that the file does not trust.
 
-- **A process trusts what the disk holds at the first refusal, not at its start.** A root that is added to the folder before that refusal counts, and one that is removed from it does not. What the file held at the start stays trusted.
-- **A failed read is not kept.** When something that is there cannot be read, the roots that were read decide about this connection, and the next refusal reads again.
+cielR reads everything together with the file when there is no folder, when the file has no root, or when 2 roots of the file have the same name.
+
+- **All clients of a process share what it read.** A root that is removed while cielR runs stays trusted until a restart, also for an MCP server that is connected later.
+- **The folder counts as it is at the first refusal.** A root that is added to it before that refusal is trusted, and one that is removed is not. What the file held at first stays trusted.
+- **A failed read is not final.** When something that is there cannot be read, cielR keeps the roots it did find, and the next refusal reads again. So with a file in the folder that cielR may never read, every refusal reads the folder and connects once more.
 - When 2 roots have the same name, `rustls-platform-verifier` decides, because rustls tries 100 roots of a name and their order can matter. It does not decide about a server that the file alone trusts.
 
 ## How to test it

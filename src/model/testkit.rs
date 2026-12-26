@@ -191,10 +191,16 @@ fn scripted(replies: Vec<Reply>) -> Answer {
 
 /// Runs the test `name` again in a process of its own, which gets a folder from here and trusts the
 /// roots in its file `bundle.pem` and its folder `certs`. The process that started it gets `None`.
+/// The new process ends after a minute, also when a thread of it hangs.
 #[cfg(target_os = "linux")]
 pub fn with_own_roots(name: &str) -> Option<std::path::PathBuf> {
     const FOLDER: &str = "CIELR_TEST_ROOTS";
     if let Some(folder) = std::env::var_os(FOLDER) {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            eprintln!("the test ran past its time limit");
+            std::process::exit(1);
+        });
         return Some(folder.into());
     }
     let scratch = crate::tools::test_support::Scratch::new();

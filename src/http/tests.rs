@@ -1312,18 +1312,21 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
     );
 }
 
-/// Writes the test certificate where the process of `with_own_roots` finds its roots.
+/// `der` as a file of roots holds it.
 #[cfg(target_os = "linux")]
-fn write_certificate(to: &std::path::Path) {
+fn pem(der: &[u8]) -> String {
     use base64::Engine;
 
-    let body = base64::engine::general_purpose::STANDARD.encode(certificate());
-    let pem = format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n");
-    std::fs::write(to, pem).unwrap();
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
 }
 
-/// A client of the roots in `home`, whose bundle does not trust the test certificate. `ask` gets an
-/// answer from a server that shows it, and `connections` tells how many that server took.
+/// Does not trust the test certificate.
+#[cfg(target_os = "linux")]
+const OTHER_ROOT: &str = include_str!("../roots/isrg-root-x2.pem");
+
+/// A client that has read `bundle` in `home`. `ask` gets an answer from a server with the test
+/// certificate, and `connections` tells how many that server took.
 #[cfg(target_os = "linux")]
 struct Refused {
     client: Client,
@@ -1333,10 +1336,8 @@ struct Refused {
 
 #[cfg(target_os = "linux")]
 impl Refused {
-    const OTHER_ROOT: &str = include_str!("../roots/isrg-root-x2.pem");
-
-    fn start(home: &std::path::Path) -> Refused {
-        std::fs::write(home.join("bundle.pem"), Refused::OTHER_ROOT).unwrap();
+    fn start(home: &std::path::Path, bundle: &str) -> Refused {
+        std::fs::write(home.join("bundle.pem"), bundle).unwrap();
         let connections = Arc::<std::sync::atomic::AtomicUsize>::default();
         let taken = connections.clone();
         let (port, _server) = serve(move |listener| {
@@ -1375,8 +1376,8 @@ fn a_server_the_bundle_refuses_gets_1_more_connection_once() {
     let Some(home) = crate::model::testkit::with_own_roots(name) else {
         return;
     };
-    let server = Refused::start(&home);
-    write_certificate(&home.join("certs/server"));
+    let server = Refused::start(&home, OTHER_ROOT);
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
     run(LIMIT, async {
         assert_eq!(server.ask("localhost").await, Ok(()));
         assert_eq!(server.connections(), 2);
@@ -1388,6 +1389,77 @@ fn a_server_the_bundle_refuses_gets_1_more_connection_once() {
     });
 }
 
+/// The bundle has a root with the name of the server's and another key, so the refusal is not that
+/// nobody knows the issuer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_of_another_kind_gets_1_more_connection_too() {
+    let name = "http::tests::a_refusal_of_another_kind_gets_1_more_connection_too";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate()).unwrap();
+    let key = &roots.roots[0].subject_public_key_info;
+    let mut twin = certificate().to_vec();
+    let place = twin
+        .windows(key.len())
+        .position(|bytes| bytes == &**key)
+        .unwrap();
+    twin[place + key.len() - 1] ^= 1;
+    let server = Refused::start(&home, &pem(&twin));
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    let mut only_the_bundle = server.client.0.tls.clone().unwrap();
+    only_the_bundle.rest = None;
+    let only_the_bundle = Refused {
+        client: Client::with(Some(only_the_bundle), Proxies::default()),
+        connections: server.connections.clone(),
+        port: server.port,
+    };
+    run(LIMIT, async {
+        let refused = only_the_bundle.ask("localhost").await.unwrap_err();
+        assert!(refused.contains("BadSignature"), "{refused}");
+        assert_eq!(server.connections(), 1);
+        assert_eq!(server.ask("localhost").await, Ok(()));
+        assert_eq!(server.connections(), 3);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_the_bundle_refuses_behind_a_proxy_gets_a_second_tunnel() {
+    let name = "http::tests::a_server_the_bundle_refuses_behind_a_proxy_gets_a_second_tunnel";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    std::fs::write(home.join("bundle.pem"), OTHER_ROOT).unwrap();
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    let (port, server) = serve(|listener| {
+        for trusted in [false, true] {
+            let mut stream = accept(&listener);
+            assert_asks_for_a_tunnel(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
+            let mut stream = secured(stream);
+            let request = stream.read(&mut [0; 1024]);
+            assert_eq!(matches!(request, Ok(1..)), trusted, "{request:?}");
+            if trusted {
+                stream.write_all(CLOSE).unwrap();
+            }
+        }
+        listener.set_nonblocking(true).unwrap();
+        listener
+    });
+    let proxies = Proxies::all_through(proxy(Scheme::Http, port));
+    let client = Client::with(Some(Tls::of_the_system().unwrap()), proxies);
+    run(LIMIT, async {
+        let request = Request::new("GET", url("https://model.test/"));
+        let mut answer = client.send(request, b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    let more = server.join().unwrap().accept();
+    assert!(more.is_err(), "a third connection: {more:?}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_read_of_the_roots_is_not_kept() {
@@ -1395,7 +1467,7 @@ fn a_failed_read_of_the_roots_is_not_kept() {
     let Some(home) = crate::model::testkit::with_own_roots(name) else {
         return;
     };
-    let server = Refused::start(&home);
+    let server = Refused::start(&home, OTHER_ROOT);
     let bundle = home.join("bundle.pem");
     std::fs::remove_file(&bundle).unwrap();
     std::fs::create_dir(&bundle).unwrap();
@@ -1403,7 +1475,7 @@ fn a_failed_read_of_the_roots_is_not_kept() {
         let refused = server.ask("localhost").await.unwrap_err();
         assert!(refused.contains("UnknownIssuer"), "{refused}");
         assert_eq!(server.connections(), 2);
-        write_certificate(&home.join("certs/server"));
+        std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
         assert_eq!(server.ask("localhost").await, Ok(()));
         assert_eq!(server.connections(), 4);
     });
@@ -1416,8 +1488,8 @@ fn a_read_of_the_roots_that_hangs_stops_nothing_else() {
     let Some(home) = crate::model::testkit::with_own_roots(name) else {
         return;
     };
-    let server = Refused::start(&home);
-    write_certificate(&home.join("certs/server"));
+    let server = Refused::start(&home, OTHER_ROOT);
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
     let bundle = home.join("bundle.pem");
     std::fs::remove_file(&bundle).unwrap();
     let made = std::process::Command::new("mkfifo").arg(&bundle).status();
@@ -1428,21 +1500,30 @@ fn a_read_of_the_roots_that_hangs_stops_nothing_else() {
         .max_blocking_threads(2)
         .build()
         .unwrap();
-    runtime.block_on(async {
+    // Checked after the runtime is gone, which would wait for the thread that hangs.
+    let (given_up, before, was_read, asked, after) = runtime.block_on(async {
+        let mut given_up = 0;
         for _ in 0..3 {
             let asked = timeout(Duration::from_millis(300), server.ask("localhost"));
-            assert!(asked.await.is_err());
+            given_up += usize::from(asked.await.is_err());
         }
-        assert_eq!(server.connections(), 3);
-        std::fs::write(&bundle, Refused::OTHER_ROOT).unwrap();
+        let before = server.connections();
+        std::fs::write(&bundle, OTHER_ROOT).unwrap();
         let rest = server.client.0.tls.as_ref().unwrap().rest.clone().unwrap();
-        while rest.is_due() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        // Nobody waited for the end of the read, and it counts.
-        assert_eq!(server.ask("localhost").await, Ok(()));
-        assert_eq!(server.connections(), 4);
+        let read = async {
+            while rest.is_due() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let was_read = timeout(LIMIT, read).await.is_ok();
+        let asked = timeout(LIMIT, server.ask("localhost")).await;
+        (given_up, before, was_read, asked, server.connections())
     });
+    runtime.shutdown_background();
+    assert_eq!((given_up, before), (3, 3));
+    // Nobody waited for the end of the read, and it counts.
+    assert!(was_read);
+    assert_eq!((asked, after), (Ok(Ok(())), 4));
 }
 
 /// Without the message that ends TLS in order, anyone on the way may have cut the body.
@@ -1532,27 +1613,36 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
     }
 }
 
-fn through(scheme: Scheme, port: u16) -> Client {
-    let proxy = Proxy {
+fn proxy(scheme: Scheme, port: u16) -> Proxy {
+    Proxy {
         scheme,
         host: "localhost".into(),
         port,
         credentials: Some("Basic eA==".into()),
-    };
-    Client::with(Some(trusting().into()), Proxies::all_through(proxy))
+    }
+}
+
+fn through(scheme: Scheme, port: u16) -> Client {
+    let proxies = Proxies::all_through(proxy(scheme, port));
+    Client::with(Some(trusting().into()), proxies)
 }
 
 const TUNNEL: &str = "CONNECT model.test:443 HTTP/1.1\r\nHost: model.test:443\r\n";
 
+/// Reads the request for a tunnel, with the sign-in of `proxy`.
+fn assert_asks_for_a_tunnel(stream: &mut impl Read) {
+    let asked = read_head(stream);
+    assert!(asked.starts_with(TUNNEL), "{asked}");
+    assert!(
+        asked.ends_with("\r\nproxy-authorization: Basic eA==\r\n\r\n"),
+        "{asked}"
+    );
+}
+
 #[test]
 fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
     fn tunnel(mut stream: impl Read + Write, expected: &[u8]) {
-        let asked = read_head(&mut stream);
-        assert!(asked.starts_with(TUNNEL), "{asked}");
-        assert!(
-            asked.ends_with("\r\nproxy-authorization: Basic eA==\r\n\r\n"),
-            "{asked}"
-        );
+        assert_asks_for_a_tunnel(&mut stream);
         stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
         stream.flush().unwrap();
         answer_twice(secured(stream), expected);
