@@ -1111,7 +1111,8 @@ fn claude_code_killed_while_a_new_thread_starts_fails_the_prompt_and_the_next_on
         let prompt = prompt_request(1, &session, "Hello.");
         cielr.acp.send(&[prompt]).await;
         cielr.wait_for(1, SOON).await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // A fast PC takes the prompt after 125 ms.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         kill(cielr.process());
         let answer = cielr.acp.next_where(answers(1)).await;
         assert_eq!(answer["error"]["data"]["class"], "claude_unavailable");

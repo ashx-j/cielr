@@ -55,8 +55,7 @@ use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_re
 use crate::engine::changed::{Changes, Granted, Writes};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
-    AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in,
-    new_id,
+    AFTER_PLAN, Event, Failure, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
 };
 use crate::identity::NAME;
 use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
@@ -71,8 +70,8 @@ use crate::session::record::{
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
-    self, Background, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput,
-    failure, user,
+    self, Background, CancelSignal, Content, Input, Lane, MOVED, Tool, ToolContext, ToolId,
+    ToolOutput, failure, user,
 };
 
 /// The result of a call whose permission request the user cancelled.
@@ -1544,7 +1543,8 @@ impl<S: Sink> Turn<'_, S> {
                 }
             } else {
                 let context = &self.thread.context;
-                let run = tools::run(call.input.clone(), call.call_id, context, cancel);
+                let input = call.input.clone();
+                let run = tools::run(input, granted.may_change(), call.call_id, context, cancel);
                 let is_write = matches!(call.input, Input::Write(_));
                 self.run_changing(is_write, granted, run).await
             }

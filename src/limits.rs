@@ -239,6 +239,22 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
+/// How many folders a walk keeps open, the innermost ones. A process may have 1,024 files open, and
+/// several walks run at once.
+pub const WALK_OPEN_FOLDERS: usize = 32;
+
+/// The longest path of a folder that a walk goes into, which is the longest that the system takes:
+/// in bytes on Linux, in UTF-16 units on Windows.
+pub const WALK_PATH_MAX: usize = if cfg!(windows) {
+    32_767
+} else {
+    PATH_MAX_BYTES
+};
+
+/// How much of a folder's listing Windows gives at once, about 150 names.
+#[cfg(windows)]
+pub const FOLDER_LISTING_BYTES: usize = 16 * KIB;
+
 /// How long `cielr run` and a status refresh wait at exit for blocking work that still runs, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
@@ -317,8 +333,8 @@ pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 #[cfg(target_os = "linux")]
 pub const ROOTS_READ_BYTES: usize = 32 * KIB;
 
-/// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
-/// connection, which is retried.
+/// Time to connect to a model provider, TLS included but for the checks of certificates on Windows
+/// (`http::CHECKS`). Past it the attempt fails as a broken connection, which is retried.
 pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
 
 /// Time from the start of a model request until its first event. Past it the attempt fails as

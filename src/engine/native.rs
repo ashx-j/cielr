@@ -82,7 +82,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
@@ -95,9 +95,9 @@ use super::log::{
     self, blocking, held_blocks, hold, lock, log_failure, ordered, read_failure, reading,
 };
 use super::{
-    AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
-    Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    on_heap, restore, with_wait,
+    AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
+    restore, with_wait,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -128,8 +128,8 @@ use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
-    self, Background, CancelSignal, Content, Input, Lane, Scheduler, Tool, ToolContext, ToolId,
-    ToolOutput,
+    self, Background, CancelSignal, Content, Input, Lane, MOVED, Scheduler, Tool, ToolContext,
+    ToolId, ToolOutput,
 };
 use crate::unread;
 
@@ -1196,7 +1196,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         *warming = Some(tasks::spawn(async move {
             // The answer has no body, so its end gives the connection back.
             let head = http::Request::new("HEAD", url);
-            let _ = timeout(limit, http.send(head, b"")).await;
+            let sent = pin!(http.send(head, b""));
+            let _ = http::CHECKS.timeout(limit, sent).await;
         }));
     }
 
@@ -2571,7 +2572,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 ControlFlow::Continue(call) => call,
             };
             let is_write = matches!(input, Input::Write(_));
-            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel);
+            let context = &self.thread.context;
+            let run = tools::run(input, granted.may_change(), &call_id, context, &self.cancel);
             let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
@@ -2745,6 +2747,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             | Permission::AllowOnce
             | Permission::AllowAlways => Ok(Granted {
                 target,
+                anywhere,
                 approved: allowed || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
