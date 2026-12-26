@@ -31,7 +31,7 @@ use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
-use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
+use crate::limits::{BLOCKING_THREADS, TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
@@ -844,6 +844,89 @@ fn requests_that_come_right_before_the_end_of_stdin_are_answered() {
             assert!(answers.iter().any(closed), "{answers:?}");
         });
     }
+}
+
+/// Another process holds the log of every thread here. So each change of a mode keeps a blocking
+/// thread for up to 3 s. The prompt then has none to be read on, and the close waits for the prompt.
+#[test]
+fn a_prompt_and_a_close_that_the_end_of_stdin_leaves_no_time_for_are_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = (0..BLOCKING_THREADS).map(|_| text_reply("Hi."));
+        let server = FakeServer::start(replies.collect()).await;
+        let mut holder = Acp::start(&scratch, &server).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let mut lines = Vec::new();
+        for id in 0..BLOCKING_THREADS as u64 {
+            let session = holder.new_session(&scratch).await;
+            // The first prompt takes the session lock, and the holder keeps the session open.
+            holder.prompt(1, &session, "Hello.").await;
+            acp.resume(1, &session).await;
+            lines.push(json!({"jsonrpc": "2.0", "id": 10 + id,
+                "method": "session/set_config_option",
+                "params": {"sessionId": session, "configId": "mode", "value": "plan"}}));
+            if id == 0 {
+                lines.push(prompt_request(3, &session, "Go."));
+                lines.push(close_request(4, &session));
+            }
+        }
+        // The modes come first.
+        lines.sort_by_key(|line| line["method"] != "session/set_config_option");
+        acp.send(&lines).await;
+        // The first close has begun by then.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let session = lines.last().unwrap()["params"]["sessionId"].clone();
+        acp.send(&[close_request(5, session.as_str().unwrap())])
+            .await;
+        let ended = Instant::now();
+        let answers = acp.rest_answers().await;
+        let took = ended.elapsed();
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert_eq!(answers[0]["id"], 3);
+        assert_eq!(answers[0]["result"]["stopReason"], "cancelled");
+        for (answer, id) in answers[1..].iter().zip([4, 5]) {
+            assert_eq!(answer["id"], id);
+            let error = &answer["error"]["data"];
+            assert_eq!(error["class"], "internal", "{answers:?}");
+            let message = "cannot write the session log: it may not be on the disk yet";
+            assert_eq!(error["message"], message);
+        }
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        holder.end().await;
+    });
+}
+
+#[test]
+fn a_prompt_behind_its_close_or_many_requests_is_answered_at_the_end_of_stdin() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        // tokio starts at most 61 tasks before it goes back to the main loop.
+        for settings in [0, 200] {
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            let mut lines: Vec<Value> = (0..settings)
+                .map(|id| {
+                    json!({"jsonrpc": "2.0", "id": 10 + id, "method": "session/set_config_option",
+                        "params": {"sessionId": session, "configId": "reasoningEffort", "value": "low"}})
+                })
+                .collect();
+            if settings == 0 {
+                lines.push(close_request(4, &session));
+            }
+            lines.push(prompt_request(3, &session, "Go."));
+            acp.send(&lines).await;
+            let answers = acp.rest_answers().await;
+            let prompt = answers.iter().find(|line| line["id"] == 3);
+            let stop = prompt.map(|line| &line["result"]["stopReason"]);
+            assert_eq!(stop, Some(&json!("cancelled")), "{settings}: {answers:?}");
+        }
+    });
+}
+
+fn close_request(id: u64, session: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "session/close",
+        "params": {"sessionId": session}})
 }
 
 /// A socket for cielR's stdout that is full after a few KiB, and our end of it.
@@ -4401,6 +4484,14 @@ impl Acp {
             .unwrap();
         assert!(status.success(), "{status}");
         rest
+    }
+
+    /// The answers among the lines of `rest`.
+    async fn rest_answers(self) -> Vec<Value> {
+        (self.rest().await.iter())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|line: &Value| line.get("method").is_none())
+            .collect()
     }
 
     /// `initialize` and `session/new` in `scratch`'s working folder. Returns the session id.

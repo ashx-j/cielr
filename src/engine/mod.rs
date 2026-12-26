@@ -211,6 +211,11 @@ pub trait Thread {
     /// Ends the session (`session/close`): stops its background commands, syncs its log and
     /// releases its lock. The thread is not used afterwards.
     async fn close(&self) -> Result<(), Failure>;
+
+    /// The result of a `close` that has not returned. An error unless the log's last sync ended.
+    fn unfinished_close(&self) -> Result<(), Failure> {
+        Err(log::not_synced())
+    }
 }
 
 /// What `Engine::create` and `Engine::fork` make a thread from.

@@ -22,6 +22,8 @@ pub(super) struct Log<B = Box<RawValue>> {
     pub(super) order_base: u64,
     /// Another process added records before this one took its lock, and no turn has read this yet.
     pub(super) moved: bool,
+    /// The result of `close`, for a second one.
+    pub(super) closed: Result<(), Failure>,
 }
 
 impl<B: Body> Log<B> {
@@ -62,6 +64,15 @@ impl<B: Body> Log<B> {
         });
         self.order_base = orders.max().unwrap_or(0);
         Ok(())
+    }
+
+    /// Syncs the log and releases its lock. A second call gives the result of the first one too.
+    pub(super) fn close(&mut self) -> Result<(), Failure> {
+        if let Some(mut writer) = self.writer.take() {
+            let synced = writer.sync().map_err(log_failure);
+            self.closed = self.closed.clone().and(synced);
+        }
+        self.closed.clone()
     }
 
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
@@ -134,6 +145,11 @@ pub(super) fn not_locked() -> io::Error {
 
 pub(super) fn log_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot write the session log: {error}"))
+}
+
+/// For a close that has to be answered before its log's last sync ended.
+pub(super) fn not_synced() -> Failure {
+    log_failure(io::Error::other("it may not be on the disk yet"))
 }
 
 pub(super) fn read_failure(error: io::Error) -> Failure {

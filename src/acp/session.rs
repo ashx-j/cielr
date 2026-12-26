@@ -76,6 +76,8 @@ pub struct Session<T> {
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
     cancels: Cell<u64>,
     next_prompt: Cell<u64>,
+    /// The prompts that no turn has and that are not answered, in arrival order.
+    waiting: RefCell<Vec<RequestId>>,
     /// Held by a prompt from its arrival until it reached the engine.
     delivery: tokio::sync::Mutex<()>,
     /// The prompts that arrived and did not reach the engine yet.
@@ -305,6 +307,7 @@ impl<T: Thread + 'static> Session<T> {
             answers: RefCell::new(Answers::default()),
             cancels: Cell::new(0),
             next_prompt: Cell::new(1),
+            waiting: RefCell::new(Vec::new()),
             delivery: tokio::sync::Mutex::new(()),
             arrivals: Rc::default(),
             current: RefCell::new(None),
@@ -441,6 +444,7 @@ impl<T: Thread + 'static> Session<T> {
     ) -> impl Future<Output = ()> {
         let cancels = self.cancels.get();
         let arrival = Arrival::new(&self.arrivals);
+        self.waiting.borrow_mut().push(request.clone());
         self.deliver(request, content, sent, cancels, arrival)
     }
 
@@ -544,6 +548,9 @@ impl<T: Thread + 'static> Session<T> {
     /// for a wake.
     fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
         let view = Rc::new(View::new(prompt.is_none()));
+        if let Some((request, _)) = &prompt {
+            self.waits_no_more(request);
+        }
         (view.open.borrow_mut()).extend(prompt.map(|(request, prompt)| Open {
             request,
             prompt,
@@ -557,6 +564,7 @@ impl<T: Thread + 'static> Session<T> {
     /// A prompt `steer` took into `view`'s turn: every earlier open prompt is answered once it
     /// is kept.
     fn join(&self, view: &View, turn_id: String, request: RequestId, prompt: u64) {
+        self.waits_no_more(&request);
         view.id.borrow_mut().get_or_insert(turn_id);
         let mut open = view.open.borrow_mut();
         for earlier in open.iter_mut() {
@@ -674,8 +682,15 @@ impl<T: Thread + 'static> Session<T> {
     pub async fn stop(&self) {
         self.stopped.cancel();
         self.cancel();
-        // The prompts that still wait for it came first, and each is answered `cancelled`.
-        drop(self.delivery.lock().await);
+        // The prompts that still wait for it came first, and each is answered `cancelled`. A prompt
+        // whose task has not started yet does not wait for it, and starts after a few rounds.
+        loop {
+            drop(self.delivery.lock().await);
+            if self.waiting.borrow().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         self.wait_idle().await;
     }
 
@@ -715,6 +730,25 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
+    fn waits_no_more(&self, request: &RequestId) {
+        let mut waiting = self.waiting.borrow_mut();
+        if let Some(at) = waiting.iter().position(|waits| waits == request) {
+            waiting.remove(at);
+        }
+    }
+
+    /// Answers every prompt that `stop` did not get to in time, for the end of the process.
+    pub fn answer_rest(&self) {
+        let live = self.live.borrow().clone();
+        for view in live {
+            let (turn_id, result) = (None, Ok(Stop::Cancelled));
+            self.finish(&view, Ended { turn_id, result });
+        }
+        for request in self.waiting.take() {
+            self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
+        }
+    }
+
     /// Answers a prompt: a result with its stop reason and usage, or an error whose data says
     /// whether it was kept. `turn_id` is set when the answer names its turn.
     fn answer(
@@ -725,6 +759,7 @@ impl<T: Thread + 'static> Session<T> {
         kept: bool,
         turn_id: Option<TurnId<'static>>,
     ) {
+        self.waits_no_more(&request);
         match result {
             Ok(stop) => self.peer.answer(
                 request,

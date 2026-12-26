@@ -64,7 +64,7 @@ mod images;
 mod review;
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::{pending, poll_fn};
@@ -92,7 +92,8 @@ use self::bodies::{
 use self::compact::{Fit, Room};
 use super::changed::{Changes, Granted, Writes};
 use super::log::{
-    self, blocking, held_blocks, hold, lock, log_failure, ordered, read_failure, reading,
+    self, blocking, held_blocks, hold, lock, log_failure, not_synced, ordered, read_failure,
+    reading,
 };
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
@@ -245,11 +246,13 @@ impl<C: Credentials> Native<C> {
                 writer: None,
                 order_base: 0,
                 moved: false,
+                closed: Ok(()),
             })),
             log_order: Arc::default(),
             resumed: Cell::default(),
             told_replaced: Cell::default(),
             logging_exits: tokio::sync::Mutex::new(()),
+            synced: OnceCell::new(),
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
                 want,
@@ -431,6 +434,8 @@ pub struct NativeThread<C> {
     told_replaced: Cell<bool>,
     /// Held while exits are logged, so 2 callers do not log the same one.
     logging_exits: tokio::sync::Mutex<()>,
+    /// How the last sync of `close` went, once it ended.
+    synced: OnceCell<Result<(), Failure>>,
     pub(super) wakes: background::Wakes,
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
@@ -892,9 +897,9 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Stops the background commands and logs their exits. A resume takes a command without a
     /// logged exit for lost, and says so.
-    async fn end_commands(&self) {
+    async fn end_commands(&self) -> Result<(), Failure> {
         self.context.commands.stop_all().await;
-        let _ = self.log_exits().await;
+        self.log_exits().await
     }
 
     /// Runs one turn of `work`: a prompt's, a wake's, or a compaction's, which takes no steering
@@ -1233,24 +1238,26 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn stop_commands(&self) -> Vec<Exit> {
-        self.end_commands().await;
+        // `close` tries again and reports it.
+        let _ = self.end_commands().await;
         self.context.commands.unshown()
     }
 
     async fn close(&self) -> Result<(), Failure> {
         // Takes no exit: a `stop_command` that waits for one reports it before it is answered.
-        self.end_commands().await;
+        let exits = self.end_commands().await;
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
-        let released = self
-            .with_log(|log| match log.writer.take() {
-                Some(mut writer) => writer.sync(),
-                None => Ok(()),
-            })
-            .await;
+        let closed = self.with_log(|log| log.close()).await;
+        let synced = self.synced.get_or_init(|| exits.and(closed));
         // Last, so a slow server never keeps the log locked.
         self.mcp.close().await;
-        released.map_err(log_failure)
+        synced.clone()
+    }
+
+    fn unfinished_close(&self) -> Result<(), Failure> {
+        let synced = self.synced.get().cloned();
+        synced.unwrap_or_else(|| Err(not_synced()))
     }
 }
 
