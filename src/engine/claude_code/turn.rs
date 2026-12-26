@@ -1400,7 +1400,8 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
-    /// Decides whether a fetch may run. Only mode `auto` asks about one.
+    /// Decides whether a fetch may run. Mode `auto` has every one reviewed, and `ask` and `plan` ask
+    /// about one the user rejected.
     async fn fetch(
         &self,
         request_id: String,
@@ -1423,12 +1424,19 @@ impl<S: Sink> Turn<'_, S> {
             writes: 0,
             grant: None,
         };
-        let mode = self.thread.state.borrow().want.mode;
+        let (mode, rejected) = {
+            let state = self.thread.state.borrow();
+            let rejected = state.rejections.contains(&Subject::of(&asked));
+            (state.want.mode, rejected)
+        };
         let refused = match mode {
             _ if self.proposed.get() => Some(AFTER_PLAN.to_owned()),
             _ if cancel.is_cancelled() => Some(CANCELLED.to_owned()),
-            Mode::Auto => (self.granted(Callee::Unknown, &asked, check, &cancel).await).err(),
-            Mode::Ask | Mode::Full | Mode::Plan => None,
+            Mode::Ask | Mode::Plan if !rejected => None,
+            Mode::Auto | Mode::Ask | Mode::Plan => {
+                (self.granted(Callee::Unknown, &asked, check, &cancel).await).err()
+            }
+            Mode::Full => None,
         };
         if refused.is_none() {
             self.emit(Event::ToolRunning { call_id: &call.id });
@@ -1874,12 +1882,12 @@ fn failed(result: ResultLine, live: &Live) -> Failure {
         ErrorClass::Auth
     } else if refused && (live.limit.is_some() || text.starts_with("You've hit your")) {
         ErrorClass::UsageLimit
-    } else if result.terminal_reason.as_deref() == Some("prompt_too_long") {
+    } else if let Some("prompt_too_long" | REFILLED) = result.terminal_reason.as_deref() {
         ErrorClass::ContextOverflow
     } else {
         match status {
             Some(429) => ErrorClass::RateLimit,
-            Some(503 | 529) => ErrorClass::Overloaded,
+            Some(500 | 502 | 503 | 504 | 529) => ErrorClass::Overloaded,
             _ => ErrorClass::Internal,
         }
     };
