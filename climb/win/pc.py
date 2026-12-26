@@ -95,7 +95,7 @@ class Acp(winlab.Acp):
         self.t0 = time.perf_counter()
         self.p = subprocess.Popen(cmd, env=env, cwd=l.folder or l.dir / "work", stdin=stdin, stdout=stdout, stderr=open(l.dir / "err", "ab"), creationflags=0x08000000 | 0x200)
         stdin.close(); stdout.close(); self.p.stdin, self.p.stdout = to, back; self.pid, self.h = self.p.pid, int(self.p._handle)
-        self.ready = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
+        self.ready = self.call("initialize", {"protocolVersion": 1, **lab.NAMED, "clientCapabilities": {}})[1] - self.t0
     def call(self, method, params):
         if "cwd" in params and self.lab.folder: params = {**params, "cwd": str(self.lab.folder)}
         return super().call(method, params)

@@ -41,6 +41,7 @@
 # `tools` measures 1 and 4 calls of each tool in 3 real folders, warm and cold, and splits the time of a call into steps (tool-table.py).
 #   It builds every commit once more with symbols, 5 minutes each, and then plays about 25 minutes.
 #   `waits-<folder>.md` in the raw results names each wait for a woken thread, `wakes-<folder>.txt` what a trip to the pool costs there.
+# LAB_CLIENT=<name> names the client to cielR in all of these but `claude` and `judge`. It is Ciel (t3-code) unless you set it, and nobody when it is empty.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
@@ -53,7 +54,7 @@ export GIT_INDEX_FILE; GIT_INDEX_FILE=$(mktemp -u)
 trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 git read-tree "$lab"
 git rm -rqf --cached .github/workflows
-job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
+job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|; s|^env: {|env: { LAB_CLIENT: \"${LAB_CLIENT-t3-code}\",|")
 git update-index --add --cacheinfo "100644,$(git hash-object -w --stdin <<<"$job"),.github/workflows/run.yml"
 commit=$(git commit-tree "$(git write-tree)" -p "$lab" -m "Run $mode for $name")
 git push -q origin "$commit:refs/heads/$branch" 2>/dev/null || { echo "cannot push $branch, so nothing runs" >&2; exit 1; }

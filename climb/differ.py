@@ -11,6 +11,7 @@ the full traces of the plays that differ as JSON.
 Each play runs in namespaces of its own (Linux only, no root needed): no network but a loopback, on which the providers'
 host names lead to the fake server, an empty /tmp and /home, and process ids from 1. So paths, ports and process ids are
 the same in both plays, and no request can reach a provider. What is left to normalize is in `normal` and `shown_lines`, each with its reason.
+`LAB_CLIENT` names the client: Ciel (`t3-code`) unless it is set, and nobody when it is empty. cielR may send another client more.
 Into how many pieces a text was cut is no difference. The last lines of the run count them for A and B.
 
 When A and B differ, both play again, `TRIES` times in all, and `MORE` times when B does it only now and then:
@@ -393,7 +394,8 @@ def hello(data):
 # cielR's side
 # ---------------------------------------------------------------------------------------------------------------------
 
-CLIENT = {"name": "t3-code", "version": "0.0.0"}  # Ciel. cielR sends any other client more, such as the names of tools.
+NAME = os.environ.get("LAB_CLIENT", "t3-code")
+CLIENT = {"clientInfo": {"name": NAME, "version": "0.0.0"}} if NAME else {}
 
 class Agent:
     """A running `cielr acp`. Its lines are read by a thread, which answers its requests with the world's `policy`."""
@@ -551,7 +553,7 @@ class World:
     def agent(self, capabilities=None, cwd=WORK, **env):
         a = Agent(self, ["acp", "--route", self.route_id], self.environment(**env), cwd)
         if capabilities is None: capabilities = {"session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}
-        a.call("initialize", {"protocolVersion": 1, "clientInfo": CLIENT, "clientCapabilities": capabilities}); return a
+        a.call("initialize", {"protocolVersion": 1, **CLIENT, "clientCapabilities": capabilities}); return a
     def new(self, a, cwd=WORK, servers=(), mode="full"):
         answer = a.call("session/new", {"cwd": str(cwd), "mcpServers": list(servers)}); sid = (answer.get("result") or {}).get("sessionId", "none")
         if sid == "none" and not a.closed: self.note(f"the case broke: no session, {answer}")  # else all that follows is the same in A and B
@@ -1529,7 +1531,7 @@ def case_certs_fail(w):
 
 def case_client(w):
     """A client that writes odd JSON-RPC: broken lines, lines in pieces, several in 1 write, wrong ids and parameters, slow reads."""
-    rng = w.rng; make_files(w); a = Agent(w, ["acp", "--route", w.route_id], w.environment()); start = {"protocolVersion": rng.choice([1, 2, 99]), "clientCapabilities": rng.choice([{}, {"session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}, {"fs": {"readTextFile": True}, "x": 1}]), "clientInfo": {**CLIENT, "title": "é"}}
+    rng = w.rng; make_files(w); a = Agent(w, ["acp", "--route", w.route_id], w.environment()); start = {"protocolVersion": rng.choice([1, 2, 99]), "clientCapabilities": rng.choice([{}, {"session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}, {"fs": {"readTextFile": True}, "x": 1}]), "clientInfo": {**CLIENT.get("clientInfo", {}), "title": "é"}}
     if rng.random() < 0.3: a.call("session/new", {"cwd": str(WORK), "mcpServers": []})
     a.call("initialize", start); sid = w.new(a); other = "00000000-0000-4000-8000-000000000009"
     def line(method=None, params=None, **more): return json.dumps({"jsonrpc": "2.0", **({"method": method} if method else {}), **({"params": params} if params is not None else {}), **more}).encode() + b"\n"

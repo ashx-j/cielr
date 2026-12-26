@@ -204,7 +204,7 @@ class Acp(lab.Acp):
         self.pid, self.h = self.p.pid, int(self.p._handle)
         if l.pin: ok(k32.SetProcessAffinityMask(self.h, CIELR_CPU))
         ntdll.NtResumeProcess(self.h)
-        self.ready = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
+        self.ready = self.call("initialize", {"protocolVersion": 1, **lab.NAMED, "clientCapabilities": {}})[1] - self.t0
     def cpu(self):
         n = ctypes.c_ulonglong(); ok(k32.QueryProcessCycleTime(self.h, ctypes.byref(n))); return n.value / RATE
     def memory(self): m = memory(self.h); return {"set MiB": m.set / 2**20, "own set MiB": m.own_set / 2**20, "private MiB": m.private / 2**20}

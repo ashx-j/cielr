@@ -13,7 +13,8 @@ and its number of events. It takes 80 s: a turn with the 3 as tool calls, then 3
 answers shows its gain here, because the provider sends bursts of 1 to 10 reads about every 320 ms, and not 1 piece every 5 ms.
 `search` plays ls, find and grep in a project with git's files (search.py). The other scenarios search only a plain folder.
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
-shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
+shares cielR's. `LAB_CLIENT` names the client to cielR, here and in soak.py, trouble.py, winlab.py and pc.py: Ciel (`t3-code`) unless
+it is set, and nobody when it is empty. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
 import argparse, base64, ctypes, http.server, io, itertools, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
@@ -21,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
 MODEL = "gpt-6-astra"
 CPU = int(os.environ.get("LAB_CPU", 0))
+NAMED = {"clientInfo": {"name": name, "version": "0.0.0"}} if (name := os.environ.get("LAB_CLIENT", "t3-code")) else {}
 W = "alpha beta gamma delta sigma store fetch parse token index queue panic width chunk".split()
 
 def others(cpu):
@@ -345,7 +347,7 @@ class Acp:
         self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=theirs[0], stdout=theirs[1], stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
         if ours: self.p.stdin, self.p.stdout = ours[0].makefile("wb"), ours[1].makefile("rb"); [s.close() for s in ours + theirs]
         self.pid = self.p.pid
-        self.ready = self.call("initialize", {"protocolVersion": 2, "clientInfo": {"name": "t3-code", "version": "0.0.0"}, "clientCapabilities": CLIENT} if lab.real else {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
+        self.ready = self.call("initialize", {"protocolVersion": 2, **NAMED, "clientCapabilities": CLIENT} if lab.real else {"protocolVersion": 1, **NAMED, "clientCapabilities": {}})[1] - self.t0
     def send(self, m, params):
         self.id += 1; s = time.monotonic()
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.id, "method": m, "params": params}).encode() + b"\n"); self.p.stdin.flush()
