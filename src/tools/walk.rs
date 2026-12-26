@@ -18,6 +18,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
+use crate::limits::GIT_FILE_MAX_BYTES;
 use crate::project::{may_follow, read_file};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
@@ -279,7 +280,7 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         return Some(git.to_owned());
     }
     let first_line = |file: &Path| {
-        let line = read_file(file)?.lines().next()?.ok()?;
+        let line = read_file(file, GIT_FILE_MAX_BYTES)?.lines().next()?.ok()?;
         (!line.is_empty()).then_some(line)
     };
     let folder = git.parent()?;

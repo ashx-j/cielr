@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::instructions::{real, repo_root};
-use crate::limits::GIT_HEAD_MAX_BYTES;
+use crate::limits::{GIT_FILE_MAX_BYTES, GIT_HEAD_MAX_BYTES};
 use crate::project::{may_follow, read_file};
 
 /// Where a repository's HEAD points.
@@ -86,7 +86,7 @@ fn git_dir(dot_git: &Path) -> Option<PathBuf> {
 }
 
 fn read_text(file: &Path) -> Option<String> {
-    String::from_utf8(read_file(file)?).ok()
+    String::from_utf8(read_file(file, GIT_FILE_MAX_BYTES)?).ok()
 }
 
 /// What an approval for the project in `cwd` counts for: its folder, and for one in a git

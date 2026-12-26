@@ -4,20 +4,17 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, Prefix};
 
-use crate::limits::PROJECT_FILE_MAX_BYTES;
-
-/// What `file` holds. `None` when it is no regular file, or one of more than `PROJECT_FILE_MAX_BYTES`.
-pub fn read_file(file: &Path) -> Option<Vec<u8>> {
+/// What `file` holds. `None` when it is no regular file, or one of more than `most` bytes.
+pub fn read_file(file: &Path, most: usize) -> Option<Vec<u8>> {
     let file = open(file).ok()?;
     let metadata = file.metadata().ok()?;
-    let most = PROJECT_FILE_MAX_BYTES as u64;
-    if !metadata.is_file() || metadata.len() > most {
+    if !metadata.is_file() || metadata.len() > most as u64 {
         return None;
     }
     let mut text = Vec::with_capacity(metadata.len() as usize + 1);
     // It can grow after the look at its size.
-    file.take(most + 1).read_to_end(&mut text).ok()?;
-    (text.len() <= PROJECT_FILE_MAX_BYTES).then_some(text)
+    file.take(most as u64 + 1).read_to_end(&mut text).ok()?;
+    (text.len() <= most).then_some(text)
 }
 
 /// Opens a pipe at once, which otherwise waits for a writer. A file has to be waited for only while another
@@ -100,7 +97,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(1));
         }
-        let read = std::thread::spawn(move || read_file(&path));
+        let read = std::thread::spawn(move || read_file(&path, 1));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!read.is_finished());
         assert!(set(libc::F_SETLEASE, libc::F_UNLCK));

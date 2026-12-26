@@ -170,8 +170,12 @@ pub const GREP_LINE_MAX_BYTES: usize = MIB;
 /// Most `context` lines `grep` shows around a match. A larger value is lowered to this.
 pub const GREP_MAX_CONTEXT_LINES: usize = 50;
 
-/// Bytes of an ignore file or one of git's own. A larger one counts as missing.
-pub const PROJECT_FILE_MAX_BYTES: usize = MIB;
+/// Bytes of an ignore file. A larger one counts as missing. To compile the rules of 1 file takes up to
+/// 0.6 s and 200 MiB with this.
+pub const IGNORE_FILE_MAX_BYTES: usize = 256 * KIB;
+
+/// Bytes of 1 of git's own files, such as `HEAD`. A larger one counts as missing.
+pub const GIT_FILE_MAX_BYTES: usize = MIB;
 
 /// Bytes of the first line of a repository's `HEAD`. With a longer one the branch is unknown.
 pub const GIT_HEAD_MAX_BYTES: usize = KIB;
