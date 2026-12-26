@@ -32,9 +32,11 @@ pub struct IgnoreFile {
     named: HashMap<Vec<u8>, Vec<usize>>,
     /// Which rules can match others, and what their names have.
     wild: Vec<(usize, NameParts)>,
+    /// What it takes to find the rules that can match an entry, in looks at the start of a name.
+    looks: usize,
     /// All rules. Once it is there, no more of them are compiled alone.
     whole: OnceCell<Gitignore>,
-    /// How much longer it took so far than to ask `whole` about every entry, in looks at a name. After
+    /// How much longer it took so far than to ask `whole` about every entry, in looks. After
     /// `IGNORE_RULE_LOOKS` for each rule of the file, that is what happens.
     spent: Cell<usize>,
 }
@@ -84,6 +86,13 @@ impl IgnoreFile {
         for line in lines {
             rules.add(line);
         }
+        // The search for a name in `named`, and 3 for each text that can be anywhere in a name.
+        let inside = |(_, parts): &(usize, NameParts)| usize::from(!parts.inside.is_empty());
+        rules.looks = 8 + rules
+            .wild
+            .iter()
+            .map(|rule| 1 + 2 * inside(rule))
+            .sum::<usize>();
         if size > IGNORE_FILE_BYTES || rules.wild.len() > IGNORE_FILE_WILD_RULES {
             rules.spent.set(usize::MAX);
         }
@@ -131,7 +140,7 @@ impl IgnoreFile {
         let (first, second) = (can_match.next(), can_match.next());
         // To ask `whole` takes as long as to ask 1 rule.
         let questions = [first, second].iter().flatten().count();
-        let looks = self.wild.len() + questions * IGNORE_QUESTION_LOOKS;
+        let looks = self.looks + questions * IGNORE_QUESTION_LOOKS;
         let longer = looks.saturating_sub(IGNORE_QUESTION_LOOKS);
         self.spent.update(|spent| spent + longer);
         let Some(first) = first else {
