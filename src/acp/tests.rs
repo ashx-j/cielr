@@ -694,6 +694,15 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
             r#"id<any>","retryable":false"#.into(),
             format!(r#"id<any>",{session_id}gone>""#),
         ),
+        (
+            r#"offer turbo.""#.into(),
+            r#"offer turbo.","data":{"details":"The reasoning effort option does not offer turbo."}"#
+                .into(),
+        ),
+        (
+            r#""code":-32601,"message":"<any>""#.into(),
+            r#""code":-32601,"message":"<any>","data":{"details":"<any>"}"#.into(),
+        ),
     ] {
         assert_eq!(plain.matches(&ciels).count(), 1, "{ciels}");
         plain = plain.replace(&ciels, &others);
@@ -2923,7 +2932,9 @@ fn a_connection_has_1_initialize_before_anything_else() {
         acp.send(&[json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
             "params": {"cwd": scratch.work(), "mcpServers": []}})])
             .await;
-        assert_eq!(acp.next().await["error"]["code"], -32600);
+        let early = acp.next().await["error"].take();
+        assert_eq!(early["code"], -32600);
+        assert_eq!(early["data"], json!({"details": early["message"]}));
         acp.new_session(&scratch).await;
         acp.send(&[
             json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {
