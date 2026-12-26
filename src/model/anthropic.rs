@@ -823,9 +823,8 @@ impl WireUsage {
 
 /// What an event of the stream was.
 pub(super) enum Heard {
-    /// Nothing the model wrote.
+    /// The answer goes on.
     Nothing,
-    Output,
     Finished(Finished),
     /// The provider reported a failure, which the event's data describes.
     Failed,
@@ -848,19 +847,19 @@ impl Message {
             }
             "content_block_start" => {
                 if let Some(block) = event.content_block {
-                    on_event(StreamEvent::ItemAdded(block));
+                    on_event(StreamEvent::Item);
                     let open = Open {
                         block: serde_json::from_str(block.get())?,
                         deltas: Vec::new(),
                     };
                     self.open.insert(event.index, open);
                 }
-                Ok(Heard::Output)
+                Ok(Heard::Nothing)
             }
             "content_block_delta" => {
                 let (Some(open), Some(delta)) = (self.open.get_mut(&event.index), event.delta)
                 else {
-                    return Ok(Heard::Output);
+                    return Ok(Heard::Nothing);
                 };
                 if let Some(text) = delta.text {
                     on_event(StreamEvent::TextDelta(&text));
@@ -876,21 +875,20 @@ impl Message {
                 if let Some(json) = delta.partial_json {
                     open.add("input", &json);
                 }
-                Ok(Heard::Output)
+                Ok(Heard::Nothing)
             }
             "content_block_stop" => {
                 let Some(open) = self.open.remove(&event.index) else {
-                    return Ok(Heard::Output);
+                    return Ok(Heard::Nothing);
                 };
                 if open.deltas.iter().any(|(field, _)| *field == "thinking") {
                     on_event(StreamEvent::ReasoningDelta("\n\n"));
                 }
                 if let Some(item) = open.finish() {
                     items.push(item);
-                    let item = items.last().expect("just pushed");
-                    on_event(StreamEvent::ItemDone(item));
+                    on_event(StreamEvent::Item);
                 }
-                Ok(Heard::Output)
+                Ok(Heard::Nothing)
             }
             "message_delta" => {
                 self.usage.update(event.usage.unwrap_or_default());
@@ -977,7 +975,7 @@ mod tests {
 
     use super::*;
     use crate::model::responses::{Client, Request, Role, Timing, http_client, view};
-    use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
+    use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, run, sse_body};
     use crate::model::{Api, ErrorClass, ModelError};
     use crate::tools::TOOLS;
 
@@ -1129,6 +1127,57 @@ mod tests {
                     {"role": "user", "content": [text("go on")]},
                 ])
             );
+        });
+    }
+
+    #[test]
+    fn an_answer_that_breaks_off_before_it_showed_anything_is_paid_for_once_more() {
+        let start = |index: u32, block: Value| {
+            json!({"type": "content_block_start", "index": index, "content_block": block})
+                .to_string()
+        };
+        let delta = |index: u32, delta: Value| {
+            json!({"type": "content_block_delta", "index": index, "delta": delta}).to_string()
+        };
+        let silent = [
+            json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string(),
+            start(
+                0,
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            delta(0, json!({"type": "signature_delta", "signature": "c2ln"})),
+            start(
+                1,
+                json!({"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {}}),
+            ),
+            delta(
+                1,
+                json!({"type": "input_json_delta", "partial_json": "{\"command\""}),
+            ),
+        ];
+        let thought = delta(0, json!({"type": "thinking_delta", "thinking": "Hm"}));
+        let cut = |events: &[String]| {
+            let events: Vec<&str> = events.iter().map(String::as_str).collect();
+            Reply::Sse(vec![Part::Bytes(sse_body(&events)), Part::Cut])
+        };
+        let whole = || Reply::blocks(&[json!({"type": "text", "text": "Hi."})], "end_turn");
+        run(LIMIT, async {
+            for (replies, answered, streamed, requests) in [
+                (vec![cut(&silent), whole()], true, "Hi.", 2),
+                (vec![cut(&silent), cut(&silent), whole()], false, "", 2),
+                (
+                    vec![cut(&[&silent[..2], &[thought]].concat()), whole()],
+                    false,
+                    "(Hm)",
+                    1,
+                ),
+            ] {
+                let server = FakeServer::start(replies).await;
+                let (answer, shown) = send(&server, &[user("hi")]).await;
+                assert_eq!((answer.is_ok(), &*shown), (answered, streamed));
+                assert!(answer.is_err() || answer.unwrap().items.len() == 1);
+                assert_eq!(server.seen().len(), requests);
+            }
         });
     }
 

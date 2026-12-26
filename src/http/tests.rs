@@ -15,7 +15,8 @@ use rustls::{
 
 use super::proxy::Scheme;
 use super::*;
-use crate::model::testkit::run;
+use crate::model::responses::{self, Timing};
+use crate::model::testkit::{FakeCredentials, run};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -191,7 +192,10 @@ fn a_host_that_nobody_filled_in_fails_before_any_connection() {
     let request = Request::new("GET", url("http://{host}/a"));
     let error = run(LIMIT, async { plain().send(request, b"").await.map(drop) }).unwrap_err();
     assert!(matches!(error, Error::Unusable(..)), "{error:?}");
-    assert_eq!(error.to_string(), "builder error for url (http://{host}/a)");
+    assert_eq!(
+        error.to_string(),
+        "cannot send the request for url (http://{host}/a): Parsed Url is not a valid Uri"
+    );
     assert_eq!(error.cause(), "Parsed Url is not a valid Uri");
 }
 
@@ -498,7 +502,10 @@ fn a_request_goes_out_once() {
         assert_eq!(sent.cause(), "connection closed before message completed");
         assert_eq!(
             sent.to_string(),
-            format!("error sending request for url (http://127.0.0.1:{port}/)")
+            format!(
+                "error sending request for url (http://127.0.0.1:{port}/): {}",
+                sent.cause()
+            )
         );
     });
     server.join().unwrap();
@@ -1288,17 +1295,18 @@ fn a_connection_that_gets_free_goes_to_the_request_that_waits_and_its_own_is_kep
 
 #[test]
 fn a_certificate_for_another_name_or_from_nobody_fails() {
+    let refuse_client = |listener: TcpListener| {
+        let mut stream = secured(accept(&listener));
+        assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
+    };
     let ask = |config: ClientConfig, host: &str| {
-        let (port, _server) = serve(|listener| {
-            let mut stream = secured(accept(&listener));
-            assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
-        });
+        let (port, _server) = serve(refuse_client);
         let client = Client::with(Some(config.into()), Proxies::default());
         let request = Request::new("GET", url(format!("https://{host}:{port}/")));
         run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err()
     };
     let other_name = ask(trusting(), "127.0.0.1");
-    assert!(matches!(other_name, Error::Connect(..)), "{other_name:?}");
+    assert!(matches!(other_name, Error::Untrusted(..)), "{other_name:?}");
     assert!(
         other_name.cause().contains("certificate not valid"),
         "{}",
@@ -1310,6 +1318,26 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
         "{}",
         nobody.cause()
     );
+
+    // A model request is not sent again, but the user can try later. A second try would find
+    // nobody at the port.
+    let (port, _server) = serve(refuse_client);
+    let client = responses::Client::new(
+        Client::with(Some(trusting().into()), Proxies::default()),
+        format!("https://127.0.0.1:{port}/"),
+        FakeCredentials::new("token"),
+        Timing::default(),
+    );
+    let request = responses::Request {
+        prefix: b"{",
+        items: &[],
+    };
+    let failed = run(LIMIT, async {
+        client.send(&request, |_| ()).await.map(drop)
+    })
+    .unwrap_err();
+    assert!(failed.message.contains("not valid"), "{failed}");
+    assert!(failed.retryable);
 }
 
 /// `der` as a file of roots holds it.
@@ -1721,6 +1749,7 @@ fn a_socks_proxy_fails_every_request() {
     for address in ["http://a.test/", "https://a.test/"] {
         let request = Request::new("GET", url(address));
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
+        assert!(matches!(failed, Error::Unusable(..)), "{failed:?}");
         assert_eq!(failed.cause(), "unsupported scheme socks5");
     }
 }

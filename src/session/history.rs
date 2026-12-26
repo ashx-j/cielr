@@ -90,7 +90,7 @@ impl LogFile {
         }
     }
 
-    fn has_changed(&self) -> io::Error {
+    pub fn has_changed(&self) -> io::Error {
         let what = "something else changed it, resume the thread to read it again";
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
@@ -854,7 +854,7 @@ pub struct LogWriter {
     committed: u64,
     images: Arc<ImageStore>,
     /// A failed line could not be cut off. A later line would leave it in the middle of the
-    /// log, where it fails every load, so every later `append` fails. As the last line,
+    /// log, where it fails every load, so every later `append_all` fails. As the last line,
     /// loading ignores it.
     broken: bool,
     /// Makes the next `sync` fail, the way a failing disk does.
@@ -867,20 +867,21 @@ pub struct LogWriter {
 }
 
 impl LogWriter {
-    /// Writes a finished item as the next line of `history`'s log, then adds it to `history`,
-    /// which must be the one whose `lock` returned this writer. A `Compaction` drops every
-    /// earlier item from memory.
-    ///
-    /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
-    /// end. A write that fails, such as on a full disk, is cut off the file and leaves
-    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
-    /// something else cut the log or made its lines longer: the new one would follow a gap or half a
-    /// line, and no process could read the log again.
+    /// `append_all` for 1 item.
+    #[cfg(test)]
     pub fn append<B: Body>(&mut self, history: &mut History<B>, record: Record) -> io::Result<()> {
         self.append_all(history, vec![record])
     }
 
-    /// `append` for several items in one write: a write that fails leaves out all of them.
+    /// Writes finished items as the next lines of `history`'s log in 1 write, then adds them to
+    /// `history`, which must be the one whose `lock` returned this writer. A `Compaction` drops
+    /// every earlier item from memory.
+    ///
+    /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
+    /// end. A write that fails, such as on a full disk, is cut off the file and leaves
+    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
+    /// something else cut the log or made its lines longer: the new lines would follow a gap or half
+    /// a line, and no process could read the log again.
     pub fn append_all<B: Body>(
         &mut self,
         history: &mut History<B>,
@@ -904,8 +905,8 @@ impl LogWriter {
         })
     }
 
-    /// Makes every `append` after the next `appends` fail, as after a failed line that could not be
-    /// cut off.
+    /// Makes every `append_all` after the next `appends` fail, as after a failed line that could not
+    /// be cut off.
     #[cfg(test)]
     pub fn break_after(&mut self, appends: usize) {
         self.appends_left = appends;
