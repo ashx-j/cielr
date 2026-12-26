@@ -585,6 +585,45 @@ fn a_call_on_a_connection_the_server_closed_goes_out_on_a_new_one() {
     server.join().unwrap();
 }
 
+#[test]
+fn a_connection_whose_event_stream_ends_after_the_answer_is_used_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (answered, answers) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for _ in 0..4 {
+            let message = read_message(&mut stream);
+            let Some(id) = message.get("id") else {
+                let accepted = b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n";
+                stream.write_all(accepted).unwrap();
+                continue;
+            };
+            let result = format!(r#"{{"protocolVersion":"{SERVER_VERSION}","content":[]}}"#);
+            let event =
+                format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n\n");
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked";
+            let chunk = format!("{head}\r\n\r\n{:x}\r\n{event}\r\n", event.len());
+            stream.write_all(chunk.as_bytes()).unwrap();
+            if message["method"] == "tools/call" {
+                answers.recv().unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = Client::http(&HttpClients::default(), "ciel", &url, [], TIMING).unwrap();
+        for _ in 0..2 {
+            let sent = Cell::default();
+            client.call_tool("run", &args("{}"), &sent).await.unwrap();
+            answered.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    server.join().unwrap();
+}
+
 /// Reads one request, and gives the JSON-RPC message in it.
 fn read_message(stream: &mut impl Read) -> serde_json::Value {
     let mut head = Vec::new();
