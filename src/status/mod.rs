@@ -9,6 +9,7 @@
 //!   builder fills it: `chatgpt::build` reads the sign-in and the model list, `key::build` does
 //!   the same for a key route, and `claude::build` asks Claude Code.
 //! - `refresh_changed` does the same after a sign-in or sign-out, and never reuses a cache.
+//! - `refresh_serving` does the same in a process that serves the route.
 //! - `update` changes the cache from a running thread on the Claude route.
 //! - `read` and `Cache::model` are how the engine finds a model's effort levels, context
 //!   window and image input. `read_any_version` also takes a cache another version built.
@@ -25,7 +26,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,7 @@ use crate::limits;
 use crate::model::catalog::{ANTHROPIC_MODELS_URL, MODELS_URL, ModelInfo};
 use crate::model::responses::iso_8601;
 use crate::session::{private_dir, private_file, sync_dir};
+use crate::tasks::blocking;
 
 mod chatgpt;
 pub mod claude;
@@ -202,6 +204,12 @@ impl Cache {
     pub fn model(&self, id: &str) -> Option<&ModelInfo> {
         self.models.iter().find(|model| model.id == id)
     }
+
+    /// Whether another version built it, or its last refresh is longer ago than `MODELS_MAX_AGE`.
+    pub fn is_old(&self) -> bool {
+        let age = Duration::from_millis(now_ms().saturating_sub(self.built_at_ms));
+        self.version != identity::VERSION || (self.built_at_ms > 0 && age > limits::MODELS_MAX_AGE)
+    }
 }
 
 /// What a route's builder found: the cache's fields that come from the provider.
@@ -360,8 +368,8 @@ pub fn refresh(
     claude: &ClaudeEnv,
     sources: &Sources,
 ) -> Result<Cache, String> {
-    let deadline = Instant::now() + limits::STATUS_REFRESH_DEADLINE;
-    refresh_by(home, route, claude, sources, deadline, true)
+    let within = limits::STATUS_REFRESH_DEADLINE;
+    refresh_within(home, route, claude, sources, within, true)
 }
 
 /// `refresh` right after the sign-in of `route` changed. It never reuses the cache of a refresh it
@@ -372,69 +380,114 @@ pub fn refresh_changed(
     claude: &ClaudeEnv,
     sources: &Sources,
 ) -> Result<Cache, String> {
-    let deadline = Instant::now() + limits::STATUS_REFRESH_DEADLINE;
-    refresh_by(home, route, claude, sources, deadline, false)
+    let within = limits::STATUS_REFRESH_DEADLINE;
+    refresh_within(home, route, claude, sources, within, false)
 }
 
-/// `refresh`, ending by `deadline`. With `reuse` it takes the cache of a refresh it waited for.
-fn refresh_by(
+/// `refresh`, ending after `within`. With `reuse` it takes the cache of a refresh it waited for.
+fn refresh_within(
     home: &Path,
     route: Route,
     claude: &ClaudeEnv,
     sources: &Sources,
-    deadline: Instant,
+    within: Duration,
+    reuse: bool,
+) -> Result<Cache, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(crate::limits::BLOCKING_THREADS)
+        .build()
+        .map_err(unusable)?;
+    runtime.block_on(async {
+        let sign_in = OnceCell::new();
+        let refreshed = refresh_with(home, route, claude, sources, &sign_in, within, reuse).await;
+        // The provider may have replaced the token of the request that the deadline cut.
+        if let Some(chatgpt) = sign_in.get() {
+            let saved = chatgpt.finish_refreshes();
+            let _ = tokio::time::timeout(limits::STATUS_TOKEN_SAVE_WAIT, saved).await;
+        }
+        refreshed
+    })
+}
+
+/// `refresh` in a process that serves the native route `route`, on its runtime and within
+/// `MODELS_REFRESH_DEADLINE`. `chatgpt` is the process's sign-in, which awaits a token refresh at
+/// the exit.
+pub async fn refresh_serving(
+    home: &Path,
+    route: Route,
+    sources: &Sources,
+    chatgpt: Option<&ChatGpt>,
+) -> Result<Cache, String> {
+    let (claude, within) = (ClaudeEnv::default(), limits::MODELS_REFRESH_DEADLINE);
+    let sign_in = chatgpt.cloned().map_or_else(OnceCell::new, OnceCell::from);
+    refresh_with(home, route, &claude, sources, &sign_in, within, true).await
+}
+
+fn unusable(error: io::Error) -> String {
+    format!("cielR could not use its status cache: {error}")
+}
+
+/// `sign_in` is the one to use on the ChatGPT route, or gets the one this makes.
+async fn refresh_with(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    sources: &Sources,
+    sign_in: &OnceCell<ChatGpt>,
+    within: Duration,
     reuse: bool,
 ) -> Result<Cache, String> {
     let started = now_ms();
-    let failed = |error: io::Error| format!("cielR could not use its status cache: {error}");
+    let deadline = tokio::time::Instant::now() + within;
     let late = || {
         format!(
             "the status refresh did not finish within {} s",
-            limits::STATUS_REFRESH_DEADLINE.as_secs()
+            within.as_secs()
         )
     };
-    let lock = lock_file(home, route).map_err(failed)?;
-    // Polled, so the wait ends at the deadline too.
+    let lock = {
+        let home = home.to_owned();
+        blocking(move || lock_file(&home, route)).await
+    };
+    let lock = lock.map_err(unusable)?;
+    // Polled, so the wait ends at the deadline too, and takes no thread of the blocking pool, which
+    // the refresh that has the lock needs.
     let mut waited = false;
     loop {
         match lock.try_lock() {
             Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                 waited = true;
-                std::thread::sleep(limits::STATUS_LOCK_POLL);
+                tokio::time::sleep(limits::STATUS_LOCK_POLL).await;
             }
             Err(fs::TryLockError::WouldBlock) => return Err(late()),
-            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+            Err(fs::TryLockError::Error(error)) => return Err(unusable(error)),
         }
     }
 
     // A refresh that ran while this one waited built the cache this one would build.
-    let previous = read(home, route, claude);
+    let previous = {
+        let (home, claude) = (home.to_owned(), claude.clone());
+        blocking(move || read(&home, route, &claude)).await
+    };
     if let Some(cache) = previous
         .as_ref()
         .filter(|c| reuse && waited && c.built_at_ms >= started)
     {
         return Ok(cache.clone());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(crate::limits::BLOCKING_THREADS)
-        .build()
-        .map_err(failed)?;
-    let deadline = tokio::time::Instant::from_std(deadline);
-    let built = runtime.block_on(async {
-        let sign_in = OnceCell::new();
-        let build = build(home, route, claude, sources, previous.as_ref(), &sign_in);
-        let built = tokio::time::timeout_at(deadline, build).await;
-        // The provider may have replaced the token of the request that the deadline cut.
-        if let Some(chatgpt) = sign_in.get() {
-            let saved = chatgpt.finish_refreshes();
-            let _ = tokio::time::timeout(limits::STATUS_TOKEN_SAVE_WAIT, saved).await;
-        }
-        built
-    });
-    let built = built.map_err(|_| late())??;
-    store(home, route, claude, built, previous, now_ms()).map_err(failed)
+    let build = build(home, route, claude, sources, sign_in, previous.as_ref());
+    let built = tokio::time::timeout_at(deadline, build)
+        .await
+        .map_err(|_| late())??;
+    let (home, claude) = (home.to_owned(), claude.clone());
+    blocking(move || {
+        let _lock = lock;
+        store(&home, route, &claude, built, previous, now_ms())
+    })
+    .await
+    .map_err(unusable)
 }
 
 /// Changes the cache of `route` to what `change` makes of it, `None` leaving it. Gives up
@@ -510,8 +563,8 @@ async fn build(
     route: Route,
     claude: &ClaudeEnv,
     sources: &Sources,
-    previous: Option<&Cache>,
     sign_in: &OnceCell<ChatGpt>,
+    previous: Option<&Cache>,
 ) -> Result<Built, String> {
     match route {
         Route::ChatGpt => chatgpt::build(home, sources, sign_in).await,

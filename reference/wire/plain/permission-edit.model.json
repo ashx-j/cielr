@@ -1,0 +1,64 @@
+{
+  "files": {
+    "work/notes.txt": "one\ntwo\nthree\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "notes.txt",
+            "edits": [
+              {
+                "oldText": "one",
+                "newText": "1"
+              },
+              {
+                "oldText": "three",
+                "newText": "3"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        60,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "notes.txt",
+            "content": "hello\n"
+          }
+        }
+      ],
+      "usage": [
+        9700,
+        9600,
+        60,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Done."
+      ],
+      "usage": [
+        9800,
+        9600,
+        20,
+        0
+      ]
+    }
+  ],
+  "after": {
+    "work/notes.txt": "hello\n"
+  }
+}

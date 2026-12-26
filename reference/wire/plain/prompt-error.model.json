@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "status": 429,
+      "body": {
+        "error": {
+          "code": "subscription_sharing_usage_limit_exceeded",
+          "message": "The plan's limit is reached.",
+          "resets_at": 1893456000
+        }
+      }
+    }
+  ]
+}
