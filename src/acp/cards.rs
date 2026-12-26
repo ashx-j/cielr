@@ -62,19 +62,35 @@ pub fn detailed_tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
 }
 
 /// The change a `write` or `edit` asks for, which a client that shows no `rawInput` needs in the
-/// permission request: each replacement of an `edit`, and the whole file of a `write`.
+/// permission request: always 1 `diff`, because some clients show only the first one. It holds the
+/// whole file, or only the replacements of an `edit` that does not fit or whose file is not shown.
 pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallContent<'a>> {
     let Some(path) = call.location else {
         return Vec::new();
     };
     match call.input {
-        Input::Edit(args) => (args.edits.iter())
-            .map(|edit| ToolCallContent::diff(path, Some(&edit.old_text), &edit.new_text))
-            .collect(),
+        Input::Edit(args) => {
+            let old = present_text(path).await.ok().flatten();
+            if let Some(old) = old
+                && let Ok(new) = args.applied(&old)
+            {
+                return vec![ToolCallContent::Diff {
+                    path: path.to_string_lossy(),
+                    old_text: Some(LongText(old.into())),
+                    new_text: LongText(new.into()),
+                }];
+            }
+            let joined = |texts: Vec<&str>| LongText(texts.join("\n...\n").into());
+            let edits = args.edits.iter();
+            let (old, new) = edits.map(|edit| (&*edit.old_text, &*edit.new_text)).unzip();
+            vec![ToolCallContent::Diff {
+                path: path.to_string_lossy(),
+                old_text: Some(joined(old)),
+                new_text: joined(new),
+            }]
+        }
         Input::Write(args) => {
-            let file = path.to_owned();
-            let old = tasks::spawn_blocking(move || old_text(&file)).await;
-            let (old_text, unshown) = match old.unwrap_or(Err(())) {
+            let (old_text, unshown) = match present_text(path).await {
                 Ok(old_text) => (old_text, false),
                 Err(()) => (None, true),
             };
@@ -96,8 +112,15 @@ pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallConten
     }
 }
 
-/// The text of the file that a `write` to `path` replaces, `None` without one. Fails for a file that
-/// cannot be shown, such as a private one, whose write fails after the question. A command may move
+/// `old_text` on a thread that may block.
+async fn present_text(path: &Path) -> Result<Option<String>, ()> {
+    let path = path.to_owned();
+    let read = tasks::spawn_blocking(move || old_text(&path));
+    read.await.unwrap_or(Err(()))
+}
+
+/// The text of the file that a call to `path` changes, `None` without one. Fails for a file that
+/// cannot be shown, such as a private one, whose change fails after the question. A command may move
 /// the file or let it grow meanwhile, so it checks the open file, and what it reads. It blocks.
 fn old_text(path: &Path) -> Result<Option<String>, ()> {
     let private = Private::of_prompt(&[]);
