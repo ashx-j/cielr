@@ -406,21 +406,22 @@ fn a_tls_connection_opened_ahead_serves_the_first_request() {
     server.join().unwrap();
 }
 
-/// Windows may ask the network about a certificate for seconds, and other threads of cielR go on.
-#[test]
+/// A client that trusts everyone for whom `check` does not fail.
 #[cfg(windows)]
-fn the_runtime_goes_on_while_a_certificate_is_checked() {
-    use std::sync::{Mutex, mpsc};
-
+fn checking(check: impl Fn() -> Result<(), rustls::Error> + Send + Sync + 'static) -> Client {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
 
-    /// Trusts everyone once it has heard from the runtime.
-    #[derive(Debug)]
-    struct Waiting(tokio::sync::Notify, Mutex<mpsc::Receiver<()>>);
+    struct Checking<C>(C);
 
-    impl ServerCertVerifier for Waiting {
+    impl<C> std::fmt::Debug for Checking<C> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Checking")
+        }
+    }
+
+    impl<C: Fn() -> Result<(), rustls::Error> + Send + Sync> ServerCertVerifier for Checking<C> {
         fn verify_server_cert(
             &self,
             _: &CertificateDer<'_>,
@@ -429,10 +430,7 @@ fn the_runtime_goes_on_while_a_certificate_is_checked() {
             _: &[u8],
             _: UnixTime,
         ) -> Result<ServerCertVerified, rustls::Error> {
-            self.0.notify_one();
-            let heard = self.1.lock().unwrap().recv_timeout(LIMIT / 2);
-            heard.map_err(|_| rustls::Error::General("the runtime stood still".into()))?;
-            Ok(ServerCertVerified::assertion())
+            (self.0)().map(|()| ServerCertVerified::assertion())
         }
 
         fn verify_tls12_signature(
@@ -461,27 +459,86 @@ fn the_runtime_goes_on_while_a_certificate_is_checked() {
         }
     }
 
+    let mut config = trusting();
+    (config.dangerous()).set_certificate_verifier(Arc::new(Checking(check)));
+    Client::with(Some(config.into()), Proxies::default())
+}
+
+/// Windows may ask the network about a certificate for seconds, and other threads of cielR go on.
+#[test]
+#[cfg(windows)]
+fn the_runtime_goes_on_while_a_certificate_is_checked() {
     let (port, server) = serve(|listener| {
         let mut stream = secured(accept(&listener));
         read_head(&mut stream);
         stream.write_all(OK).unwrap();
         stream.flush().unwrap();
     });
-    let (heard, hears) = mpsc::channel();
-    let waiting = Arc::new(Waiting(tokio::sync::Notify::new(), Mutex::new(hears)));
-    let mut config = trusting();
-    (config.dangerous()).set_certificate_verifier(waiting.clone());
+    let (heard, hears) = std::sync::mpsc::channel();
+    let hears = std::sync::Mutex::new(hears);
+    let began = Arc::new(tokio::sync::Notify::new());
+    let begins = began.clone();
+    let client = checking(move || {
+        begins.notify_one();
+        let heard = hears.lock().unwrap().recv_timeout(LIMIT / 2);
+        heard.map_err(|_| rustls::Error::General("the runtime stood still".into()))
+    });
     run(LIMIT, async {
-        let client = Client::with(Some(config), Proxies::default());
         let get = Request::new("GET", url(format!("https://localhost:{port}/")));
         let other = async {
-            waiting.0.notified().await;
+            began.notified().await;
             heard.send(()).unwrap();
         };
         let (answer, ()) = tokio::join!(client.send(get, b""), other);
         assert_eq!(body_of(&mut answer.unwrap()).await.unwrap(), b"hello");
     });
     server.join().unwrap();
+}
+
+/// A check goes on when its request is cancelled, and the next ones wait for it.
+#[test]
+#[cfg(windows)]
+fn cancelled_requests_leave_1_certificate_check_behind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (port, server) = serve(|listener| {
+        let cancelled: Vec<_> = (0..4).map(|_| accept(&listener)).collect();
+        let answering = cancelled.into_iter().map(|stream| {
+            std::thread::spawn(move || {
+                let mut stream = secured(stream);
+                let mut head = [0; 1000];
+                let asked = stream.read(&mut head).is_ok_and(|read| read > 0);
+                if asked {
+                    stream.write_all(OK).unwrap();
+                    stream.flush().unwrap();
+                }
+            })
+        });
+        for answering in answering.collect::<Vec<_>>() {
+            answering.join().unwrap();
+        }
+    });
+    let checks = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counted = checks.clone();
+    let client = checking(move || {
+        let [now, most] = &*counted;
+        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        now.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    });
+    run(LIMIT, async {
+        let get = || Request::new("GET", url(format!("https://localhost:{port}/")));
+        for _ in 0..3 {
+            let cancelled = Duration::from_millis(300);
+            let cancelled = tokio::time::timeout(cancelled, client.send(get(), b"")).await;
+            assert!(cancelled.is_err());
+        }
+        let mut answer = client.send(get(), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+    assert_eq!(checks[1].load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1683,7 +1740,8 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
         stream.write_all(OK).unwrap();
         stream.flush().unwrap();
     }
-    for over_tls in [false, true] {
+    // TLS can end with a word of its own, or with the connection.
+    for (over_tls, says_so) in [(false, false), (true, true), (true, false)] {
         let (close, closes) = std::sync::mpsc::channel();
         let (port, server) = serve(move |listener| {
             let mut stream = accept(&listener);
@@ -1692,8 +1750,10 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
                 let mut stream = secured(stream);
                 answer_once(&mut stream);
                 closes.recv().unwrap();
-                stream.conn.send_close_notify();
-                stream.flush().unwrap();
+                if says_so {
+                    stream.conn.send_close_notify();
+                    stream.flush().unwrap();
+                }
             } else {
                 answer_once(&mut stream);
                 closes.recv().unwrap();

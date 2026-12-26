@@ -13,6 +13,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, IoState};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 
 use super::url::bare;
@@ -79,7 +80,7 @@ impl Link {
             let processed;
             (tls, processed) = processed_flight(tls).await?;
             poll_fn(|cx| {
-                tls.after_records(cx, &processed);
+                tls.after_records(cx, false, &processed);
                 Poll::Ready(())
             })
             .await;
@@ -255,7 +256,7 @@ impl Tls {
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let read = ready!(self.poll_records(cx))?;
         let processed = self.session.process_new_packets();
-        self.after_records(cx, &processed);
+        self.after_records(cx, read == 0, &processed);
         processed.map_err(invalid)?;
         Poll::Ready(Ok(read))
     }
@@ -272,9 +273,15 @@ impl Tls {
         }
     }
 
-    /// Sends what rustls has to say about the records it `processed`, unless they end the connection.
-    fn after_records(&mut self, cx: &mut Context<'_>, processed: &Result<IoState, rustls::Error>) {
-        let ended = (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
+    /// Sends what rustls has to say about the records it `processed`, unless the connection ended with
+    /// them, or without a word of TLS (`is_cut`). A request that still waits has not gone out then.
+    fn after_records(
+        &mut self,
+        cx: &mut Context<'_>,
+        is_cut: bool,
+        processed: &Result<IoState, rustls::Error>,
+    ) {
+        let ended = is_cut || (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
         let answers = self.session.wants_write() && !self.session.is_handshaking() && !ended;
         if answers || processed.is_err() {
             // The answer to a key update, or the alert that says why the connection ends. It goes
@@ -313,18 +320,23 @@ fn invalid(error: rustls::Error) -> io::Error {
 }
 
 /// Lets rustls process what was read of a handshake. Windows checks the server's certificate itself
-/// then, and may ask the network about it for up to 10 s, so that runs on the blocking pool.
+/// then, and may ask the network about it for up to 10 s, so that runs on the blocking pool. Only 1
+/// runs at a time, since it goes on when its request is cancelled, and many would fill the pool.
 async fn processed_flight(
     mut tls: Box<Tls>,
 ) -> io::Result<(Box<Tls>, Result<IoState, rustls::Error>)> {
+    static CHECKING: Semaphore = Semaphore::const_new(1);
+    if !cfg!(windows) {
+        let processed = tls.session.process_new_packets();
+        return Ok((tls, processed));
+    }
+    let checking = CHECKING.acquire().await.map_err(io::Error::other)?;
     let process = move || {
+        let _checking = checking;
         let processed = tls.session.process_new_packets();
         (tls, processed)
     };
-    match cfg!(windows) {
-        true => Ok(spawn_blocking(process).await?),
-        false => Ok(process()),
-    }
+    Ok(spawn_blocking(process).await?)
 }
 
 /// A link as rustls reads and writes it. `WouldBlock` stands for a wait, whose waker is set.
