@@ -41,7 +41,7 @@ pub fn never_waits(file: &File) -> bool {
 /// that `never_waits`.
 #[cfg(target_os = "linux")]
 pub fn read(file: &File, buffer: &mut [u8], at: u64) -> usize {
-    if !is_cached(file, at, buffer.len() + LOOK_AHEAD) {
+    if !*HAS_CACHESTAT || !is_cached(file, at, buffer.len() + LOOK_AHEAD) {
         return 0;
     }
     read_now(file, buffer, at).unwrap_or(0)
@@ -62,6 +62,19 @@ pub fn read_now(file: &File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
     usize::try_from(read).map_err(|_| io::Error::last_os_error())
 }
 
+/// The number of `cachestat` on every processor we build for. `libc` lacks it for musl.
+#[cfg(target_os = "linux")]
+const CACHESTAT: libc::c_long = 451;
+
+/// Whether the kernel knows `cachestat`, which Linux has since 6.5.
+#[cfg(target_os = "linux")]
+static HAS_CACHESTAT: LazyLock<bool> = LazyLock::new(|| {
+    let none = std::ptr::null_mut::<u64>();
+    // SAFETY: without a file the call reads and writes nothing.
+    unsafe { libc::syscall(CACHESTAT, -1, none, none, 0) };
+    io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+});
+
 /// How far past a read its look at the page cache goes. A cached page can carry the kernel's mark to
 /// order the ones after it, as far as the disk reads ahead, which is 128 KiB by default. This is not
 /// enough for a disk set to read further ahead, as btrfs is with 4 MiB, but a look that far with every
@@ -76,8 +89,6 @@ const LOOK_AHEAD: usize = 1024 * 1024;
 fn is_cached(file: &File, at: u64, len: usize) -> bool {
     use std::os::fd::AsRawFd;
 
-    // The number of `cachestat` on every processor we build for. `libc` lacks it for musl.
-    const CACHESTAT: libc::c_long = 451;
     static PAGE: LazyLock<u64> = LazyLock::new(|| {
         // SAFETY: the call takes no pointer.
         unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }

@@ -1886,21 +1886,31 @@ impl<C: Credentials> Client<C> {
         // The connect and answer deadlines live only until the answer arrives, so no timer of
         // theirs fires while the stream runs. Neither does the memory of sending, on the heap.
         let answer = Box::pin(async {
-            let connected = timeout(self.timing.connect, async {
-                way.http.connect(self.head(way, token)?).await
-            });
-            let connected = (connected.await)
-                .map_err(|_| NoAnswer::Deadline("connect"))?
-                .map_err(NoAnswer::Http)?;
-            // The end of a refused upload leaves time to classify what the provider said so far.
-            let refused_until = first_event - MODEL_REFUSAL_PAUSE;
-            unread::CLIENT.before_request().await;
-            let answer = connected.stream(&body, refused_until).await;
-            answer.map_err(|why| match why {
-                Unanswered::Http(error) => NoAnswer::Http(error),
-                Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
-                Unanswered::Body(Stop::Closed) => unreachable!("only a broken upload is closed"),
-            })
+            loop {
+                let connected = timeout(self.timing.connect, async {
+                    way.http.connect(self.head(way, token)?).await
+                });
+                let connected = (connected.await)
+                    .map_err(|_| NoAnswer::Deadline("connect"))?
+                    .map_err(NoAnswer::Http)?;
+                // The end of a refused upload leaves time to classify what the provider said so far.
+                let refused_until = first_event - MODEL_REFUSAL_PAUSE;
+                unread::CLIENT.before_request().await;
+                let answer = connected.stream(&body, refused_until).await;
+                // The provider got nothing, so this is still the same try. A new connection is never
+                // stale.
+                if let Err(Unanswered::Http(http::Error::Stale(..))) = answer {
+                    body.whole.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                return answer.map_err(|why| match why {
+                    Unanswered::Http(error) => NoAnswer::Http(error),
+                    Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
+                    Unanswered::Body(Stop::Closed) => {
+                        unreachable!("only a broken upload is closed")
+                    }
+                });
+            }
         });
         let answer = (timeout_at(first_event, answer).await)
             .unwrap_or_else(|_| Err(NoAnswer::Deadline("answer")));
@@ -2971,6 +2981,59 @@ mod tests {
             assert!(!error.retryable);
             assert!(started.elapsed() < Duration::from_millis(500));
         });
+    }
+
+    /// The server resets the connection it kept, and cielR has not heard of it when it asks again.
+    #[test]
+    fn a_request_on_a_connection_the_server_closed_goes_out_on_a_new_one_at_once() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (reset, resets) = std::sync::mpsc::channel();
+        let (done, dropped) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let answer = || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n0\r\n\r\n") {
+                    let mut read = [0; 4096];
+                    let count = stream.read(&mut read).unwrap();
+                    request.extend_from_slice(&read[..count]);
+                }
+                let events = sse_body(&[CREATED, MESSAGE_DONE, COMPLETED]);
+                let length = events.len();
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n";
+                write!(stream, "{head}content-length: {length}\r\n\r\n").unwrap();
+                stream.write_all(&events).unwrap();
+                stream
+            };
+            let kept = answer();
+            resets.recv().unwrap();
+            let options = socket2::SockRef::from(&kept);
+            options.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(kept);
+            done.send(()).unwrap();
+            answer();
+        });
+        run(LIMIT, async {
+            // No retry may be counted for it.
+            let timing = Timing {
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(url.clone(), timing);
+            send_text(&client, &[user("hi")]).await.0.unwrap();
+            let url = Url::parse(&url).unwrap();
+            while !client.http.is_connected(&url) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            reset.send(()).unwrap();
+            // Blocks the runtime, so that it cannot see the reset.
+            dropped.recv().unwrap();
+            send_text(&client, &[user("hi")]).await.0.unwrap();
+        });
+        server.join().unwrap();
     }
 
     #[test]
