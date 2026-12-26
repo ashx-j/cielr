@@ -208,6 +208,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
 - These fields are left out: the `name` of a tool call, the `line` of a location, which is where a `read` starts, the `description` of a mode, and the route in `agentInfo.title`.
 - A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
+- No `usage_update` comes when a thread is opened. Another client gets one ("ACP: sessions"). After a first turn that was interrupted, or a crash right after a compaction, its `used` is cielR's estimate and not the provider's count.
 - `session/list`, `session/delete` and `session/load` do not exist, because Ciel keeps its own list and history of threads.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
@@ -259,6 +260,7 @@ The models come from the route's status cache. On the routes other than `claude`
 - **On the Claude route a fork can start from any turn since the thread's last compaction.** Claude Code forgets message ids from before a compaction. A fork from an older turn fails with `session_missing`, and Ciel then falls back to its own handoff (`ProviderTurnStartService.ts:1498-1512`). While a turn runs that has already compacted, every fork fails this way, also one without `_meta`, until that turn ends. The other routes can fork from any turn.
 - **Rollback is a fork.** To roll a thread back to a turn, Ciel forks from that turn and carries on in the fork. See `CIEL-PLAN.md` phase F.
 - Every activation (`new`, `resume`, `fork`) carries `mcpServers`. cielR uses the newest URL and headers each time, sends those headers unchanged, and never stores them.
+- After the `available_commands_update` of a `session/resume`, `session/load` or `session/fork`, another client than Ciel gets a `usage_update` without `_meta`, with what the thread's last model request or compaction left in the context. It does not come for a thread without one, or before cielR knows the model's window.
 - `session/close` stops the thread's model process and its background commands, sends each command's final exit update, then answers the close and releases the session. A turn that still runs is cancelled, and its prompts get their `cancelled` before that. A close of a session that is not open is answered `{}` too. When the last write of the log fails, the close fails with class `internal`, and the session is released all the same.
 
 **The history for other clients.** Ciel gets none of these 3 methods.
@@ -273,7 +275,7 @@ The models come from the route's status cache. On the routes other than `claude`
   - A compaction comes as `completed`, with its summary.
   - Of an answer that broke off ("A broken answer") nothing comes, because the log holds only the one after it.
   - Of an answer that the user stopped nothing comes, because the log does not hold it. The model does not get it either.
-  - There is no `usage_update` and no `notice`.
+  - There is no `notice`, and no `usage_update` but the one after the answer.
   - The log of an older cielR does not say how a call ended. Such a call gets its output in an update without a `status`, and no diff, todo list or plan. Such a log also does not say what the user typed, so a message comes as the client sent it, without what cielR leaves out for the Auto reviewer ("What the user typed").
 
   The client gets the next part of the thread once it left at most 256 KiB unread. While a turn or another load of the thread runs in this process, the load fails with class `session_busy` and changes nothing. A prompt that comes during the load starts after it. A `session/cancel` or `session/close` ends the load, also before its first update, and it fails with class `internal` and `retryable: true`. After a cancel the thread may be open.
