@@ -623,7 +623,14 @@ impl Error {
             | Error::Connect(_, cause)
             | Error::Stale(_, cause)
             | Error::Send(_, cause)
-            | Error::Body(cause) => cause.to_string(),
+            | Error::Body(cause) => {
+                let mut why = cause.to_string();
+                // rustls ends its text about a missing `close_notify` with a link to its own docs.
+                if let Some(link) = why.find(": https://docs.rs/") {
+                    why.truncate(link);
+                }
+                why
+            }
         }
     }
 }
