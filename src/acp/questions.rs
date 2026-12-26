@@ -7,7 +7,7 @@ use super::agent::{
     Choice, Choices, ElicitationMode, ElicitationRequest, FormField, FormMeta, FormSchema,
     SchemaKind,
 };
-use super::client::{Answer, AnswerMeta, ElicitationResponse};
+use super::client::{Answer, AnswerMeta, ElicitationResponse, Sender};
 use super::common::{SessionId, ToolCallId};
 use super::peer::Received;
 use crate::tools::user::{self, Question, Reply};
@@ -93,9 +93,11 @@ pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
             values
         })
         .collect();
+    let sender = AnswerMeta::sender(meta);
     Some(Reply {
         order: answer.order,
-        by_user: AnswerMeta::by_user(meta),
+        by_user: sender == Some(Sender::User),
+        by_other: sender == Some(Sender::Other),
         answers,
     })
 }

@@ -5,6 +5,7 @@
     reason = "the environment prefix is used once the subcommands exist"
 )]
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 
@@ -66,6 +67,24 @@ pub const TEST_ANTHROPIC_URL_ENV: &str = "CIELR_TEST_ANTHROPIC_URL";
 #[cfg(test)]
 pub const TEST_CLAUDE_WARM_ENV: &str = "CIELR_TEST_CLAUDE_WARM_MS";
 
+/// `cielr <arguments>` for the user's terminal, which lacks the variable that moved cielR's folder.
+/// An `auth` error names it.
+pub fn terminal_command(arguments: &str) -> String {
+    let home = std::env::var_os(HOME_ENV).filter(|home| !home.is_empty());
+    command_in(home.as_deref(), arguments)
+}
+
+fn command_in(home: Option<&OsStr>, arguments: &str) -> String {
+    let set = home.map(|home| {
+        let home = home.to_string_lossy();
+        match cfg!(windows) {
+            true => format!("$env:{HOME_ENV}='{}'; ", home.replace('\'', "''")),
+            false => format!("{HOME_ENV}='{}' ", home.replace('\'', r"'\''")),
+        }
+    });
+    format!("{}{NAME} {arguments}", set.unwrap_or_default())
+}
+
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.
 pub fn home() -> io::Result<PathBuf> {
@@ -74,5 +93,23 @@ pub fn home() -> io::Result<PathBuf> {
         _ => std::env::home_dir()
             .map(|home| home.join(HOME_DIR))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::command_in;
+
+    #[test]
+    fn a_command_for_the_terminal_names_the_folder_that_the_terminal_does_not_know() {
+        assert_eq!(command_in(None, "login openai"), "cielr login openai");
+        let moved = command_in(Some(OsStr::new("/a b's")), "login openai");
+        let expected = match cfg!(windows) {
+            true => "$env:CIELR_HOME='/a b''s'; cielr login openai",
+            false => r"CIELR_HOME='/a b'\''s' cielr login openai",
+        };
+        assert_eq!(moved, expected);
     }
 }

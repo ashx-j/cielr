@@ -95,12 +95,17 @@ async fn search(toolbox: &Toolbox) -> String {
 
 /// Lets the user answer what a search asks with `answer`, and returns how often it asked.
 async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
+    answer_form(toolbox, answer, by_user, false).await
+}
+
+async fn answer_form(toolbox: &Toolbox, answer: &str, by_user: bool, by_other: bool) -> usize {
     let asked = Cell::new(0);
     let ask = async |_: &Question| {
         asked.set(asked.get() + 1);
         Some(Reply {
             order: 0,
             by_user,
+            by_other,
             answers: vec![vec![answer.to_owned()]],
         })
     };
@@ -341,14 +346,22 @@ fn a_projects_server_starts_only_after_the_user_approved_this_very_entry() {
         let place = Place::new();
         let entry = stdio_entry(&place.starts());
         place.project_file(json!({"files": entry}));
-        for (answer, by_user) in [("no", true), ("always", false)] {
+        // Another agent's answer leaves the question open. One that nobody signed does not.
+        for (answer, by_user, by_other) in [
+            ("no", true, false),
+            ("no", false, false),
+            ("always", false, false),
+            ("no", false, true),
+            ("always", false, true),
+        ] {
             let toolbox = place.session().await;
             let text = search(&toolbox).await;
             assert!(text.contains("has not approved it"), "{text}");
-            assert_eq!(approve(&toolbox, answer, by_user).await, 1);
-            assert_eq!(approve(&toolbox, "always", true).await, 0, "asked once");
+            assert_eq!(answer_form(&toolbox, answer, by_user, by_other).await, 1);
             assert!(search(&toolbox).await.contains("is not used"));
             assert!(call(&toolbox, "files", "echo").await.is_error);
+            let asks_again = approve(&toolbox, "no", true).await;
+            assert_eq!(asks_again, usize::from(by_other));
         }
         assert!(starts(&place.starts()).is_empty(), "it never ran");
 

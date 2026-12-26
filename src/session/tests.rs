@@ -427,6 +427,47 @@ fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
     assert_eq!(&read, b"a line");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_resume_waits_for_a_program_that_has_the_log_for_itself() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let home = TempHome::new();
+    // The end of a long log is read first.
+    let records = (0..2000).map(|index| user(&format!("message {index}")));
+    drop(session(&home, "s1", records.collect()));
+    let log = Paths::new(&home, "s1").unwrap().log();
+    let locks = || {
+        let file = File::open(&log).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let alone = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&log)
+            .unwrap()
+    };
+    for hold in [&locks as &dyn Fn() -> File, &alone] {
+        let held_for_a_while = || {
+            let file = hold();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let held = held_for_a_while();
+        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        held.join().unwrap();
+        assert_eq!(history.entries().len(), 2000);
+        // As the first prompt after the resume does.
+        let held = held_for_a_while();
+        drop(history.lock().unwrap());
+        held.join().unwrap();
+    }
+}
+
 /// Memory pressure takes a log out of the page cache at any time, so also in the middle of a request.
 #[cfg(target_os = "linux")]
 #[test]
@@ -531,6 +572,23 @@ fn a_bad_line_before_the_last_fails_session_missing_naming_the_file() {
             panic!("a bad line loaded");
         };
         assert!(message.contains(&log.display().to_string()), "{message}");
+    });
+}
+
+#[test]
+fn a_record_this_version_does_not_know_names_the_reason() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, b"{\"seq\":2,\"hologram\":{}}\n");
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
+            panic!("an unknown record loaded");
+        };
+        assert!(
+            message.ends_with("was written by a newer cielR"),
+            "{message}"
+        );
     });
 }
 
@@ -1074,6 +1132,31 @@ fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
         assert!(message.contains(&odd.display().to_string()), "{message}");
         let fk = Paths::new(&home, "fk").unwrap();
         assert!(!fk.log().exists() && !fk.blobs().exists());
+    });
+}
+
+#[test]
+fn the_first_prompt_of_a_fork_does_not_read_its_log_again() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
+        let copy = ForkCopy::History;
+        let forked = fork(&home, "src", header("fk"), None, copy, interrupted).unwrap();
+        let mut forked = fork::finish(&home, forked, Ok(vec![user("own")])).unwrap();
+        let read = forked.entries().as_ptr();
+        let mut writer = forked.lock().unwrap();
+        assert_eq!(forked.entries().as_ptr(), read, "it made new entries");
+        writer.append(&mut forked, user("two")).unwrap();
+        drop(writer);
+
+        let mut stale = load(&home, "fk").unwrap();
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two"]);
+        // What something else wrote since is still read.
+        let mut writer = forked.lock().unwrap();
+        writer.append(&mut forked, user("three")).unwrap();
+        drop(writer);
+        drop(stale.lock().unwrap());
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two", "three"]);
     });
 }
 
