@@ -50,7 +50,8 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     let glob = Pattern::new(&pattern)?;
 
     let mut found = Vec::new();
-    for entry in Walk::all(root, private, Override::empty()) {
+    let mut walk = Walk::all(root, private, Override::empty());
+    while let Some(entry) = walk.next_entry() {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
@@ -59,7 +60,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
             false => &entry.name,
         };
         if glob.is_match(matched) {
-            let mut path = relative(root, &entry.path);
+            let mut path = relative(root, entry.path);
             if entry.kind.is_dir() {
                 path.push('/');
             }

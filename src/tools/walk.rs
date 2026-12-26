@@ -44,23 +44,19 @@ pub struct Walk {
     rules: Vec<Rules>,
     /// The user's own git excludes, read when a path in a repository needs them.
     user_excludes: OnceCell<IgnoreFile>,
-    /// The folder the last entry named, which comes next.
-    enter: Option<PathBuf>,
-    /// The folder being read and the ones around it.
-    open: Vec<Folder>,
+    /// Whether the last entry is a folder to go into next. At first it is `root`.
+    enter: bool,
+    /// The path of the last entry.
+    path: PathBuf,
+    /// What is still to visit in the folder being read and in the ones around it, the next entry last.
+    open: Vec<Vec<(OsString, FileType)>>,
 }
 
 /// A path under the walked folder.
-pub struct Entry {
-    pub path: PathBuf,
+pub struct Entry<'a> {
+    pub path: &'a Path,
     pub name: OsString,
     pub kind: FileType,
-}
-
-struct Folder {
-    path: PathBuf,
-    /// The entries still to visit, the next one last.
-    entries: Vec<(OsString, FileType)>,
 }
 
 /// What the ignore files of 1 folder say.
@@ -88,7 +84,8 @@ impl Walk {
             real_root: PathBuf::new(),
             rules: Vec::new(),
             user_excludes: OnceCell::new(),
-            enter: Some(root.to_owned()),
+            enter: true,
+            path: root.to_owned(),
             open: Vec::new(),
         }
     }
@@ -102,9 +99,10 @@ impl Walk {
         }
     }
 
-    fn enter(&mut self, path: PathBuf) {
-        let Ok(listing) = fs::read_dir(&path) else {
-            return;
+    /// Opens the folder at `path`. `false` when it cannot be read.
+    fn enter(&mut self) -> bool {
+        let Ok(listing) = fs::read_dir(&self.path) else {
+            return false;
         };
         let mut entries: Vec<(OsString, FileType)> = listing
             .filter_map(|entry| {
@@ -115,14 +113,41 @@ impl Walk {
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         // In any case, since Windows finds a file in any.
         let has = |name: &str| (entries.iter()).any(|(entry, _)| entry.eq_ignore_ascii_case(name));
-        let is_repository = is_repository(&path, has);
+        let is_repository = is_repository(&self.path, has);
         if self.open.is_empty() {
             self.read_rules_above(is_repository);
         }
         let in_repository = is_repository || self.in_repository();
         let depth = self.open.len() + 1;
-        self.add_rules(Rules::read(&path, depth, is_repository, in_repository, has));
-        self.open.push(Folder { path, entries });
+        let rules = Rules::read(&self.path, depth, is_repository, in_repository, has);
+        self.add_rules(rules);
+        self.open.push(entries);
+        true
+    }
+
+    pub fn next_entry(&mut self) -> Option<Entry<'_>> {
+        // `path` names the last entry here, or the folder in `open` that was just opened.
+        let mut at_folder = std::mem::take(&mut self.enter) && self.enter();
+        loop {
+            if !std::mem::take(&mut at_folder) {
+                self.path.pop();
+            }
+            let Some((name, kind)) = self.open.last_mut()?.pop() else {
+                let depth = self.open.len();
+                self.open.pop();
+                self.rules.pop_if(|rules| rules.depth == depth);
+                continue;
+            };
+            self.path.push(&name);
+            if !self.skips(&self.path, &name, kind) {
+                self.enter = kind.is_dir() && self.open.len() < self.max_depth;
+                return Some(Entry {
+                    path: &self.path,
+                    name,
+                    kind,
+                });
+            }
+        }
     }
 
     /// Reads the rules of the folders above `root`, which `is_repository` or not.
@@ -200,33 +225,6 @@ impl Walk {
             found = excludes.matched(name, is_dir, || path);
         }
         found.is_ignore()
-    }
-}
-
-impl Iterator for Walk {
-    type Item = Entry;
-
-    fn next(&mut self) -> Option<Entry> {
-        if let Some(folder) = self.enter.take() {
-            self.enter(folder);
-        }
-        while let Some(folder) = self.open.last_mut() {
-            let Some((name, kind)) = folder.entries.pop() else {
-                let depth = self.open.len();
-                self.open.pop();
-                self.rules.pop_if(|rules| rules.depth == depth);
-                continue;
-            };
-            let path = folder.path.join(&name);
-            if self.skips(&path, &name, kind) {
-                continue;
-            }
-            if kind.is_dir() && self.open.len() < self.max_depth {
-                self.enter = Some(path.clone());
-            }
-            return Some(Entry { path, name, kind });
-        }
-        None
     }
 }
 
@@ -388,8 +386,11 @@ mod tests {
                         .filter_map(|entry| Some(entry.ok()?.into_path()))
                         .filter(|path| *path != root)
                         .collect();
-                    let walk = Walk::all(&root, Private::of_prompt(&[]), chosen);
-                    let walked: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
+                    let mut walk = Walk::all(&root, Private::of_prompt(&[]), chosen);
+                    let mut walked = Vec::new();
+                    while let Some(entry) = walk.next_entry() {
+                        walked.push(entry.path.to_owned());
+                    }
                     assert_eq!(walked, expected, "{} {globs:?}", root.display());
                     seen += walked.len();
                 }

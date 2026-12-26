@@ -33,12 +33,14 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
         .unwrap_or(LS_DEFAULT_ENTRIES)
         .max(1);
 
-    let mut entries: Vec<_> = Walk::folder(dir, private)
-        .map(|entry| {
-            let name = entry.name.to_string_lossy().into_owned();
-            (name, entry.path)
-        })
-        .collect();
+    let mut entries = Vec::new();
+    let mut walk = Walk::folder(dir, private);
+    while let Some(entry) = walk.next_entry() {
+        entries.push((
+            entry.name.to_string_lossy().into_owned(),
+            entry.path.to_owned(),
+        ));
+    }
     entries.sort_by_cached_key(|(name, _)| name.to_lowercase());
 
     let mut listed = Vec::new();

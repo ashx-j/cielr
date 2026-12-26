@@ -102,15 +102,16 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
         let shown = || name.to_string_lossy().into_owned();
         search.file(root, &shown, &mut buffer, &mut found, cancel)?;
     } else if is_dir {
-        for entry in Walk::all(root, private, globs) {
+        let mut walk = Walk::all(root, private, globs);
+        while let Some(entry) = walk.next_entry() {
             if cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
             if !entry.kind.is_file() {
                 continue;
             }
-            let shown = || relative(root, &entry.path);
-            search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
+            let shown = || relative(root, entry.path);
+            search.file(entry.path, &shown, &mut buffer, &mut found, cancel)?;
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
             }
