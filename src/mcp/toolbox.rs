@@ -41,6 +41,7 @@ use super::client::{Client, Error, HttpClients, Timing, Tool};
 use super::user::{self, FIND_TOOLS, Folders, NAME_TAKEN, Reach, UserServer};
 use super::{output, warn};
 use crate::approvals::Owner;
+use crate::engine::on_heap;
 use crate::identity;
 use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
 use crate::model::{Api, schema};
@@ -405,7 +406,8 @@ impl Toolbox {
         let sent = Cell::new(false);
         let work = async {
             if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
-                return Err(Box::pin(self.find_tools(&user, arguments)).await);
+                // Not a part of the code that every other call runs.
+                return Err(on_heap(self.find_tools(&user, arguments)).await);
             }
             if let Some(server) = user.iter().find(|s| s.namespace == call.namespace) {
                 return Ok(server.call(call, arguments, &sent).await);
