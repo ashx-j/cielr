@@ -681,6 +681,8 @@ impl<B: Body> History<B> {
             #[cfg(test)]
             fail_sync: false,
             #[cfg(test)]
+            synced: 0,
+            #[cfg(test)]
             appends_left: usize::MAX,
             lock,
         })
@@ -865,6 +867,9 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
+    /// How much of the file the last `sync` put on the disk.
+    #[cfg(test)]
+    synced: u64,
     /// How many more times `append` works.
     #[cfg(test)]
     appends_left: usize,
@@ -920,6 +925,12 @@ impl LogWriter {
     #[cfg(test)]
     pub fn fail_next_sync(&mut self) {
         self.fail_sync = true;
+    }
+
+    /// The bytes that a power cut would take.
+    #[cfg(test)]
+    pub fn unsynced(&self) -> u64 {
+        self.committed - self.synced
     }
 
     fn append_with<B: Body>(
@@ -983,6 +994,10 @@ impl LogWriter {
             true => Err(io::Error::other("the disk failed")),
             false => synced,
         };
+        #[cfg(test)]
+        if synced.is_ok() {
+            self.synced = self.committed;
+        }
         self.broken |= synced.is_err();
         synced
     }

@@ -998,6 +998,12 @@ impl<C: Credentials> NativeThread<C> {
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
 
+    #[cfg(test)]
+    pub fn unsynced(&self) -> u64 {
+        let log = lock(&self.log);
+        log.writer.as_ref().expect("a turn ran").unsynced()
+    }
+
     /// Keeps every work on the log waiting until the returned guard is dropped.
     #[cfg(test)]
     pub(super) fn hold_log(&self) -> tokio::sync::OwnedMutexGuard<()> {
