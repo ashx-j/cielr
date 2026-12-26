@@ -1,11 +1,10 @@
 //! The answer to a `tools/call` as cielR's `ToolOutput`.
 
 use std::path::Path;
-
-use base64::Engine as _;
+use std::sync::Arc;
 
 use super::client::{CallResult, Content};
-use crate::image::BASE64;
+use crate::image::decode;
 use crate::limits::IMAGE_MAX_BYTES;
 use crate::tools::{self, ToolOutput, cut_result};
 
@@ -45,16 +44,17 @@ pub async fn tool_output(result: CallResult, call_id: &str, output_dir: &Path) -
 /// later one of the thread, for one it cannot read. The type is the one the bytes show, not the
 /// one the server names.
 fn image(data: String) -> Result<tools::Content, String> {
-    let Ok(bytes) = BASE64.decode(&data) else {
+    let Some(bytes) = decode(data) else {
         return Err("it is not valid base64".to_owned());
     };
     if bytes.len() > IMAGE_MAX_BYTES {
         return Err(format!("it is larger than {IMAGE_MAX_BYTES} bytes"));
     }
     match tools::image_type(&bytes) {
-        Some(mime_type) if tools::has_image_end(mime_type, &bytes) => {
-            Ok(tools::Content::Image { mime_type, data })
-        }
+        Some(mime_type) if tools::has_image_end(mime_type, &bytes) => Ok(tools::Content::Image {
+            mime_type,
+            data: Arc::new(bytes),
+        }),
         Some(_) => Err("it is cut short".to_owned()),
         None => Err("it is not a PNG, JPEG, GIF or WebP file".to_owned()),
     }

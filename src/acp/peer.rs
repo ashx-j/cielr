@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
 use super::agent::{AgentNotification, AgentRequest, SessionNotification};
-use super::json;
+use super::json::{self, Long};
 use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
@@ -64,9 +64,12 @@ impl Peer {
 
     pub fn notify(&self, call: AgentNotification<'_>) {
         let AgentNotification::SessionUpdate(SessionNotification { update, .. }) = &call;
-        let long_texts = update.long_texts();
         let jsonrpc = Version::V2;
-        self.send(&Notification { jsonrpc, call }, long_texts);
+        let notification = Notification {
+            jsonrpc,
+            call: &call,
+        };
+        self.send(&notification, &update.long());
     }
 
     /// Sends a request and waits for its answer's result. `None` when the client answered with
@@ -112,12 +115,11 @@ impl Peer {
     }
 
     fn line(&self, message: &impl Serialize) {
-        self.send(message, 0);
+        self.send(message, &Long::default());
     }
 
-    /// Writes `message`, whose texts that `json::long_text` writes have the length `long_texts`.
-    fn send(&self, message: &impl Serialize, long_texts: usize) {
-        let mut line = json::to_vec(message, long_texts);
+    fn send(&self, message: &impl Serialize, long: &Long<'_>) {
+        let mut line = json::to_vec(message, long);
         line.push(b'\n');
         self.out.send(line);
     }
