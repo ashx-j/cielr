@@ -16,6 +16,7 @@ mod limits;
 mod mcp;
 mod model;
 mod proc;
+mod project;
 mod prompt;
 // base64's decoder for wide registers exists on these.
 #[cfg(all(

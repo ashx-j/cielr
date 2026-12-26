@@ -2,11 +2,11 @@
 //! sends it after a thread's first user message, so every thread shares the first bytes of
 //! its requests ("Stable bytes" in `reference/native-routes.md`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::instructions::{real, repo_root};
+use crate::project::{may_follow, read_file};
 
 /// Where a repository's HEAD points.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
     let Some(git_dir) = git_dir(&dot_git) else {
         return Some(Head::Unknown);
     };
-    let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) else {
+    let Some(head) = read_text(&git_dir.join("HEAD")) else {
         return Some(Head::Unknown);
     };
     let head = head.trim();
@@ -71,14 +71,20 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
 }
 
 /// The git folder of a `.git` entry: the entry itself when it is a folder, or the path of its
-/// `gitdir:` line, relative to the folder that holds the file.
+/// `gitdir:` line, relative to the folder that holds the file. `None` for one that `may_follow` refuses.
 fn git_dir(dot_git: &Path) -> Option<PathBuf> {
     if dot_git.is_dir() {
         return Some(dot_git.to_owned());
     }
-    let file = fs::read_to_string(dot_git).ok()?;
+    let file = read_text(dot_git)?;
     let target = file.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
-    Some(dot_git.parent()?.join(target.trim()))
+    let folder = dot_git.parent()?;
+    let target = folder.join(target.trim());
+    may_follow(&target, folder).then_some(target)
+}
+
+fn read_text(file: &Path) -> Option<String> {
+    String::from_utf8(read_file(file)?).ok()
 }
 
 /// What an approval for the project in `cwd` counts for: its folder, and for one in a git
@@ -94,9 +100,10 @@ pub fn checkout(cwd: &Path) -> PathBuf {
         Ok(entry) if entry.is_dir() => Some(dot_git),
         Ok(entry) if entry.is_file() => git_dir(&dot_git).and_then(|git_dir| {
             let git_dir = real(&git_dir);
-            let listed = fs::read_to_string(git_dir.join("gitdir")).ok()?;
+            let listed = read_text(&git_dir.join("gitdir"))?;
+            let listed = git_dir.join(listed.trim());
             let worktrees = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?;
-            (real(&git_dir.join(listed.trim())) == real(&dot_git))
+            (may_follow(&listed, root) && real(&listed) == real(&dot_git))
                 .then(|| worktrees.parent().map(Path::to_owned))?
         }),
         _ => None,
