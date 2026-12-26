@@ -284,8 +284,31 @@ fn a_mode_set_in_either_way_shows_in_both_but_ciel_has_only_the_option() {
         let refused = acp.next().await;
         assert_eq!(refused["id"], 6, "{refused}");
         assert_eq!(refused["error"]["code"], -32602, "{refused}");
-        let resumed = acp.resume(7, session).await;
-        assert_eq!(resumed["result"]["modes"]["currentModeId"], "full");
+
+        // 2 changes at once: whatever the client is told last is the mode the thread has.
+        let first = acp.option_request(7, session, "mode", "plan");
+        let second = acp.option_request(8, session, "mode", "auto");
+        acp.send(&[first, second]).await;
+        let mut lines = acp.lines_until(|line| line["id"] == 8).await;
+        lines.push(acp.next().await);
+        let answered = lines.iter().filter(|line| line["result"] == json!({}));
+        assert_eq!(answered.count(), 2, "{lines:?}");
+        let updates = lines.iter().map(|line| &line["params"]["update"]);
+        let updates = updates.filter(|update| update["sessionUpdate"] == "config_option_update");
+        let told: Vec<_> = updates
+            .map(|update| mode_of(&json!({"result": update})).to_owned())
+            .collect();
+        assert!(told.len() == 2 && told[1] == "auto", "{told:?}");
+
+        let resumed = acp.resume(9, session).await;
+        assert_eq!(resumed["result"]["modes"]["currentModeId"], "auto");
+        acp.next_where(|line| kind(line) == "usage_update").await;
+        // A fork starts in Ask.
+        let fork = json!({"jsonrpc": "2.0", "id": 10, "method": "session/fork",
+            "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": []}});
+        acp.send(&[fork]).await;
+        let forked = acp.next().await["result"].take();
+        assert_eq!(forked["modes"], opened["modes"]);
         acp.next_where(|line| kind(line) == "usage_update").await;
         acp.end().await;
 
