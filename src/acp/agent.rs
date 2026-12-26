@@ -298,6 +298,10 @@ pub struct ErrorData {
     pub class: ErrorClass,
     /// One sentence. Also the error's `message`.
     pub message: String,
+    /// `message` again, where ACP's SDK for TypeScript puts it and clients such as Toad read it. Not
+    /// for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
     pub retryable: bool,
     /// Set on a failed `session/prompt` only: whether its message is in the history anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]

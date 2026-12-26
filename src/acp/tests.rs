@@ -698,6 +698,14 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
         assert_eq!(plain.matches(&ciels).count(), 1, "{ciels}");
         plain = plain.replace(&ciels, &others);
     }
+    let next = r#","retryable""#;
+    let mut parts: Vec<String> = plain.split(next).map(str::to_owned).collect();
+    let (_, failures) = parts.split_last_mut().unwrap();
+    for failure in failures {
+        let (_, message) = failure.rsplit_once(r#""message":"#).unwrap();
+        *failure = format!(r#"{failure},"details":{message}"#);
+    }
+    let plain = parts.join(next);
     let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
     let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
     let busy = || refused(503, json!({"detail": "busy"}));
