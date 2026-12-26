@@ -84,11 +84,11 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
 
-    /// Runs `run`, a call with `input`. The log says beforehand that a file will hold changes no
-    /// review saw, and afterwards that an approved `write` replaced them.
+    /// Runs `run`, a call that `is_write` or not. The log says beforehand that a file will hold
+    /// changes no review saw, and afterwards that an approved `write` replaced them.
     async fn run_changing(
         &self,
-        input: &Input,
+        is_write: bool,
         granted: Granted,
         run: impl Future<Output = ToolOutput>,
     ) -> ToolOutput {
@@ -105,7 +105,7 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
         if approved {
             let output = run.await;
             // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
-            if matches!(input, Input::Write(_)) && !output.is_error {
+            if is_write && !output.is_error {
                 // Without the line a later review shows the file once more.
                 let _ = self.log_seen(&path).await;
             }

@@ -1543,7 +1543,8 @@ impl<S: Sink> Turn<'_, S> {
             } else {
                 let context = &self.thread.context;
                 let run = tools::run(call.input.clone(), call.call_id, context, cancel);
-                self.run_changing(call.input, granted, run).await
+                let is_write = matches!(call.input, Input::Write(_));
+                self.run_changing(is_write, granted, run).await
             }
         };
         let lane = match callee {

@@ -1,6 +1,7 @@
 //! A `write` or `edit` that no review and no user saw, in 1 trip to the blocking pool.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
 
 use super::bodies::output_record;
@@ -21,15 +22,15 @@ struct Ran {
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// Does what `run_changing` and `append_results` do for such a call, in the same order. `None`
-    /// leaves the call to them. The second value is `run_call`'s, and `None` leaves the result to
-    /// `append_results`.
+    /// Does what `run_changing` and `append_results` do for such a call, in the same order. It
+    /// continues with a call it leaves to them. The second value is `run_call`'s, and `None` leaves
+    /// the result to `append_results`.
     pub(super) async fn change(
         &self,
-        call: &Call,
+        call: Call,
         granted: &Granted,
         Place { round, index }: Place<'_>,
-    ) -> Option<(ToolOutput, Option<Result<(), Failure>>)> {
+    ) -> ControlFlow<(ToolOutput, Option<Result<(), Failure>>), Call> {
         let Granted {
             target: Some(target),
             approved: false,
@@ -38,7 +39,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             ..
         } = granted
         else {
-            return None;
+            return ControlFlow::Continue(call);
         };
         let thread = self.thread;
         let is_next = round.appended.get() == index;
@@ -46,7 +47,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let sign_in = is_last.then(|| thread.client.stored_sign_in());
         let (log, order) = (thread.log.clone(), thread.log_order.clone());
         let (context, cancel) = (thread.context.clone(), self.cancel.clone());
-        let (call, path) = (call.clone(), target.path.clone());
+        let (result_of, path) = (round.calls[index].clone(), target.path.clone());
         let turn = Arc::new(());
         let of_turn = Arc::downgrade(&turn);
         // Never waits, since the one that holds the log may need this thread of the pool. A later
@@ -62,22 +63,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut unseen = unseen.map_err(read_failure)?;
             {
                 let Some(_order) = hold() else {
-                    return Ok(None);
+                    return Ok(Err(call));
                 };
                 if let Some(record) = unseen.record.take() {
                     let written = lock(&log).append(vec![record], false);
                     written.map_err(log_failure)?;
                 }
             }
-            let output = tools::change(call.input.clone(), &context, &cancel);
+            let output = tools::change(call.input, &context, &cancel);
             let order = (is_next && !output.is_error).then(hold).flatten();
             let logged = order.map(|_order| {
                 let mut log = lock(&log);
-                let written = output_record(&call, &output, log.writer()?)
+                let written = output_record(&result_of, &output, log.writer()?)
                     .and_then(|record| log.append(vec![record], false));
                 written.map(|()| sign_in.and_then(|read| read()))
             });
-            Ok(Some(Ran {
+            Ok(Ok(Ran {
                 unseen,
                 output,
                 logged: logged.map(|logged: io::Result<_>| logged.map_err(log_failure)),
@@ -90,9 +91,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             output,
             logged,
         } = match ran.and_then(|ran| ran) {
-            Ok(ran) => ran?,
+            Ok(Ok(ran)) => ran,
+            Ok(Err(call)) => return ControlFlow::Continue(call),
             // The log cannot say what the call would do, so it did not run.
-            Err(broken) => return Some((failure(broken.message), None)),
+            Err(broken) => return ControlFlow::Break((failure(broken.message), None)),
         };
         self.wrote.set(true);
         let earlier = self.count(&target.path, *covered, unseen.state, unseen.hash);
@@ -104,6 +106,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             round.appended.set(index + 1);
             logged.map(|sign_in| round.sign_in.set(sign_in))
         });
-        Some((output, logged))
+        ControlFlow::Break((output, logged))
     }
 }

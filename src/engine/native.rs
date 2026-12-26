@@ -64,6 +64,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::mem;
+use std::ops::ControlFlow;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1187,7 +1188,6 @@ impl Pending {
 }
 
 /// A function call of a finished response, copied out of its item.
-#[derive(Clone)]
 struct Call {
     call_id: String,
     namespace: Option<String>,
@@ -1195,10 +1195,18 @@ struct Call {
     input: Input,
 }
 
+/// What the record of a call's result needs of the call.
+#[derive(Clone)]
+struct ResultOf {
+    call_id: String,
+    namespace: Option<String>,
+    name: String,
+}
+
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
-    calls: Vec<Call>,
+    calls: Vec<ResultOf>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
     /// Read right after the last result was appended.
@@ -1979,16 +1987,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         calls: Vec<Call>,
         callees: Vec<Callee>,
     ) -> Result<Option<Stored>, Failure> {
+        let of = |call: &Call| ResultOf {
+            call_id: call.call_id.clone(),
+            namespace: call.namespace.clone(),
+            name: call.name.clone(),
+        };
         let round = Round {
-            calls,
+            calls: calls.iter().map(of).collect(),
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
             sign_in: Cell::new(None),
         };
         let failed = RefCell::new(None);
-        let runs = round
-            .calls
-            .iter()
+        let runs = calls
+            .into_iter()
             .zip(&callees)
             .enumerate()
             .map(|(index, (call, callee))| {
@@ -2027,7 +2039,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// model's order, up to the first call still running.
     async fn append_results(&self, round: &Round) -> Result<(), Failure> {
         let start = round.appended.get();
-        let ended: Vec<(Call, ToolOutput)> = round.outputs.borrow_mut()[start..]
+        let ended: Vec<(ResultOf, ToolOutput)> = round.outputs.borrow_mut()[start..]
             .iter_mut()
             .map_while(Option::take)
             .zip(&round.calls[start..])
@@ -2077,26 +2089,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// failed to take it.
     async fn run_call(
         &self,
-        call: &Call,
+        call: Call,
         callee: &Callee,
         place: Place<'_>,
     ) -> (ToolOutput, Option<Result<(), Failure>>) {
+        let call_id = &place.round.calls[place.index].call_id;
         (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
         let mut logged = None;
         let output = match callee {
-            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
+            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(&call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
-            _ => match self.permitted(call, callee).await {
+            _ => match self.permitted(&call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
                     if !call.input.is_background() {
-                        self.emit(Event::ToolRunning {
-                            call_id: &call.call_id,
-                        });
+                        self.emit(Event::ToolRunning { call_id });
                     }
                     match callee {
                         Callee::Own { tool, .. } => {
@@ -2104,16 +2115,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                             logged = ran.1;
                             ran.0
                         }
-                        _ => self.run_mcp(call, granted.grant.as_deref()).await,
+                        _ => self.run_mcp(&call, granted.grant.as_deref()).await,
                     }
                 }
             },
         };
         if let Some(Background::Started { task_id }) = &output.background {
-            self.emit(Event::BackgroundStarted {
-                call_id: &call.call_id,
-                task_id,
-            });
+            self.emit(Event::BackgroundStarted { call_id, task_id });
             return (output, None);
         }
         if let Some(Background::Told { .. }) = &output.background {
@@ -2122,7 +2130,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let _ = self.show_exits().await;
         }
         self.emit(Event::ToolDone {
-            call_id: &call.call_id,
+            call_id,
             output: &output,
         });
         (output, logged)
@@ -2131,12 +2139,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Runs a call of one of cielR's own tools. The second value is `run_call`'s.
     async fn run_own(
         &self,
-        call: &Call,
+        call: Call,
         tool: &'static Tool,
         granted: Granted,
         place: Place<'_>,
     ) -> (ToolOutput, Option<Result<(), Failure>>) {
-        let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
             let Granted {
                 loads_once, unfit, ..
@@ -2144,18 +2151,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if let Some(unfit) = unfit {
                 return (error_output(unfit.clone()), None);
             }
-            if let Some(changed) = self.change(call, &granted, place).await {
-                return changed;
-            }
             let loads_once = *loads_once;
-            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
-            let output = self.run_changing(input, granted, run).await;
+            let Call { call_id, input, .. } = match self.change(call, &granted, place).await {
+                ControlFlow::Break(changed) => return changed,
+                ControlFlow::Continue(call) => call,
+            };
+            let is_write = matches!(input, Input::Write(_));
+            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel);
+            let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
             }
             return (output, None);
         }
         let mode = self.thread.state.borrow().want.mode;
+        let (id, input) = (&call.call_id, &call.input);
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
