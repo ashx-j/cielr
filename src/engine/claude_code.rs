@@ -66,7 +66,7 @@ use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History, LogWriter};
+use crate::session::history::{self, History};
 use crate::session::record::{Header, LOG_VERSION, Subject};
 use crate::session::{self, Paths};
 use crate::status::{self, ClaudeEnv, Route};
@@ -186,6 +186,7 @@ impl ClaudeCode {
                 writer: None,
                 order_base: 0,
                 moved: false,
+                closed: Ok(()),
             })),
             log_order: Arc::default(),
             state: RefCell::new(state),
@@ -1040,7 +1041,8 @@ impl Thread for ClaudeThread {
     }
 
     async fn stop_commands(&self) -> Vec<Exit> {
-        self.0.end_commands().await;
+        // `close` tries again and reports it.
+        let _ = self.0.end_commands().await;
         self.0.context.commands.unshown()
     }
 
@@ -1056,19 +1058,13 @@ impl Thread for ClaudeThread {
         self.0.set_upkeep(None);
         // At once, since Claude Code may take longer to exit than cielR waits for all. It takes no
         // exit: a `stop_command` that waits for one reports it before it is answered.
-        tokio::join!(
+        let (exits, ..) = tokio::join!(
             self.0.end_commands(),
             self.0.stop_process(),
             self.0.mcp.close()
         );
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
-        self.0
-            .with_log(|log| match log.writer.take() {
-                Some(mut writer) => LogWriter::sync(&mut writer),
-                None => Ok(()),
-            })
-            .await
-            .map_err(log_failure)
+        exits.and(self.0.with_log(|log| log.close()).await)
     }
 }

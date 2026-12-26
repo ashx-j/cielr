@@ -208,6 +208,29 @@ fn a_command_the_user_stops_as_its_turn_starts_gets_no_request() {
     }
 }
 
+/// The close syncs once more, and that sync works, because Linux reports a lost line only once.
+#[test]
+fn a_close_fails_when_the_sync_of_a_commands_exit_did() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call(
+                "call_1",
+                "bash",
+                json!({"command": "sleep 300", "background": true}),
+            )]),
+            text_answer("It ", "runs."),
+        ])
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        turn(&thread, "Start it.").await.0.unwrap();
+        thread.fail_next_sync();
+        assert_eq!(thread.stop_commands().await.len(), 1);
+        assert!(thread.close().await.is_err());
+        assert!(thread.close().await.is_err(), "a second close");
+    });
+}
+
 #[test]
 fn a_close_leaves_the_exit_to_the_stop_that_waits_for_it() {
     let scratch = Scratch::new();

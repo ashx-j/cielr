@@ -937,11 +937,7 @@ impl LogWriter {
             self.broken |= self.appends_left == 0;
             self.appends_left = self.appends_left.saturating_sub(1);
         }
-        if self.broken {
-            return Err(io::Error::other(
-                "an earlier write or sync of the session log failed",
-            ));
-        }
+        self.refuse_broken()?;
         let len = self.log.file.metadata()?.len();
         if !self.has_place(len)? {
             return Err(self.log.has_changed());
@@ -972,18 +968,28 @@ impl LogWriter {
         Ok(before == *b"\n")
     }
 
+    fn refuse_broken(&self) -> io::Result<()> {
+        match self.broken {
+            true => Err(io::Error::other(
+                "an earlier write or sync of the session log failed",
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// Cuts off what something else wrote behind the lines of this writer. The next `append` tries
     /// again when that fails.
     fn cut(&self) {
         let _ = self.log.file.set_len(self.committed);
     }
 
-    /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
-    /// unsynced lines, and lines written after them would sit behind a hole.
+    /// Syncs the log to disk. A failed sync refuses every later `append` and `sync`: Linux may drop
+    /// the unsynced lines and tells it only once, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
         if !self.images.synced {
             return Ok(());
         }
+        self.refuse_broken()?;
         let synced = self.log.file.sync_data();
         #[cfg(test)]
         let synced = match mem::take(&mut self.fail_sync) {

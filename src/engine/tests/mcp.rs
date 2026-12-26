@@ -10,7 +10,7 @@ use super::{
     new_thread, output_of, run_on_one_blocking_thread, settings, text_answer, turn,
 };
 use crate::engine::native::NativeThread;
-use crate::engine::{Engine, Listen, NewThread, Stop, Thread, new_id};
+use crate::engine::{Engine, Failure, Listen, NewThread, Stop, Thread, new_id};
 use crate::mcp::testkit::{FakeMcp, Reply, standard};
 use crate::mcp::toolbox::HttpServer;
 use crate::model::testkit::{FakeServer, run};
@@ -108,6 +108,48 @@ fn a_stop_while_the_instruction_files_are_read_keeps_the_tools_for_the_next_prom
         assert_eq!(ended.0, Ok(Stop::EndTurn));
         assert_eq!(front(&server, 0), ["tool_search"]);
     });
+}
+
+#[test]
+fn an_unfinished_close_fails_until_the_last_sync_of_the_log_worked() {
+    for works in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_answer("Do", "ne")]).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            // The close waits for this server after the sync.
+            let mcp = FakeMcp::start(|seen| match seen.method() {
+                "DELETE" => Reply::Hang,
+                _ => standard(seen, "s1", START),
+            })
+            .await;
+            connect(&thread, &mcp);
+            assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+            if !works {
+                thread.fail_next_sync();
+            }
+            let failed = |reason| {
+                Err(Failure::internal(format!(
+                    "cannot write the session log: {reason}"
+                )))
+            };
+            let held = thread.hold_log();
+            let look = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let early = thread.unfinished_close();
+                assert_eq!(early, failed("it may not be on the disk yet"));
+                drop(held);
+                while !mcp.methods().iter().any(|method| method == "DELETE") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                thread.unfinished_close()
+            };
+            let (closed, unfinished) = tokio::join!(thread.close(), look);
+            assert_eq!(unfinished.is_ok(), works);
+            assert_eq!(unfinished, closed);
+        });
+    }
 }
 
 #[test]

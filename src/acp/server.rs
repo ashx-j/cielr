@@ -47,6 +47,9 @@ use crate::signals::Signals;
 use crate::status::Route;
 use crate::tasks::{self, blocking, spawn_local};
 
+/// A `session/close` and the session it closes, if one is open.
+type Close<T> = (RequestId, Option<Rc<Session<T>>>);
+
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
     engine: E,
@@ -57,8 +60,8 @@ pub struct Agent<E: Engine> {
     homes: Homes,
     route: Route,
     sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
-    /// How many `session/close` requests run, whose sessions are no longer in `sessions`.
-    closes: Cell<usize>,
+    /// The `session/close` requests that run, whose sessions are no longer in `sessions`.
+    closes: RefCell<Vec<Close<E::Thread>>>,
     /// Signalled when one of them was answered.
     closed: Notify,
     /// The client offered the `session.compaction` capability in `initialize`.
@@ -85,7 +88,7 @@ impl<E: Engine + 'static> Agent<E> {
             homes,
             route,
             sessions: RefCell::new(HashMap::new()),
-            closes: Cell::new(0),
+            closes: RefCell::new(Vec::new()),
             closed: Notify::new(),
             compaction: Cell::new(false),
             notices: Cell::new(false),
@@ -128,15 +131,33 @@ impl<E: Engine + 'static> Agent<E> {
         });
         let ending = async {
             futures_join(closing).await;
-            while self.closes.get() > 0 {
+            while !self.closes.borrow().is_empty() {
                 self.closed.notified().await;
             }
         };
-        let _ = tokio::time::timeout(ACP_EXIT_WAIT, ending).await;
+        if (tokio::time::timeout(ACP_EXIT_WAIT, ending).await).is_err() {
+            self.answer_rest(&sessions);
+        }
+        // Before the refreshes, so nothing that still ends meanwhile sends a line after its answer.
+        self.peer.finish(ACP_EXIT_WAIT);
         if let Some(sign_in) = &self.sign_in {
             sign_in.finish_refreshes().await;
         }
-        self.peer.finish(ACP_EXIT_WAIT);
+    }
+
+    /// Answers what a slow disk or a log that another process holds kept `sessions` and the closes
+    /// from answering in time. What their commands still run ends with the process.
+    fn answer_rest(&self, sessions: &[Rc<Session<E::Thread>>]) {
+        for session in sessions {
+            session.answer_rest();
+        }
+        for (request, session) in self.closes.take() {
+            let result = session.map_or(Ok(()), |session| {
+                session.answer_rest();
+                session.thread.unfinished_close()
+            });
+            self.answer_close(request, result);
+        }
     }
 
     fn dispatch(self: &Rc<Self>, mut line: Vec<u8>) {
@@ -215,10 +236,14 @@ impl<E: Engine + 'static> Agent<E> {
                 spawn_local(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
-                self.closes.set(self.closes.get() + 1);
+                let session = self.open_or_closing(&close.session_id.0);
+                self.closes.borrow_mut().push((id.clone(), session.clone()));
                 spawn_local(async move {
-                    agent.close(id, close.session_id).await;
-                    agent.closes.set(agent.closes.get() - 1);
+                    agent.close(id.clone(), close.session_id, session).await;
+                    let mut closes = agent.closes.borrow_mut();
+                    if let Some(at) = closes.iter().position(|(request, _)| *request == id) {
+                        closes.swap_remove(at);
+                    }
                     agent.closed.notify_one();
                 });
             }
@@ -432,19 +457,43 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    async fn close(&self, request: RequestId, id: SessionId<'static>) {
+    /// The session `id`, also while an earlier close still ends it.
+    fn open_or_closing(&self, id: &str) -> Option<Rc<Session<E::Thread>>> {
+        let open = self.sessions.borrow().get(id).cloned();
+        open.or_else(|| {
+            let closes = self.closes.borrow();
+            let mut closing = closes.iter().filter_map(|(_, session)| session.as_ref());
+            closing.find(|session| session.id() == id).cloned()
+        })
+    }
+
+    /// `session` is the one that was open when the request came. An earlier close or the end of the
+    /// process may have it already, and this one waits for the same sync.
+    async fn close(
+        &self,
+        request: RequestId,
+        id: SessionId<'static>,
+        session: Option<Rc<Session<E::Thread>>>,
+    ) {
         self.no_longer_unprompted(id.0.as_ref());
-        let session = self.sessions.borrow_mut().remove(id.0.as_ref());
+        let mut result = Ok(());
         if let Some(session) = session {
+            (self.sessions.borrow_mut()).retain(|_, open| !Rc::ptr_eq(open, &session));
             session.stop().await;
             session.stop_commands().await;
-            if let Err(failure) = session.thread.close().await {
-                return self
-                    .peer
-                    .fail(Some(request), RpcError::Failed(error_data(&failure)));
+            result = session.thread.close().await;
+        }
+        self.answer_close(request, result);
+    }
+
+    fn answer_close(&self, request: RequestId, result: Result<(), Failure>) {
+        match result {
+            Ok(()) => self.peer.answer(request, Empty {}),
+            Err(failure) => {
+                let error = RpcError::Failed(error_data(&failure));
+                self.peer.fail(Some(request), error);
             }
         }
-        self.peer.answer(request, Empty {});
     }
 
     /// Reads the route's models, and the catalog and the registration of a new thread in `cwd`. It

@@ -44,9 +44,9 @@ impl Inner {
 
     /// Stops the background commands and logs their exits. A resume takes a command without a
     /// logged exit for lost, and says so.
-    pub(super) async fn end_commands(&self) {
+    pub(super) async fn end_commands(&self) -> Result<(), Failure> {
         self.context.commands.stop_all().await;
-        let _ = self.log_exits().await;
+        self.log_exits().await
     }
 
     fn untold(&self) -> Vec<Untold> {
