@@ -1,6 +1,6 @@
 //! The route's models, as the `model` and `reasoningEffort` options offer them. They come from
-//! the route's status cache (`status::read`), which `cielr status --refresh` and `cielr login`
-//! write. An activation reads the file and never the network.
+//! the route's status cache, which `cielr status --refresh` and `cielr login` write. An activation
+//! reads the file and never the network.
 
 use std::path::Path;
 
@@ -14,9 +14,15 @@ use crate::status::{self, ClaudeEnv, Route};
 pub struct Models(pub Vec<ModelInfo>);
 
 impl Models {
-    /// Reads the cache of `route` in cielR's folder `home`. Reads a file and blocks.
+    /// Reads the cache of `route` in cielR's folder `home`. A native route takes one that another
+    /// cielR version built, or no thread would start after an update until a refresh works. Reads a
+    /// file and blocks.
     pub fn read(home: &Path, route: Route) -> Models {
-        let cache = status::read(home, route, &ClaudeEnv::from_process());
+        let read = match route {
+            Route::Claude => status::read,
+            _ => status::read_any_version,
+        };
+        let cache = read(home, route, &ClaudeEnv::from_process());
         Models(match (cache, route) {
             (Some(cache), _) => cache.models,
             (None, Route::Claude) => claude_code::models::known(),

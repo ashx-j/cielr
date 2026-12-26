@@ -2769,6 +2769,66 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
 }
 
 #[test]
+fn a_thread_starts_on_the_models_another_version_cached_with_the_same_fields() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        let mut old = status_cache();
+        old["version"] = json!("0.0.0");
+        let with = |field: &str, value: Value| {
+            let mut cache = old.clone();
+            cache["models"][0][field] = value;
+            cache
+        };
+        let without = |field: &str| {
+            let mut cache = old.clone();
+            cache["models"][0].as_object_mut().unwrap().remove(field);
+            cache
+        };
+        let mut other_format = old.clone();
+        other_format["format"] = json!(2);
+        for (what, cache, starts) in [
+            ("the same fields", old.clone(), true),
+            ("no window known", without("contextWindow"), true),
+            ("another format", other_format, false),
+            ("no default mark", without("default"), false),
+            (
+                "a field of its own",
+                with("maxInput", json!(272_000)),
+                false,
+            ),
+            (
+                "a window as text",
+                with("contextWindow", json!("272k")),
+                false,
+            ),
+        ] {
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            acp.send(&[
+                json!({"jsonrpc": "2.0", "id": 1073741825, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}}),
+            ])
+            .await;
+            let answer = acp.next_where(|line| line["id"] == 1073741825).await;
+            match starts {
+                true => {
+                    let options = answer["result"]["configOptions"].as_array().unwrap();
+                    let model = options.iter().find(|option| option["id"] == "model");
+                    assert_eq!(model.unwrap()["currentValue"], "gpt-6-astra", "{what}");
+                }
+                false => {
+                    let error = answer["error"].to_string();
+                    assert!(error.contains("cielR knows no models"), "{what}: {answer}");
+                }
+            }
+        }
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
     let scratch = Scratch::new();
     let mut cache = status_cache();
