@@ -1,6 +1,5 @@
 //! Every limit of the "Limits" table in `PLAN.md`. Code that enforces a limit reads it from
 //! here, and each limit gets a test when its behavior is built.
-#![expect(dead_code, reason = "each limit is used once its behavior is built")]
 
 use std::time::Duration;
 
@@ -292,6 +291,7 @@ pub const NOT_LOADED_MAX: usize = 20;
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 
 /// How much of a file of root certificates is read at once, a few certificates.
+#[cfg(target_os = "linux")]
 pub const ROOTS_READ_BYTES: usize = 32 * KIB;
 
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
@@ -314,7 +314,7 @@ pub const MODEL_PIECE_BYTES: usize = 256;
 pub const MODEL_RETRIES: u32 = 3;
 
 /// Retries of one model request on a key route after the provider had all of it and may have
-/// worked on it, such as after a silent stream. They count towards `MODEL_RETRIES`. Also how often
+/// worked on it, such as after a stream that broke. They count towards `MODEL_RETRIES`. Also how often
 /// in a row an answer is asked for again whose call does not fit its strict tool.
 pub const MODEL_PAID_RESENDS: u32 = 1;
 
