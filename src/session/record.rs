@@ -20,7 +20,7 @@ use memchr::memchr2;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde_json::value::{RawValue, to_raw_value};
 
 #[cfg(target_arch = "x86_64")]
 use super::scan;
@@ -96,7 +96,7 @@ pub enum Record<B = Box<RawValue>> {
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
     /// The agent is about to change a file without a review, or a review saw its changes.
-    Changed(Changed),
+    Changed(Changed<B>),
     /// What the Auto reviewer sees of a call that did not run, or that a compaction cut away.
     Acted(Acted),
     /// A request that did not fit, or a summary request.
@@ -370,27 +370,60 @@ pub struct Acted {
 
 /// What the Auto reviewer knows of a file that the agent changed with `write` or `edit`. The
 /// latest one about a path counts. A file without one was changed by nobody, or with an approval.
+/// `L` is what stands for the JSON of `Lines`, as in `Record`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Changed {
+pub struct Changed<L = Box<RawValue>> {
     /// The file, symlinks followed.
     #[serde(serialize_with = "as_text")]
     pub path: PathBuf,
-    pub state: ChangeState,
+    pub state: ChangeState<L>,
+}
+
+impl<L> Changed<L> {
+    /// The lines the file had before its first unseen change.
+    pub fn before(&self) -> Option<&L> {
+        match &self.state {
+            ChangeState::Unseen { before } => before.as_ref(),
+            ChangeState::Seen | ChangeState::Unchanged => None,
+        }
+    }
+
+    pub fn try_map<M, E>(self, change: impl FnOnce(L) -> Result<M, E>) -> Result<Changed<M>, E> {
+        Ok(Changed {
+            path: self.path,
+            state: self.state.try_map(change)?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ChangeState {
+pub enum ChangeState<L = Box<RawValue>> {
     /// Holds changes no review saw. Written before the first of them, so a crash loses none.
     Unseen {
         /// The lines it had before them. `None` when all of it counts as changed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        before: Option<Lines>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<L>,
     },
     /// A review allowed the changes, or the user did when a request named the file.
     Seen,
     /// Holds no unseen change, since the call that was about to make the first one failed.
     Unchanged,
+}
+
+impl<L> ChangeState<L> {
+    pub fn try_map<M, E>(
+        self,
+        change: impl FnOnce(L) -> Result<M, E>,
+    ) -> Result<ChangeState<M>, E> {
+        Ok(match self {
+            ChangeState::Unseen { before } => ChangeState::Unseen {
+                before: before.map(change).transpose()?,
+            },
+            ChangeState::Seen => ChangeState::Seen,
+            ChangeState::Unchanged => ChangeState::Unchanged,
+        })
+    }
 }
 
 /// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of
@@ -401,6 +434,14 @@ pub struct Lines(pub Box<[u64]>);
 impl Lines {
     pub fn of(text: &str) -> Lines {
         Lines(lines(text.as_bytes()).map(line_hash).collect())
+    }
+
+    pub fn from_json(json: &RawValue) -> io::Result<Lines> {
+        Ok(serde_json::from_str(json.get())?)
+    }
+
+    pub fn to_json(&self) -> Box<RawValue> {
+        to_raw_value(self).expect("line hashes always serialize")
     }
 }
 
@@ -689,6 +730,8 @@ pub enum Of<'r> {
     Call(&'r str),
     Result(&'r str),
     Offer,
+    /// The `Lines` of a changed file.
+    Lines,
 }
 
 /// In the JSON of a message or a tool result, these quotes unescaped can only be the key of an
@@ -758,6 +801,7 @@ fn is_known(of: Of<'_>, item: &[u8]) -> bool {
         Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
         Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
         Of::Offer => item.starts_with(br#"{"type":"additional_tools","#),
+        Of::Lines => false,
     }
 }
 
@@ -829,7 +873,9 @@ impl<B> Record<B> {
             Record::Asked(asked) => Record::Asked(asked),
             Record::Rejection(rejection) => Record::Rejection(rejection),
             Record::Review(review) => Record::Review(review),
-            Record::Changed(changed) => Record::Changed(changed),
+            Record::Changed(changed) => {
+                Record::Changed(changed.try_map(|lines| change(Of::Lines, lines))?)
+            }
             Record::Acted(acted) => Record::Acted(acted),
             Record::Recovery(recovery) => Record::Recovery(recovery),
             Record::ImagesLeftOut(names) => Record::ImagesLeftOut(names),

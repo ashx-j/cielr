@@ -877,7 +877,7 @@ pub enum Status {
 #[derive(Debug, PartialEq)]
 pub enum ItemView<'a> {
     /// Assistant text, its parts joined. A refusal's text counts as text, and sets `refused`.
-    Message { text: String, refused: bool },
+    Message { text: Cow<'a, str>, refused: bool },
     /// A tool call. Dispatch on `namespace` and `name`, and answer with the same `call_id`.
     FunctionCall {
         call_id: Cow<'a, str>,
@@ -887,9 +887,21 @@ pub enum ItemView<'a> {
         arguments: Cow<'a, str>,
     },
     /// The model's thinking. `summary` is empty when the provider gave none to read.
-    Reasoning { summary: String },
+    Reasoning { summary: Cow<'a, str> },
     /// Any other item, such as `web_search_call`. Kept and replayed, never acted on.
     Other,
+}
+
+/// The texts among `parts` with `between` in between. A text alone is not copied.
+fn joined<'a>(parts: impl Iterator<Item = Option<Cow<'a, str>>>, between: &str) -> Cow<'a, str> {
+    let mut texts = parts.flatten();
+    let mut all = texts.next().unwrap_or_default();
+    for text in texts {
+        let all = all.to_mut();
+        all.push_str(between);
+        all.push_str(&text);
+    }
+    all
 }
 
 /// Reads the parts of a finished item the engine acts on, whichever route's API it came from.
@@ -934,10 +946,10 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
             let content = parts(fields.content).map_err(malformed)?;
             ItemView::Message {
                 refused: content.iter().any(|part| part.refusal.is_some()),
-                text: content
-                    .iter()
-                    .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
-                    .collect(),
+                text: joined(
+                    content.into_iter().map(|part| part.text.or(part.refusal)),
+                    "",
+                ),
             }
         }
         "function_call" => ItemView::FunctionCall {
@@ -948,11 +960,8 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         },
         "reasoning" => {
             let summary = parts(fields.summary).map_err(malformed)?;
-            let texts: Vec<&str> = (summary.iter())
-                .filter_map(|part| part.text.as_deref())
-                .collect();
             ItemView::Reasoning {
-                summary: texts.join("\n"),
+                summary: joined(summary.into_iter().map(|part| part.text), "\n"),
             }
         }
         "text" | "thinking" | "redacted_thinking" | "tool_use" => {
@@ -2439,7 +2448,7 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             let finished = result.expect("the first answer finished");
             assert_eq!(finished.items[0].get(), reasoning);
-            let summary = "Plan é".to_owned();
+            let summary = "Plan é".into();
             assert_eq!(
                 view(&finished.items[0]),
                 Ok(ItemView::Reasoning { summary })

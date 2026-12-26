@@ -690,11 +690,11 @@ fn serialize(record: &Record) -> Option<String> {
             }
         }
         Record::Assistant(body) => match responses::view(body) {
-            Ok(ItemView::Message { text, .. }) => ("Assistant", text),
+            Ok(ItemView::Message { text, .. }) => ("Assistant", text.into_owned()),
             _ => return None,
         },
         Record::Thinking(body) => match responses::view(body) {
-            Ok(ItemView::Reasoning { summary }) => ("Assistant thinking", summary),
+            Ok(ItemView::Reasoning { summary }) => ("Assistant thinking", summary.into_owned()),
             _ => return None,
         },
         Record::ToolCall(call) => match responses::view(&call.item) {

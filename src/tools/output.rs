@@ -6,11 +6,11 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::pin;
 use std::task::{Context, Poll};
 
 use memchr::{memchr_iter, memrchr};
-use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
@@ -93,7 +93,7 @@ impl Pipes {
             stderr: child.stderr.take(),
             order,
             stderr_first: false,
-            buffer: vec![0; size],
+            buffer: Vec::with_capacity(size),
         }
     }
 
@@ -103,34 +103,34 @@ impl Pipes {
 
     /// The next bytes of either pipe. `None` once both are closed. Cancel-safe.
     pub async fn next(&mut self) -> Option<&[u8]> {
-        let read = poll_fn(|cx| {
-            let mut buffer = ReadBuf::new(&mut self.buffer);
-            let found = (self.stderr_first && poll_pipe(&mut self.stderr, cx, &mut buffer))
-                || poll_pipe(&mut self.stdout, cx, &mut buffer)
-                || poll_pipe(&mut self.stderr, cx, &mut buffer);
-            let read = buffer.filled().len();
+        self.buffer.clear();
+        poll_fn(|cx| {
+            let buffer = &mut self.buffer;
+            let found = (self.stderr_first && poll_pipe(&mut self.stderr, cx, buffer))
+                || poll_pipe(&mut self.stdout, cx, buffer)
+                || poll_pipe(&mut self.stderr, cx, buffer);
             match found || self.are_closed() {
-                true => Poll::Ready(read),
+                true => Poll::Ready(()),
                 false => Poll::Pending,
             }
         })
         .await;
         self.stderr_first = self.order == Order::InTurns && !self.stderr_first;
-        (read > 0).then(|| &self.buffer[..read])
+        (!self.buffer.is_empty()).then_some(&*self.buffer)
     }
 }
 
-/// Whether `pipe` gave bytes. Drops it at its end or on an error.
+/// Whether `pipe` gave bytes for the empty `buffer`. Drops it at its end or on an error.
 fn poll_pipe(
     pipe: &mut Option<impl AsyncRead + Unpin>,
     cx: &mut Context<'_>,
-    buffer: &mut ReadBuf<'_>,
+    buffer: &mut Vec<u8>,
 ) -> bool {
     let Some(open) = pipe else {
         return false;
     };
-    match Pin::new(open).poll_read(cx, buffer) {
-        Poll::Ready(Ok(())) if !buffer.filled().is_empty() => true,
+    match pin!(open.read_buf(buffer)).poll(cx) {
+        Poll::Ready(Ok(read)) if read > 0 => true,
         Poll::Ready(_) => {
             *pipe = None;
             false
@@ -194,8 +194,8 @@ impl Counts {
     }
 
     /// The end of the output from its last `TAIL_BYTES`, without its final newline, and whether
-    /// anything was cut. A cut one names the file at `path`.
-    pub fn show(&self, tail: &[u8], path: &Path) -> (String, bool) {
+    /// anything was cut. A cut one names the file at `path`, or says that there is none.
+    pub fn show(&self, tail: &[u8], path: Option<&Path>) -> (String, bool) {
         // When older output fell out of `tail`, start at the first whole line kept. When the
         // last line alone fills it, only its final newline (if any) is in the tail, and the
         // whole tail is kept: the result shows only its last `TOOL_RESULT_MAX_BYTES`.
@@ -216,7 +216,10 @@ impl Counts {
         if !cut.truncated && !lost_front {
             return (text, false);
         }
-        let shown = path.display();
+        let rest = match path {
+            Some(path) => format!("Full output: {}", path.display()),
+            None => "The rest could not be saved.".to_owned(),
+        };
         let first = total_lines + 1 - cut.output_lines as u64;
         let notice = if cut.last_line_partial {
             let line = if self.ends_with_newline {
@@ -225,21 +228,21 @@ impl Counts {
                 self.open_line
             };
             format!(
-                "[Showing last {} of line {total_lines} (line is {}). Full output: {shown}]",
+                "[Showing last {} of line {total_lines} (line is {}). {rest}]",
                 format_size(cut.text.len()),
                 format_size(line as usize)
             )
         } else if cut.by_bytes || (lost_front && !cut.truncated) {
             format!(
-                "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). Full output: {shown}]",
+                "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). {rest}]",
                 format_size(TOOL_RESULT_MAX_BYTES)
             )
         } else {
-            format!("[Showing lines {first}-{total_lines} of {total_lines}. Full output: {shown}]")
+            format!("[Showing lines {first}-{total_lines} of {total_lines}. {rest}]")
         };
         text.push_str("\n\n");
         text.push_str(&notice);
-        if self.total > COMMAND_OUTPUT_MAX_BYTES {
+        if path.is_some() && self.total > COMMAND_OUTPUT_MAX_BYTES {
             text.push_str(&format!(
                 "\n[The file holds the first {} only.]",
                 format_size(COMMAND_OUTPUT_MAX_BYTES as usize)

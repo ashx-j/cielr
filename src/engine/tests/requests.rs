@@ -9,10 +9,12 @@ use serde_json::{Value, json};
 use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    Accounts, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine_on, engine_with, message,
-    new_thread, new_thread_with, settings, turn,
+    Accounts, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine, engine_on, engine_with,
+    hold_files, message, new_thread, new_thread_with, run_on_one_blocking_thread, settings,
+    text_answer, turn,
 };
 use crate::acp::ErrorClass;
+use crate::approvals::Mode;
 use crate::engine::native::History;
 use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
@@ -124,6 +126,42 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             assert_eq!(server.seen().len(), 1);
         });
     }
+}
+
+#[test]
+fn settings_the_log_did_not_take_are_logged_by_the_next_try() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let log = log_path(&scratch, thread.id());
+        let bytes = std::fs::read(&log).unwrap();
+        // cielR adds nothing to a log that something else cut.
+        std::fs::write(&log, &bytes[..bytes.len() - 1]).unwrap();
+        thread.set_mode(Mode::Plan);
+        assert!(thread.log_settings().await.is_err());
+        std::fs::write(&log, &bytes).unwrap();
+        assert_eq!(thread.log_settings().await, Ok(()));
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(resumed.settings().mode, Mode::Plan);
+    });
+}
+
+#[test]
+fn settings_the_log_has_are_not_looked_up_in_it() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("low"));
+        assert_eq!(thread.log_settings().await, Ok(()));
+        let _held = hold_files(LIMIT);
+        assert_eq!(thread.log_settings().await, Ok(()));
+    });
 }
 
 #[test]
