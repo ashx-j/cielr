@@ -1810,6 +1810,46 @@ fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
 }
 
 #[test]
+fn a_file_outside_the_project_that_changes_during_its_review_is_not_edited() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.dir.join("user")).unwrap();
+    let file = scratch.dir.join("user/notes");
+    let edit = json!({"name": "edit", "arguments": {"path": file,
+        "edits": [{"oldText": "a", "newText": "b"}]}});
+    let write = json!({"name": "write", "arguments": {"path": file, "content": "b"}});
+    for call in [edit, write] {
+        fs::write(&file, "a").unwrap();
+        run(LIMIT, async {
+            let (mut sent, changes, call) = (0, file.clone(), call.clone());
+            let server = FakeServer::answering(move |_| {
+                sent += 1;
+                match sent {
+                    1 => calls_reply(0, json!([call])),
+                    2 => {
+                        fs::write(&changes, "a new line, a").unwrap();
+                        allow_reply()
+                    }
+                    _ => text_reply("Ok."),
+                }
+            })
+            .await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "auto").await;
+            acp.send(&[prompt_request(3, &session, "Change it.")]).await;
+            let asked = acp.next_where(asks_permission).await;
+            let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+            let reason = "A file the agent changed was changed again during the review";
+            assert!(title.contains(reason), "{title}");
+            acp.send(&[permission_answer(&asked, "reject_once")]).await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+        });
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a new line, a");
+    }
+}
+
+#[test]
 fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
     // cielR stops to wait at some time. On a slow machine the folder may change only after that,
     // which says nothing, so the test is played again.

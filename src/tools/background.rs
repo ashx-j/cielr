@@ -157,7 +157,7 @@ impl Commands {
         let file = OutputFile::open(&ctx.output_dir, &path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
-        let child = match proc::spawn(command) {
+        let child = match proc::spawn_apart(command) {
             Ok(child) => child,
             Err(error) => return Err(bash::could_not_start(error, &ctx.cwd).await),
         };

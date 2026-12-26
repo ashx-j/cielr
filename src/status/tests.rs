@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use super::{ClaudeEnv, Route, Sources, document, refresh};
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
+use crate::auth::testkit::FakeOAuth;
 use crate::limits;
 use crate::model::testkit::{FakeServer, Part, Reply, run};
 use crate::tools::test_support::Scratch;
@@ -673,6 +674,36 @@ fn a_refresh_ends_at_its_deadline() {
         assert!(took < Duration::from_secs(2), "{took:?}");
     });
     assert!(!home.join("status").join("chatgpt.json").exists());
+}
+
+/// OpenAI replaced the token when it answered. The old one is spent.
+#[test]
+fn a_refresh_that_ends_at_its_deadline_saves_a_token_on_its_way() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    let fake = FakeOAuth::start();
+    fake.set_token_delay(Duration::from_millis(800));
+    sign_in(&home, PLAN_USE);
+    {
+        let store = Store::new(&home).lock().unwrap();
+        let mut file = store.read().unwrap();
+        let registration = &mut file.chatgpt.as_mut().unwrap().registrations[0];
+        let tokens = registration.tokens.as_mut().unwrap();
+        tokens.refresh_token = Some(Secret::new("refresh-0"));
+        tokens.expires_at = 0;
+        store.write(&file).unwrap();
+    }
+    let sources = Sources {
+        oauth: fake.endpoints(),
+        ..offline_sources()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let claude = ClaudeEnv::default();
+    let result = super::refresh_by(&home, Route::ChatGpt, &claude, &sources, deadline, true);
+    assert!(result.unwrap_err().contains("did not finish within"));
+    let file = Store::new(&home).read().unwrap().chatgpt.unwrap();
+    let tokens = file.registrations[0].tokens.clone().unwrap();
+    assert_eq!(tokens.access_token.expose(), "access-1");
 }
 
 #[test]

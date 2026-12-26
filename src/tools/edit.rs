@@ -12,10 +12,12 @@
 //! a CR or a BOM.
 
 use std::borrow::Cow;
+use std::fmt::Display;
 
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
+use super::write::{Old, replace};
 use super::{FileDiff, Private, ToolContext, ToolOutput, refuse_special, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
@@ -70,19 +72,20 @@ pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         );
     }
     let path = resolve(&ctx.cwd, &args.path);
-    let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
+    let fail = |e: &dyn Display| format!("Could not edit file: {}. {e}.", args.path);
     Private::of(ctx).check(&path, &args.path)?;
     refuse_special(&path, &args.path)?;
-    let bytes = std::fs::read(&path).map_err(fail)?;
+    let bytes = std::fs::read(&path).map_err(|error| fail(&error))?;
     let mut raw = String::from_utf8(bytes)
         .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
     let (bom, old_text) = split_bom(&raw);
     let new_text = apply(old_text, &args.edits, &args.path)?;
+    let old = Old::Bytes(raw.as_bytes());
     let written = match bom {
-        "" => std::fs::write(&path, &new_text),
-        _ => std::fs::write(&path, format!("{bom}{new_text}")),
+        "" => replace(&path, &old, new_text.as_bytes()),
+        _ => replace(&path, &old, format!("{bom}{new_text}").as_bytes()),
     };
-    written.map_err(fail)?;
+    written.map_err(|error| fail(&error))?;
     let bom = bom.len();
     raw.drain(..bom);
     let mut output = text_output(format!(
