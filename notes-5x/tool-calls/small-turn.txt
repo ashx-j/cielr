@@ -1,0 +1,56 @@
+A small turn: the end of an answer without a tool, then the next prompt up to its request
+Marks: N needed, 2 done twice, S safe but a cheaper way exists or may exist, W a wake or a switch, C put there by a crate or the C library, H cielR's heap. `us` is the median of 5 rounds on free processors. T is the test's folder,
+
+   # thread   call            us     what for
+   1 runtime  futex          -    W  wakes a pool thread   [engine::native::Turn::append < engine::native::Turn::commit]
+   2 runtime  epoll_pwait    -    W  sleeps until the pool thread is done
+   3 pool 1   fstat          1.1  S  nothing else wrote to the log since   [session::history::LogWriter::append_all < engine::log::Log::append]
+   4 pool 1   pwrite64       4.7  N  lines of the log, 801 bytes   [session::history::LogWriter::append_all < engine::log::Log::append]
+   5 pool 1   write          2.1  W  tells the runtime thread that the work is done   [engine::log::ordered::append]
+   6 runtime  sendto         3.7  N  a line to the client, 257 bytes   [acp::peer::Peer::notify < acp::session::Session::send_marked]
+   7 runtime  futex          -    W  wakes a pool thread   [engine::native::NativeThread::run_turn < acp::session::Session::run_turn]
+   8 runtime  epoll_pwait    -    W  sleeps until the pool thread is done
+   9 pool 2   fstat          0.7  S  nothing else wrote to the log since, asked before in this call   [session::history::LogWriter::append_all < engine::log::Log::append]
+  10 pool 2   madvise       11.9  H  the heap gives unused pages back   [session::history::encode < session::history::LogWriter::append_all]
+  11 pool 2   pwrite64       2.3  2  lines of the log, 97 bytes, a write of its own   [session::history::LogWriter::append_all < engine::log::Log::append]
+  12 pool 2   fdatasync    375.4  N  the lines are on the disk   [engine::log::Log::append < engine::log::ordered]
+  13 pool 1   futex          -    W  the pool thread goes to sleep, or wakes from it
+  14 pool 2   write          2.7  W  tells the runtime thread that the work is done   [engine::log::ordered::end]
+  15 pool 2   futex          -    W  the pool thread goes to sleep, or wakes from it
+  16 runtime  sendto         3.5  N  a line to the client, 248 bytes   [acp::peer::Peer::answer < acp::session::Session::answer]
+  17 runtime  epoll_pwait    -    W  sleeps until the pool thread is done
+  18 runtime  recvfrom       1.8  N  the client's prompt   [acp::serve::run_until]
+  19 runtime  recvfrom       0.5  N  the client's prompt   [acp::serve::run_until]
+  20 runtime  futex          -    W  wakes a pool thread   [acp::session::Session::deliver < acp::session::Session]
+  21 pool 1   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  22 runtime  futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor   [acp::session::Session::deliver < acp::session::Session]
+  23 pool 1   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  24 pool 1   futex          -    W  the pool thread goes to sleep, or wakes from it
+  25 runtime  getrandom      0.7  N  the id of the turn   [engine::new_id < engine::native::NativeThread::run_turn]
+  26 runtime  futex          -    W  wakes a pool thread   [engine::native::NativeThread::lock_log < engine::native::Turn::lock_log]
+  27 runtime  epoll_pwait    -    C  tokio looks for other events between 2 polls
+  28 pool 2   write          1.6  W  tells the runtime thread that the work is done   [engine::log::ordered::lock_log < engine::log::ordered]
+  29 runtime  madvise        8.5  H  the heap gives unused pages back   [engine::native::PrefixStart < engine::native::Logged]
+  30 runtime  futex          -    W  wakes a pool thread   [engine::native::Turn::catch_up < engine::native::Turn::run]
+  31 runtime  write          1.3  C  tokio: a new timer is due before all others, so it wakes its own loop   [engine::native::Turn::catch_up < engine::native::Turn::run]
+  32 runtime  epoll_pwait    -    C  tokio looks for other events between 2 polls
+  33 runtime  epoll_pwait    -    W  sleeps until the pool thread is done
+  34 pool 2   pread64        2.6  N  the start of the thread (instructions and tools), which every request sends first   [session::history::LogSlice::read < session::history::History::read]
+  35 pool 2   write          0.6  W  tells the runtime thread that the work is done   [engine::native::NativeThread::catch_up < engine::native::NativeThread]
+  36 pool 2   futex          -    W  the pool thread goes to sleep, or wakes from it
+  37 pool 1   futex          -    W  the pool thread goes to sleep, or wakes from it
+  38 runtime  futex          -    W  wakes a pool thread   [auth::chatgpt::ChatGpt::read < auth::chatgpt::ThreadCredentials::token]
+  39 pool 2   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  40 runtime  futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor   [auth::chatgpt::ChatGpt::read < auth::chatgpt::ThreadCredentials::token]
+  41 pool 2   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  42 pool 2   open           6.8  N  the sign-in, which another process may have renewed: H/auth.json   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  43 pool 2   fcntl          0.6  C  musl sets close-on-exec a second time, for kernels before 2.6.23   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  44 pool 2   fstat          0.9  N  its size   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  45 pool 2   read           1.7  N  the sign-in   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  46 pool 2   read           0.4  2  a read that only finds the end   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  47 pool 2   close          1.4  N  closes it   [auth::store::Store::read < auth::chatgpt::ChatGpt]
+  48 pool 2   futex          -    W  the pool thread goes to sleep, or wakes from it
+  49 runtime  fstat          0.7  S  the size, for the look at the page cache   [cached::read < model::responses::read_log]
+  50 runtime  cachestat      1.0  S  whether the read would wait for the disk   [cached::read < model::responses::read_log]
+  51 runtime  preadv2        2.8  N  the earlier items of the thread   [cached::read < model::responses::read_log]
+  52 runtime  writev        30.1  N  the request   [http::connection::Connection::poll_fill < http::connection::Connection::poll_head]

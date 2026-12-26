@@ -1,0 +1,70 @@
+1 read of a file of 20 KB
+Marks: N needed, 2 done twice, S safe but a cheaper way exists or may exist, W a wake or a switch, C put there by a crate or the C library, H cielR's heap. `us` is the median of 5 rounds on free processors. T is the test's folder,
+
+   # thread   call            us     what for
+   1 runtime  madvise        7.5  H  the heap gives unused pages back   [model::responses::Client::attempt < engine::native::Turn::request]
+   2 runtime  futex          -    W  wakes a pool thread   [engine::native::Turn::append < engine::native::Turn::commit]
+   3 pool 1   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+   4 runtime  futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor   [engine::native::Turn::append < engine::native::Turn::commit]
+   5 pool 1   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+   6 pool 1   fstat          1.2  S  nothing else wrote to the log since   [session::history::LogWriter::append_all < engine::log::Log::append]
+   7 pool 1   pwrite64       4.1  N  lines of the log, 238 bytes   [session::history::LogWriter::append_all < engine::log::Log::append]
+   8 pool 1   futex          -    W  the pool thread goes to sleep, or wakes from it
+   9 runtime  sendto         4.8  N  a line to the client, 429 bytes   [acp::peer::Peer::notify < acp::session::Session::send_marked]
+  10 runtime  sendto         1.5  N  a line to the client, 242 bytes   [acp::peer::Peer::notify < acp::session::Session::send_marked]
+  11 runtime  sendto         1.2  N  a line to the client, 263 bytes   [acp::peer::Peer::notify < acp::session::Session::send_marked]
+  12 runtime  futex          -    W  wakes a pool thread   [tools::run < engine::native::Turn::run_own]
+  13 pool 2   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  14 runtime  futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor   [tools::run < engine::native::Turn::run_own]
+  15 pool 2   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  16 pool 2   readlink       2.4  S  where the private paths lead: /dev   [tools::private::private_paths < tools::private::Private::of_reader]
+  17 pool 2   readlink       1.0  S  where the private paths lead: /dev/shm   [tools::private::private_paths < tools::private::Private::of_reader]
+  18 pool 2   readlink       0.9  S  where the private paths lead: T   [tools::private::private_paths < tools::private::Private::of_reader]
+  19 pool 2   madvise       12.0  H  the heap gives unused pages back   [tools::private::private_paths < tools::private::Private::of_reader]
+  20 pool 2   readlink       1.1  S  where the private paths lead: ~   [tools::private::private_paths < tools::private::Private::of_reader]
+  21 pool 2   readlink       3.6  S  where the private paths lead: ~/.cielr   [tools::private::private_paths < tools::private::Private::of_reader]
+  22 pool 2   readlink       1.5  S  where the private paths lead: ~/.claude   [tools::private::private_paths < tools::private::Private::of_reader]
+  23 pool 2   readlink       1.5  S  where the private paths lead: ~/.codex   [tools::private::private_paths < tools::private::Private::of_reader]
+  24 pool 2   readlink       0.7  S  where the private paths lead: /home   [tools::private::private_paths < tools::private::Private::of_reader]
+  25 pool 2   readlink       0.7  S  where the private paths lead: /home/runner   [tools::private::private_paths < tools::private::Private::of_reader]
+  26 pool 2   readlink       0.8  S  where the private paths lead: /home/runner/.cache   [tools::private::private_paths < tools::private::Private::of_reader]
+  27 pool 2   readlink       0.8  S  where the private paths lead: /home/runner/.cache/cielr-climb   [tools::private::private_paths < tools::private::Private::of_reader]
+  28 pool 2   readlink       0.8  S  where the private paths lead: H   [tools::private::private_paths < tools::private::Private::of_reader]
+  29 pool 2   readlink       0.6  2  where the path leads, look 2 at this part: /dev   [tools::private::Private::check < tools::run]
+  30 pool 2   readlink       0.8  2  where the path leads, look 2 at this part: /dev/shm   [tools::private::Private::check < tools::run]
+  31 pool 2   readlink       0.7  2  where the path leads, look 2 at this part: T   [tools::private::Private::check < tools::run]
+  32 pool 2   readlink       0.8  S  where the path leads: T/work   [tools::private::Private::check < tools::run]
+  33 pool 2   readlink       0.8  S  where the path leads: T/work/src   [tools::private::Private::check < tools::run]
+  34 pool 2   madvise        6.9  H  the heap gives unused pages back   [tools::private::Private::check < tools::run]
+  35 pool 2   readlink       1.2  S  where the path leads: T/work/src/chunk_3   [tools::private::Private::check < tools::run]
+  36 pool 2   readlink       1.3  S  where the path leads: T/work/src/chunk_3/panic_45.rs   [tools::private::Private::check < tools::run]
+  37 pool 2   stat           2.0  S  whether it is a regular file, before it opens: T/work/src/chunk_3/panic_45.rs   [tools::run]
+  38 pool 2   open           3.7  N  opens it: T/work/src/chunk_3/panic_45.rs   [tools::run]
+  39 pool 2   fcntl          0.6  C  musl sets close-on-exec a second time   [tools::run]
+  40 pool 2   read          10.4  N  the file, 20788 bytes   [tools::run]
+  41 pool 2   read           0.5  2  a read that only finds the end   [tools::read::Lines::buffer < tools::read::read_text]
+  42 pool 2   close          1.2  N  closes it   [tools::run]
+  43 pool 2   futex          -    W  the pool thread goes to sleep, or wakes from it
+  44 runtime  sendto         7.9  N  a line to the client, 22383 bytes   [acp::peer::Peer::notify < acp::session::Session::send_marked]
+  45 runtime  futex          -    W  wakes a pool thread   [engine::native::Turn::append_results < engine::native::Turn::run_tools]
+  46 pool 3   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  47 runtime  futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor   [engine::native::Turn::append_results < engine::native::Turn::run_tools]
+  48 pool 3   futex          -    C  tokio wakes the thread while it holds the lock that thread takes next. Only when both share a processor
+  49 pool 3   fstat          6.0  S  nothing else wrote to the log since, asked before in this call   [session::history::LogWriter::append_all < engine::log::Log::append]
+  50 pool 3   pwrite64      30.2  2  lines of the log, 22200 bytes, a write of its own   [session::history::LogWriter::append_all < engine::log::Log::append]
+  51 pool 3   open           3.3  N  the sign-in, which another process may have renewed: H/auth.json   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  52 pool 3   fcntl          0.4  C  musl sets close-on-exec a second time, for kernels before 2.6.23   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  53 pool 3   fstat          0.6  N  its size   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  54 pool 3   read           1.5  N  the sign-in   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  55 pool 3   read           0.5  2  a read that only finds the end   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  56 pool 3   close          1.0  N  closes it   [auth::store::Store::read < auth::chatgpt::ThreadCredentials::stored]
+  57 pool 3   futex          -    W  the pool thread goes to sleep, or wakes from it
+  58 runtime  fstat          0.5  S  the size, for the look at the page cache   [cached::read < model::responses::read_log]
+  59 runtime  cachestat      1.1  S  whether the read would wait for the disk   [cached::read < model::responses::read_log]
+  60 runtime  preadv2        5.3  N  the earlier items of the thread   [cached::read < model::responses::read_log]
+  61 runtime  fstat          0.4  S  the size, for the look at the page cache   [cached::read < model::responses::read_log]
+  62 runtime  cachestat      0.5  S  whether the read would wait for the disk   [cached::read < model::responses::read_log]
+  63 runtime  preadv2        2.7  N  the earlier items of the thread   [cached::read < model::responses::read_log]
+  64 runtime  write          1.7  C  tokio: a new timer is due before all others, so it wakes its own loop   [model::responses::Client::open < model::responses::Client::attempt]
+  65 runtime  epoll_pwait    -    C  tokio looks for other events between 2 polls
+  66 runtime  writev        30.5  N  the request   [http::connection::Connection::poll_fill < http::connection::Connection::poll_head]
