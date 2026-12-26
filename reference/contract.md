@@ -186,7 +186,7 @@ cielR sends `compaction_update` only when the client's capabilities include `ses
 
 A client that cannot show something gets it as a paragraph of the answer, an `agent_message_chunk`: a proposed plan without the capability `plan`, a notice without `session.notices`, starting with `[cielR]`, and 1 line at the end of a `/compact` without `session.compaction`.
 
-Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). For other clients than Ciel it also implements `session/list`, `session/delete` and `session/load` ("The history for other clients"), which fail for Ciel with `-32601`. It does not implement `session/set_model` or `session/set_mode`.
+Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). For other clients than Ciel it also implements `session/list`, `session/delete` and `session/load` ("The history for other clients") and `session/set_mode` ("ACP: config options"), which fail for Ciel with `-32601`. It does not implement `session/set_model`.
 
 ## ACP: other clients
 
@@ -212,13 +212,16 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
 - No `usage_update` comes when a thread is opened. Another client gets one ("ACP: sessions"). After a turn that a crash ended, a first turn that was interrupted, or a crash right after a compaction, its `used` is in part cielR's estimate and not the provider's count.
 - `session/list`, `session/delete` and `session/load` do not exist, because Ciel keeps its own list and history of threads.
+- The mode exists only as a config option. Another client has it as ACP's older session modes too ("ACP: config options"), because some clients, such as Toad, know only those.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
 
 `session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names. A model picked during a turn counts for a fork once that turn ended. A fork of a thread without a finished turn is empty and has the route's default model and effort. A thread that never started a turn has no settings to restore, so set them again after its `session/resume`.
 
-A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, which is a list of models that changed, and only to other clients than Ciel.
+A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only to other clients than Ciel, for a list of models that changed and for a mode set with `session/set_mode`.
+
+**Session modes.** Another client than Ciel also gets the mode as ACP's older session modes: `modes` in the answers to `session/new`, `session/resume`, `session/load` and `session/fork`, with the ids, names and descriptions of the option `mode`. `session/set_mode` sets that option, by the same rules and with the same errors as `session/set_config_option`, and is answered `{}`. Both always show the same mode. When a request changes it, the client gets the update of the way it did not use, right after the answer: `current_mode_update` for a `session/set_config_option`, and `config_option_update` for a `session/set_mode`.
 
 The models come from the route's status cache. On the routes other than `claude`, which has a list of its own:
 

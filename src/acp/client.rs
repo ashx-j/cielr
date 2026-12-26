@@ -56,6 +56,9 @@ pub enum ClientRequest {
     Prompt(PromptRequest),
     #[cfg_attr(test, serde(rename = "session/set_config_option"))]
     SetConfigOption(SetConfigOptionRequest),
+    /// Not for Ciel.
+    #[cfg_attr(test, serde(rename = "session/set_mode"))]
+    SetMode(SetModeRequest),
     #[cfg_attr(test, serde(rename = "_cielr/background_stop"))]
     BackgroundStop(BackgroundStopRequest),
 }
@@ -81,6 +84,7 @@ impl ClientRequest {
             "session/load" => Self::LoadSession(read(params)?),
             "session/prompt" => Self::Prompt(read(params)?),
             "session/set_config_option" => Self::SetConfigOption(read(params)?),
+            "session/set_mode" => Self::SetMode(read(params)?),
             "_cielr/background_stop" => Self::BackgroundStop(read(params)?),
             _ => return Ok(None),
         }))
@@ -544,6 +548,15 @@ pub struct SetConfigOptionRequest {
     pub session_id: SessionId<'static>,
     pub config_id: String,
     pub value: String,
+}
+
+/// `session/set_mode`.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SetModeRequest {
+    pub session_id: SessionId<'static>,
+    pub mode_id: String,
 }
 
 /// Params that name a session only: `session/close`, `session/delete`, `session/cancel`,

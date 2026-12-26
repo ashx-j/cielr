@@ -128,7 +128,13 @@ fn shown(lines: &[Value]) -> Vec<Value> {
         let is_chunk = kind(line).ends_with("_chunk");
         // Of a call or a compaction.
         let runs = update["status"] == "in_progress" && update.get("rawOutput").is_none();
-        if runs || ["", "usage_update", "available_commands_update"].contains(&kind(line)) {
+        let apart = [
+            "",
+            "usage_update",
+            "available_commands_update",
+            "current_mode_update",
+        ];
+        if runs || apart.contains(&kind(line)) {
             continue;
         }
         if let (true, Some(last)) = (is_chunk, shown.last_mut())

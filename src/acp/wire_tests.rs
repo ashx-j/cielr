@@ -186,9 +186,9 @@ fn check_types(
             Some("session/resume" | "session/load" | "session/set_config_option") => {
                 rewrite::<Response<ConfigOptionsResponse>>(raw)?
             }
-            Some("session/close" | "session/delete" | "_cielr/background_stop") => {
-                rewrite::<Response<Empty>>(raw)?
-            }
+            Some(
+                "session/close" | "session/delete" | "session/set_mode" | "_cielr/background_stop",
+            ) => rewrite::<Response<Empty>>(raw)?,
             Some("session/prompt") => rewrite::<Response<PromptResponse>>(raw)?,
             Some(other) => return Err(format!("no answer type for {other}").into()),
         },
