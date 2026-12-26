@@ -348,8 +348,7 @@ impl<E: Engine + 'static> Agent<E> {
         Models::fetch(&self.home, self.route, &sources, self.sign_in.as_ref()).await
     }
 
-    /// Asks for the route's models again, and shows them to every client but Ciel, which reads them
-    /// from `cielr status`.
+    /// Asks for the route's models again, which every open session then offers.
     fn renew_models(self: &Rc<Self>) {
         let agent = self.clone();
         spawn(async move {
@@ -357,10 +356,8 @@ impl<E: Engine + 'static> Agent<E> {
             let Ok(models) = agent.fetch_models().await else {
                 return;
             };
-            if !agent.peer.client.get().ciel {
-                for session in agent.sessions.borrow().values() {
-                    session.offer(models.clone());
-                }
+            for session in agent.sessions.borrow().values() {
+                session.offer(models.clone());
             }
         });
     }

@@ -185,7 +185,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
-- A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`.
+- A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
 
@@ -196,7 +196,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 The models come from the route's status cache. On the routes other than `claude`, which has a list of its own:
 
 - A list that another cielR version saved in the same format is used, although `status` reports `uninitialized` for it.
-- When that list is from another version or older than 1 day, cielR refreshes it in the background. The open threads offer the new list as soon as it is there.
+- When that list is from another version or older than 1 day, cielR refreshes it in the background. The open threads take the new list as soon as it is there, and only other clients than Ciel hear of it.
 - `session/new` without any list waits for a refresh, at most 10 s. When the route is signed out, it fails with class `auth`. When the provider gives no list for another reason, it fails with class `internal`.
 
 | id | category | Choices | A change takes effect |

@@ -2547,11 +2547,14 @@ fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
             let server = FakeServer::start(vec![]).await;
             let mut acp = Acp::start(&scratch, &server).await;
             acp.client = client;
-            acp.new_session(&scratch).await;
+            let session = acp.new_session(&scratch).await;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             cache["version"] = json!(crate::identity::VERSION);
             cache["builtAtMs"] = json!(now.as_millis() as u64 + 1000);
             cache["models"][1]["label"] = json!("GPT-6 Luna 2");
+            let mut added = cache["models"][1].clone();
+            added["id"] = json!("gpt-7-luna");
+            cache["models"].as_array_mut().unwrap().push(added);
             // cielR waits for the lock from here on.
             tokio::time::sleep(Duration::from_millis(200)).await;
             scratch.write("home/status/chatgpt.json", &cache.to_string());
@@ -2566,6 +2569,7 @@ fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
             } else {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            acp.set_option(3, &session, "model", "gpt-7-luna").await;
             acp.end().await;
         }
     });

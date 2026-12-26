@@ -308,8 +308,15 @@ impl<T: Thread + 'static> Session<T> {
         &self.id
     }
 
-    /// Offers `models` from now on, and tells the client when that changes the options.
+    /// Offers `models` from now on, and tells the client when that changes the options. Ciel reads
+    /// the list from `cielr status`, so it hears nothing, and the thread keeps a thinking level that
+    /// Ciel still shows.
     pub fn offer(&self, mut models: Models) {
+        if self.peer.client.get().ciel {
+            models.include(&self.thread.settings().model);
+            *self.models.borrow_mut() = models;
+            return;
+        }
         let before = self.config_options();
         fit(&mut models, &self.thread);
         *self.models.borrow_mut() = models;
