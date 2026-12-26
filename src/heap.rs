@@ -36,9 +36,9 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
-/// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
-/// back and fault them in again.
+/// The most free pages that hold memory. Each write of a request's body takes and drops about 20
+/// pages, 4 buffers of 5 for TLS. With less than that, every write would give pages back and fault
+/// them in again.
 const MOST_KEPT: usize = 96;
 /// The kept pages that stay when there are more than `MOST_KEPT`. The others go back together, since
 /// pages next to each other take 1 call.
@@ -46,8 +46,8 @@ const KEPT_LEFT: usize = 64;
 /// The kept pages that stay although nothing needs them. The next turn takes them again, so with none
 /// a turn of text would fault in more pages than the C library's malloc does.
 const LEAST_KEPT: usize = 8;
-/// The allocations and the frees between 2 checks for kept pages that nothing needs. A piece of a
-/// request takes and drops about 17 blocks, so the pages of an upload stay until it ends.
+/// The allocations and the frees between 2 checks for kept pages that nothing needs. A write of a
+/// request's body takes and drops about 10 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
 /// The first part, and 1 for each thread of tokio's pool.
 const PARTS: usize = 1 + BLOCKING_THREADS;
@@ -180,6 +180,10 @@ struct Slab {
 
 /// The head of a chunk, at its start. Threads read `part` without the lock of the part, so a
 /// reference may only cover 1 of the other fields, never the whole head.
+///
+/// Every block needs the fields before `slabs`, which has 14 KiB. In this order they share the first
+/// page with the slabs of the first pages. The compiler would put `slabs` first, and use 1 page more.
+#[repr(C)]
 struct Chunk {
     next: *mut Chunk,
     free_pages: usize,
@@ -188,10 +192,10 @@ struct Chunk {
     kept: Bits,
     /// For each page of a slab, the slab's first page.
     slab_of: [u8; PAGES],
-    /// For each first page of a slab.
-    slabs: [Slab; PAGES],
     /// The part of the heap it belongs to, as long as it exists.
     part: u8,
+    /// For each first page of a slab.
+    slabs: [Slab; PAGES],
 }
 
 /// A part of the heap.
@@ -233,6 +237,15 @@ static MOVED: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: the pointers lead to chunks, which no thread owns.
 unsafe impl Send for Part {}
+
+/// Takes `by` from a count, which was wrong before when it is too small for that. The panic of a debug
+/// build would hang, since its message takes the lock. The release build checks no `-=`, so not this one.
+fn lower(count: &mut usize, by: usize) {
+    if cfg!(debug_assertions) && *count < by {
+        abort();
+    }
+    *count -= by;
+}
 
 /// The chunk of a block, and the block's offset in it.
 fn chunk_of(block: *mut u8) -> (*mut Chunk, usize) {
@@ -423,7 +436,7 @@ impl Part {
                 abort();
             }
             (*slab).free.set(at, 1);
-            (*slab).used -= 1;
+            lower(&mut (*slab).used, 1);
             if (*slab).used == 0 {
                 if !was_full {
                     self.unlist(class, slab);
@@ -487,7 +500,7 @@ impl Part {
             // The kept pages from `chunk` on. With too few of them, the first place serves.
             let mut kept = self.kept;
             while !chunk.is_null() && (found.is_none() || kept >= count) {
-                kept -= (*chunk).kept.count(0, PAGES);
+                lower(&mut kept, (*chunk).kept.count(0, PAGES));
                 if (*chunk).free_pages >= count {
                     if let Some(first) = (*chunk).kept.fit(count) {
                         found = Some((chunk, first));
@@ -525,14 +538,17 @@ impl Part {
     unsafe fn take_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) -> usize {
         // SAFETY: the caller's chunk is mapped, and only this part uses its head.
         let kept = unsafe {
-            self.empty -= usize::from((*chunk).free_pages == PAGES - HEAD);
+            lower(
+                &mut self.empty,
+                usize::from((*chunk).free_pages == PAGES - HEAD),
+            );
             (*chunk).free.clear(first, count);
-            (*chunk).free_pages -= count;
+            lower(&mut (*chunk).free_pages, count);
             let kept = (*chunk).kept.count(first, count);
             (*chunk).kept.clear(first, count);
             kept
         };
-        self.kept -= kept;
+        lower(&mut self.kept, kept);
         self.unneeded = self.unneeded.min(self.kept);
         kept
     }
@@ -599,11 +615,11 @@ impl Part {
             while !(*link).is_null() && (kept > 0 && !self.locked || self.empty > spare) {
                 let chunk = *link;
                 let here = (*chunk).kept.count(0, PAGES);
-                kept -= here;
+                lower(&mut kept, here);
                 if (*chunk).free_pages == PAGES - HEAD {
                     if passed == spare {
-                        self.kept -= here;
-                        self.empty -= 1;
+                        lower(&mut self.kept, here);
+                        lower(&mut self.empty, 1);
                         *link = (*chunk).next;
                         system::unmap(chunk.cast(), CHUNK, CHUNK);
                         continue;
@@ -623,7 +639,7 @@ impl Part {
                         self.locked = !system::empty(start, gone * PAGE);
                         if !self.locked {
                             (*chunk).kept.clear(first, gone);
-                            self.kept -= gone;
+                            lower(&mut self.kept, gone);
                         }
                     }
                 }
