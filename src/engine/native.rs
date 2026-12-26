@@ -941,6 +941,7 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             shown: Cell::new(false),
+            ended: Cell::new(None),
             proposed: Cell::new(false),
             closed: Cell::new(false),
             lockless: Cell::new(false),
@@ -975,7 +976,7 @@ impl<C: Credentials> NativeThread<C> {
             running.open = false;
         }
         let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false).await
+            turn.commit(Vec::new(), false, None).await
         } else {
             turn.drop_pending().await;
             Ok(())
@@ -999,6 +1000,13 @@ impl<C: Credentials> NativeThread<C> {
     pub fn fail_next_sync(&self) {
         let mut log = lock(&self.log);
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
+    }
+
+    /// Keeps every work on the log waiting until the returned guard is dropped.
+    #[cfg(test)]
+    pub(super) fn hold_log(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let order = self.log_order.clone();
+        order.try_lock_owned().expect("nothing uses the log")
     }
 
     #[cfg(all(test, unix))]
@@ -1270,6 +1278,8 @@ struct Turn<'t, C, S> {
     wrote: Cell<bool>,
     /// The client may know the turn's id, so it ends with one too.
     shown: Cell<bool>,
+    /// Set once the log has the `turn_end`: its `used_seq`.
+    ended: Cell<Option<u64>>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
@@ -1518,6 +1528,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
+            let used = usage.uncached_input + usage.cached_input + usage.output;
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
@@ -1532,7 +1543,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
-                _ => self.log_answer(items).await?,
+                _ => {
+                    let finished = status == Status::Completed;
+                    self.log_answer(items, finished.then_some(used)).await?
+                }
             };
             // How often in a row the turn asks for the rest of such an answer, or for a new one.
             let again = match status {
@@ -1540,7 +1554,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Status::Mismatched => Some(MODEL_PAID_RESENDS),
                 _ => None,
             };
-            // The one place a turn decides whether a waiting steering message joins it.
+            // Whether a waiting steering message joins the turn. `log_answer` may have decided it.
             let complete = again.is_some() || status == Status::Completed;
             let ends =
                 again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
@@ -1548,8 +1562,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
             };
-            let used = usage.uncached_input + usage.cached_input + usage.output;
-            let used_seq = last_seq(&lock(&self.thread.log).history);
+            let ended = self.ended.get();
+            let used_seq = ended.unwrap_or_else(|| last_seq(&lock(&thread.log).history));
             {
                 let mut state = self.thread.state.borrow_mut();
                 (state.used, state.used_seq) = (used, used_seq);
@@ -1671,19 +1685,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it.
+    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it, and
+    /// the log has none.
     async fn end(&self) -> Result<(), Failure> {
-        if !self.wrote.get() && !self.shown.get() {
+        let ends = self.wrote.get() || self.shown.get();
+        if !ends || self.ended.get().is_some() {
             return Ok(());
         }
         let end = {
             let state = self.thread.state.borrow();
-            Record::TurnEnd(TurnEnd {
-                turn_id: self.id.clone(),
-                used: Some(state.used),
-                used_seq: Some(state.used_seq),
-                claude: None,
-            })
+            turn_end(self.id.clone(), state.used, state.used_seq)
         };
         self.thread
             .with_log(move |log| log.append(vec![end], true))
@@ -1700,6 +1711,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .await
             .map_err(log_failure)?;
         self.wrote.set(true);
+        Ok(())
+    }
+
+    /// `append` and `end` in 1 write with 1 sync, for the turn's last records. `used` is what the thread
+    /// uses with them.
+    async fn append_last(&self, mut records: Vec<Record>, used: u64) -> Result<(), Failure> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let turn_id = self.id.clone();
+        let append = move |log: &mut Log| {
+            let used_seq = log.history.next_seq() + records.len() as u64 - 1;
+            records.push(turn_end(turn_id, used, used_seq));
+            log.append(records, true).map(|()| used_seq)
+        };
+        let used_seq = self.thread.with_log(append).await.map_err(log_failure)?;
+        self.wrote.set(true);
+        self.ended.set(Some(used_seq));
         Ok(())
     }
 
@@ -2100,7 +2129,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut write = pin!(async {
                 self.answer_due(&model_began).await;
                 writing.set(true);
-                let written = on_heap(self.commit(Vec::new(), false)).await;
+                let written = on_heap(self.commit(Vec::new(), false, None)).await;
                 writing.set(false);
                 written
             });
@@ -2136,8 +2165,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
-    /// the kept prompts join the thread's latest ones.
-    async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
+    /// the kept prompts join the thread's latest ones. `last` is `append_last`'s `used`, for an answer
+    /// that ends the turn.
+    async fn commit(
+        &self,
+        answer: Vec<Record>,
+        sync: bool,
+        last: Option<u64>,
+    ) -> Result<(), Failure> {
         let pending = mem::take(&mut *self.pending.borrow_mut());
         let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
         let held: Vec<(String, String)> = pending
@@ -2154,7 +2189,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
-        self.append(records, sync).await?;
+        match last {
+            Some(used) => self.append_last(records, used).await?,
+            None => self.append(records, sync).await?,
+        }
         self.thread.state.borrow_mut().latest.extend(held);
         for command in told {
             self.thread.context.commands.told(&command);
@@ -2166,8 +2204,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Writes a finished answer after its input, and returns its function calls. Syncs when a
-    /// call is not read-only, so its line is on disk before it runs.
-    async fn log_answer(&self, items: Vec<Box<RawValue>>) -> Result<Vec<Call>, Failure> {
+    /// call is not read-only, so its line is on disk before it runs. `used` is set for an answer that
+    /// may end the turn: what the thread uses with it. It does when it has no calls and no steering
+    /// message waits, and the log then gets the turn's end with it.
+    async fn log_answer(
+        &self,
+        items: Vec<Box<RawValue>>,
+        used: Option<u64>,
+    ) -> Result<Vec<Call>, Failure> {
         enum Kind {
             Call(Call),
             Reasoning,
@@ -2220,7 +2264,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Some(found) => !found.read_only,
             None => !call.tool().is_some_and(|tool| tool.read_only),
         });
-        self.commit(records, sync).await?;
+        let last = used.filter(|_| calls.is_empty() && self.close_if_no_steering());
+        self.commit(records, sync, last).await?;
         Ok(calls)
     }
 
@@ -2658,6 +2703,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
         }
     }
+}
+
+fn turn_end(turn_id: String, used: u64, used_seq: u64) -> Record {
+    Record::TurnEnd(TurnEnd {
+        turn_id,
+        used: Some(used),
+        used_seq: Some(used_seq),
+        claude: None,
+    })
 }
 
 /// The sequence number of the history's last record, or 0.

@@ -119,6 +119,23 @@ fn browse_granting(
     )
 }
 
+/// A pipe has the length 0, as a file has on some file systems.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_file_of_an_unknown_length_is_read_to_its_end() {
+    let home = TempHome::new();
+    seed(&home, vec![registration(1, "access-1", 0)], 1);
+    let sign_ins = saved(&home);
+    let path = Store::new(&home.0).path();
+    let text = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let writes = std::thread::spawn(move || std::fs::write(path, text));
+    assert_eq!(saved(&home), sign_ins);
+    writes.join().unwrap().unwrap();
+}
+
 #[test]
 fn a_first_sign_in_saves_the_issued_client_and_a_renewal_hints_its_account() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());

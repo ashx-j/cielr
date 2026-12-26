@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
 use ignore::overrides::{Override, OverrideBuilder};
@@ -167,6 +167,33 @@ impl Found {
     }
 }
 
+/// `File::open`. The `open` of musl makes a second system call, for Linux before 2.6.23.
+#[cfg(target_os = "linux")]
+fn open(path: &Path) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `path` ends with a NUL and outlives the call.
+        let descriptor = unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), flags) };
+        if descriptor >= 0 {
+            // SAFETY: the call above opened it, and nothing else has it.
+            return Ok(unsafe { File::from_raw_fd(descriptor) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
 impl Search {
     /// Adds the matches of one file to `found`, up to the match limit or until `found` and the
     /// blocks waiting for context pass `TOOL_RESULT_MAX_BYTES`. A file that cannot be read or
@@ -180,7 +207,7 @@ impl Search {
         found: &mut Found,
         cancel: &CancelSignal,
     ) -> Result<(), String> {
-        let Ok(file) = File::open(path) else {
+        let Ok(file) = open(path) else {
             return Ok(());
         };
         let mut pieces = Pieces::new(file, buffer, cancel);
