@@ -4,6 +4,31 @@ The code is `climb/s6` at e9c41eda, so with #154 and #162. The recording is run 
 
 A lab that connects cielR with pipes shows more than a user of Ciel has: each line to the client then goes through a thread of its own and costs 2 more wakes. The first numbers for #154 have that in them.
 
+## What was built, and what it saved
+
+26 Dec, on `climb/s6` at 28e06b4b, over sockets. The savings in "Ideas" below are the estimates from before. They were too high, because they came from a recording in which waits are longer.
+
+| Idea | Built as | Result |
+|---|---|---|
+| 1, for 1 call that only reads, without the append of the answer | 1a, branch `climb/one-read` | Dropped |
+| 1 with the append of the answer | 1b, never built | Closed with 1a |
+| 3, the end of a turn | #172, first commit | A small turn takes 12 to 20 us less (4 to 7%) and 5% less CPU |
+| 6 without `ls` | #172, second commit | A `grep` makes 11% fewer system calls. It is about 2% faster in a small project, and 2 to 4% in `rust` and `node` with a warm cache |
+
+**Why 1a was dropped.** The rule was that a warm `read` or `ls` had to get faster by more than a second copy of the base differs, on both makes of processor. Run 51920454171 played 5 binaries round by round, with fresh processes 5 times on each runner. The change against the base in us, as the median of 200 rounds:
+
+| Processor | `read`, about 750 us | second copy | `ls`, about 700 us | second copy |
+|---|---|---|---|---|
+| AMD EPYC 7763 | -21 | -9 | -25 | -1 |
+| AMD EPYC 9V74 | -29 | 0 | -22 | +11 |
+| Intel Xeon 6975P-C | +49 | +72 | -23 | -79 |
+
+So 1a saves about 25 us on AMD, 3 to 4%. On Intel 2 equal binaries differ by more than that, so the run cannot tell whether it saves anything there. On 1 processor it saves 1% or less of a `read` and 1 to 3% of an `ls`. The estimate was 245 to 285 us. It needs about 70 lines and a second way to log a result.
+
+**What was wrong in the estimate.** The recording showed 200 to 300 us for the third trip. Without the recorder a trip costs about 25 us on AMD. I also think that part of it was hidden: today the client's line goes out while the pool logs the result, and in 1a it goes out after that. I did not prove that part.
+
+**Cold `write` and `edit`.** One run of the tool table had them 0.35 to 0.6 ms slower on Intel with all 3 commits. It was chance. In run 51920454171 all 3 commits differ from the base by +53 us for a cold `write`, and the second copy of the base by +58. For a cold `edit` it is -12 and -11.
+
 ## Where the time of a `read` goes
 
 From the last byte of the answer to the first byte of the request, median of 5 rounds, with the recorder's own cost in it:
