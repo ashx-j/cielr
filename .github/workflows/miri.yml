@@ -1,0 +1,18 @@
+name: miri
+on: { push: { branches: ["climb/cpu-small-miri"] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CIELR_SKIP_CLAUDE_TESTS: 1 }
+jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          curl -fsSL --retry 5 -o zig.tar.xz "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz"
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          rustup toolchain install nightly -c miri -c rust-src
+      - run: "MIRIFLAGS=-Zmiri-permissive-provenance cargo +nightly miri test --bin cielr heap::"
