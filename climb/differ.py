@@ -10,7 +10,8 @@ the full traces of the plays that differ as JSON.
 
 Each play runs in namespaces of its own (Linux only, no root needed): no network but a loopback, on which the providers'
 host names lead to the fake server, an empty /tmp and /home, and process ids from 1. So paths, ports and process ids are
-the same in both plays, and no request can reach a provider. What is left to normalize is in `normal`, each with its reason.
+the same in both plays, and no request can reach a provider. What is left to normalize is in `normal` and `shown_lines`, each with its reason.
+Into how many pieces a text was cut is no difference. The last lines of the run count them for A and B.
 
 When A and B differ, both play again, `TRIES` times in all, and `MORE` times when B does it only now and then:
   DIFFERENT  B did what A never did in a quarter of its plays or more. The run exits with 1.
@@ -1132,7 +1133,8 @@ def case_resume(w):
         elif pick == 8: w.fork(a, rng.choice([sid, "00000000-1111-4111-8111-000000000000"]), WORK, "00000000-2222-4222-8222-000000000000"); w.resume(a, sid)
 
 def case_steer(w):
-    """Steering messages and cancels at every stage of a turn, some in 1 write with others."""
+    """Steering messages and cancels at every stage of a turn, some in 1 write with others. The answer to the request that takes
+    the messages in stops before its start and in its middle, so that the prompts they replace are answered between 2 marks."""
     rng = w.rng; a = w.agent(); sid = w.new(a); (WORK / "a.txt").write_text("a\n"); os.mkfifo(WORK / "gate")
     for _ in range(rng.randrange(3, 6)):
         here, go = threading.Event(), threading.Event(); w.holds = True; since = len(a.lines); steers = rng.random() < 0.5; stage = rng.randrange(7)
@@ -1144,6 +1146,7 @@ def case_steer(w):
         elif stage == 4: replies = [json_reply(500, {"error": {"message": "Later."}}, [("retry-after", "20" if not steers else "2")])]
         elif stage == 5: many.read = "stalled"; many.before = [("reached", here), ("gate", go)]; replies = [many]; steers = False
         else: w.option(a, sid, "mode", "ask"); asked = w.leave_open(); replies = [w.says([("call", "write", {"path": f"w{n}.txt", "content": "x"}), ("call", "read", {"path": "a.txt"})], hold=False)]
+        if steers: replies.append(w.says([("think", w.prose(40)), ("text", w.prose(200))], hold=True))
         message = w.prompt(a, sid, w.prose(400000, 0) if stage == 5 else None); w.script(replies); w.settle(a); a.send(message)
         if stage == 3: a.updated("tool_call_update", "the command's start", since, status="in_progress"); a.quiet(0.15)
         elif stage == 4: w.until(lambda: any(r["at"] > w.fresh_was for r in w.server.requests), "the refused request"); a.quiet(0.15)
@@ -1627,8 +1630,10 @@ def case_config(w):
 LONG = re.compile(r"[A-Za-z0-9+/]{3000,}={0,2}")  # an image, or a long run of a letter
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-([0-9a-f])[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
 
+PIECES = "pieces of text"  # the part of a trace that is a number, which whoever compares traces takes out first
+
 def play(case, seed, binary):
-    """Plays a case and returns its trace: a list of lines for each thing that is compared."""
+    """Plays a case and returns its trace: a list of lines for each thing that is compared, and the number of `PIECES`."""
     ROOT.mkdir(parents=True); (ROOT / "cielr").write_bytes(binary); (ROOT / "cielr").chmod(0o755)
     w = World(seed, case.__name__[5:], getattr(case, "route", None)); w.commands = []
     checks = None
@@ -1638,12 +1643,13 @@ def play(case, seed, binary):
     for a in w.agents:
         if a.exit is None: a.end()
     if isinstance(checks, list): return {"checks": checks, "notes": w.notes}
-    trace = {}
+    trace, pieces = {}, 0
     for a in w.agents:
         trace[f"process {a.number}"] = [f"exit {a.exit}", *(f"left running: {c}" for _, c in a.left)]
         a.errors.seek(0); trace[f"stderr of process {a.number}"] = by_server(text_of(a.errors.read()).split("\n"))
         for sid, lines in by_session(a).items():
-            trace[f"messages of process {a.number}" + (f", session {w.sessions.index(sid) + 1}" if sid in w.sessions else "")] = shown_lines(lines, w.groups)
+            shown, n = shown_lines(lines, w.groups); pieces += n
+            trace[f"messages of process {a.number}" + (f", session {w.sessions.index(sid) + 1}" if sid in w.sessions else "")] = shown
     trace["commands"] = [l for c in w.commands for l in c]
     trace["notes"] = list(w.notes)
     for r in w.server.requests:
@@ -1657,7 +1663,7 @@ def play(case, seed, binary):
     logs = list(dict.fromkeys(f"to port {c['port']}: " + " | ".join(c["log"]) for c in sorted(w.server.connections, key=lambda c: c["port"])))
     trace["connections"] = [l for l in logs if not any(o != l and o.startswith(l) for o in logs)]
     trace["cielR's folder"] = tree(HOME, w.sessions); trace["workspace"] = tree(WORK) + tree(OTHER) + tree(USER)
-    return normal(trace, w)
+    return {**normal(trace, w), PIECES: pieces}
 
 def by_server(lines):
     """Warnings about the tools of MCP servers that were listed at once, in the order of the servers."""
@@ -1679,27 +1685,32 @@ def by_session(a):
     return out
 
 def shown_lines(lines, groups):
-    """The messages in order. Text that streams counts as 1 message however it was cut, and the updates of calls that ran at
-    once are put in the order of the calls."""
-    out, block, group = [], [], None
+    """The messages in order, and how many pieces of text they had. Text that streams counts as 1 message however it was cut,
+    and the updates of calls that ran at once are put in the order of the calls. A prompt that a steering message replaced is
+    answered once the log has it, while the text streams on, so that answer goes behind the text it came before, in or after."""
+    out, block, group, early, ended, pieces = [], [], None, [], set(), 0
     def close():
         block.sort(key=lambda x: x[0]); out.extend(line for _, line in block); block.clear()
+    def settle(): out.extend(early); early.clear()
     for raw, m in lines:
-        if raw is None: close(); group = None; out.append(m); continue
-        line = text_of(raw).rstrip("\n"); update = (m.get("params") or {}).get("update") or {} if isinstance(m, dict) else {}
-        kind = update.get("sessionUpdate")
+        if raw is None: close(); settle(); group = None; out.append(m); continue
+        line = text_of(raw).rstrip("\n"); m = m if isinstance(m, dict) else {}; params = m.get("params") or {}; update = params.get("update") or {}
+        kind = update.get("sessionUpdate"); turn = lambda of: ((of.get("_meta") or {}).get("cielr") or {}).get("turnId")
         if kind in ("agent_message_chunk", "agent_thought_chunk") and update.get("content", {}).get("type") == "text":
-            close(); group = None; text = update["content"]["text"]; update["content"]["text"] = None; shape = json.dumps(m)
+            close(); group = None; pieces += 1; text = update["content"]["text"]; update["content"]["text"] = None; shape = json.dumps(m)
             if out and isinstance(out[-1], list) and out[-1][0] == shape: out[-1][1] += text
             else: out.append([shape, text])
             continue
-        now = groups.get(update.get("toolCallId")) if kind == "tool_call_update" else None
+        result = m.get("result") or {}
+        if result.get("stopReason") == "end_turn" and turn(result) and turn(result) not in ended: close(); group = None; early.append(line); continue
+        if ((update.get("_meta") or {}).get("cielr") or {}).get("turnEnd"): ended.add(turn(params))
+        settle(); now = groups.get(update.get("toolCallId")) if kind == "tool_call_update" else None
         if not now or now[0] != group: close()
         group = now and now[0]
         if now: block.append((now[1], line))
         else: out.append(line)
-    close()
-    return [l if isinstance(l, str) else f"{l[0]} text {l[1]!r}" for l in out]
+    close(); settle()
+    return [l if isinstance(l, str) else f"{l[0]} text {l[1]!r}" for l in out], pieces
 
 def tree(root, sessions=()):
     """Every entry under `root` with its type, mode and content. The files of `sessions` go in the order of those."""
@@ -1826,7 +1837,10 @@ def main():
     todo = [(seed, name) for seed in range(args.seed, args.seed + args.seeds) for name in picked if seed == args.seed or args.only or not hasattr(cases[name], "slow")]
     plays = [((seed, name, side), cases[name], seed, binaries[side]) for seed, name in todo for side in (0, 1)]
     seen, count, broke, shown = collections.defaultdict(lambda: ([], [])), collections.Counter(), 0, set()
-    def add(key, trace): seen[key[:2]][key[2]].append(trace)
+    pieces = collections.defaultdict(lambda: [[], []])  # of each case, those of A's plays and of B's
+    def add(key, trace):
+        n = trace.pop(PIECES, None); seen[key[:2]][key[2]].append(trace)
+        if n is not None and len(seen[key[:2]][key[2]]) == 1: pieces[key[1]][key[2]].append(n)
     for key, trace in play_all(plays, args.jobs, files):
         add(key, trace); a, b = seen[key[:2]]
         if not (a and b): continue
@@ -1852,6 +1866,7 @@ def main():
             args.keep.mkdir(exist_ok=True, parents=True)
             for side, traces in zip("AB", (a, b)):
                 for i, t in enumerate(traces): (args.keep / f"{name}-{seed}-{side}{i}.json").write_text(json.dumps(t, indent=1))
+    print("Pieces of text, A and B: " + ", ".join(f"{name} {sum(a)} {sum(b)}" for name, (a, b) in sorted(pieces.items()) if sum(a) or sum(b)))
     print("The longest plays: " + ", ".join(f"{name} {seed} ({t} s)" for t, name, seed in sorted(set(times), reverse=True)[:8]))
     print(f"{len(todo)} sessions in {time.monotonic() - began:.0f} s: {count['DIFFERENT']} different, {count['RARE']} rare, {count['UNSTEADY']} unsteady, {broke} broken")
     return 1 if count["DIFFERENT"] else 2 if broke else 0

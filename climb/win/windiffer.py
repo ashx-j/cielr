@@ -117,13 +117,14 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("folder"); p.add_argument("--seeds", type=int, default=3); p.add_argument("--seed", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--keep"); p.add_argument("--minutes", type=float, default=300); a = p.parse_args()
     d = world(); print('differ.py is patched', flush=True); prepare(d); faulthandler.cancel_dump_traceback_later(); print('ready', flush=True); sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace"); began = time.monotonic()
     cases = [n[5:] for n, f in d.__dict__.items() if n.startswith("case_") and (any(fnmatch.fnmatch(n[5:], x) for x in a.only.split(",")) if a.only else not hasattr(f, "manual"))]
-    new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set(); size = collections.defaultdict(collections.Counter)
+    new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set(); size, pieces, plays = (collections.defaultdict(collections.Counter) for _ in range(3))
     def once(exe, case, seed):
         for folder in TMP / "w", TMP / "net", *(Path(f"{DRIVE}/{n}") for n in ("etc", "proc", "dev")): wipe(folder)  # Some cases write to /etc.
         out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
         at = time.monotonic(); r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
         if (took := time.monotonic() - at) > 60: print(f"   {case} {seed} with {exe.stem} took {took:.0f} s: {r.stderr[-3000:]}")
-        return pickle.loads(out.read_bytes()) if out.exists() else {"broken": [f"the play ended without a trace: exit {r.returncode} {r.stderr[-1500:]}"]}
+        trace = pickle.loads(out.read_bytes()) if out.exists() else {"broken": [f"the play ended without a trace: exit {r.returncode} {r.stderr[-1500:]}"]}
+        pieces[case][exe.stem] += trace.pop(d.PIECES, 0); plays[case][exe.stem] += 1; return trace
     def problems(t): return t.get("broken", []) + [n for n in t.get("notes", []) if "broke" in n]
     for seed in range(a.seed, a.seed + a.seeds):
         for case in cases:
@@ -149,6 +150,7 @@ def main():
                 print(f"{label} {where} ({len(b)} plays each, {len(odd)} did what main never did)"); print("\n".join("  " + l for l in d.differences(main_plays[0], (odd or [t for t in b if t != main_plays[0]] or b)[0])))
                 if a.keep and odd: Path(a.keep).mkdir(exist_ok=True); [(Path(a.keep) / f"{case}-{seed}-{n}.json").write_text(json.dumps(t, indent=1)) for n, t in (("main", main_plays[0]), (exe.stem, odd[0]))]
         print(f"-- seed {seed} done after {time.monotonic() - began:.0f} s: {dict(count)}")
+    print("pieces of text in a play: " + "; ".join(f"{c}: " + ", ".join(f"{e} {n / plays[c][e]:.1f}" for e, n in x.items()) for c, x in pieces.items() if sum(x.values())))
     print("compared, of main: " + "; ".join(f"{c}: " + ", ".join(f"{n} {k}" for k, n in x.items()) for c, x in size.items())); print(f"{sum(count.values())} sessions: {dict(count)}"); print("by case: " + ", ".join(f"{c} {n} {label}" for (c, label), n in sorted(wrong.items())))
 
 if __name__ == "__main__":
