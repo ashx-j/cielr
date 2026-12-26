@@ -20,16 +20,19 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use memchr::memchr;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use tokio::time::Instant;
 
+use super::background::readable;
 use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, push_tail};
 use super::saved::output_path;
 use super::shell::{self, CommandFile};
-use super::{CancelSignal, Content, ToolContext, ToolOutput};
-use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT};
+use super::{CancelSignal, Content, Show, ToolContext, ToolOutput};
+use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT, LIVE_OUTPUT_BYTES, LIVE_OUTPUT_EVERY};
 use crate::proc;
+use crate::unread;
 
 /// How long the output may stay quiet after the shell exited before the result stops reading,
 /// when a process it started in the background still holds the pipes. Each chunk restarts it,
@@ -63,6 +66,7 @@ pub async fn run(
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
+    show: Show<'_>,
 ) -> Result<ToolOutput, String> {
     let timeout = time_limit(&args)?;
     if args.background == Some(true) {
@@ -87,9 +91,11 @@ pub async fn run(
     let group = child.id();
     let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::InTurns);
     let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
+    let show_due = tokio::time::sleep(LIVE_OUTPUT_EVERY);
+    tokio::pin!(deadline, show_due);
     let mut exited = None;
     let mut quiet_since = Instant::now();
+    let mut has_new = false;
 
     let stop = loop {
         if exited.is_some() && pipes.are_closed() {
@@ -99,11 +105,20 @@ pub async fn run(
             bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
                 sink.push(bytes).await;
                 quiet_since = Instant::now();
+                has_new = true;
             },
             status = child.wait(), if exited.is_none() => {
                 let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
                 exited = Some(status);
                 quiet_since = Instant::now();
+            }
+            () = &mut show_due, if has_new && show.is_some() => {
+                // The next one replaces it, so a slow client gets fewer.
+                if unread::CLIENT.is_up_to_date() {
+                    show.expect("checked above")(&sink.last_lines());
+                    has_new = false;
+                }
+                show_due.as_mut().reset(Instant::now() + LIVE_OUTPUT_EVERY);
             }
             () = quiet_until(quiet_since + PIPE_GRACE), if exited.is_some() => break None,
             () = &mut deadline => break Some(Stop::Timeout(timeout.as_secs_f64())),
@@ -215,6 +230,15 @@ impl Sink<'_> {
             file.save(&tail[tail.len() - self.unsaved..]).await;
         }
         self.unsaved = 0;
+    }
+
+    /// The last `LIVE_OUTPUT_BYTES`, from the start of a line on if one starts there.
+    fn last_lines(&self) -> String {
+        let cut = self.tail.len().saturating_sub(LIVE_OUTPUT_BYTES);
+        let last: Vec<u8> = self.tail.range(cut..).copied().collect();
+        let line = memchr(b'\n', &last).map(|newline| newline + 1);
+        let start = line.filter(|start| cut > 0 && *start < last.len());
+        readable(&last[start.unwrap_or(0)..])
     }
 
     /// Builds the result. `exited` is the shell's status, `None` when it was killed; `stop` is
@@ -343,7 +367,7 @@ mod tests {
             let cancel = CancelSignal::default();
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, "call_1", &ctx, &cancel, None);
             let interrupt = async {
                 while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -494,7 +518,7 @@ mod tests {
             );
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, "call_1", &ctx, &cancel, None);
             let interrupt = async {
                 shell_exited(&scratch.path("shell")).await;
                 // Windows tells cielR of the exit from another thread, so let it read on.

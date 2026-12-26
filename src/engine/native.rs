@@ -108,7 +108,7 @@ use crate::limits::{
 };
 use crate::mcp;
 use crate::mcp::client::HttpClients;
-use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{self, Found, Offers, Servers, Toolbox};
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
@@ -1087,8 +1087,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.resumed.set(true);
     }
 
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
-        self.mcp.set_servers(servers);
+    fn set_mcp_servers(&self, servers: Servers) {
+        self.mcp.activate(servers);
         self.mcp.use_folders(mcp::user::Folders {
             home: self.shared.config.home.clone(),
             cwd: self.context.cwd.clone(),
@@ -2566,7 +2566,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 ControlFlow::Continue(call) => call,
             };
             let is_write = matches!(input, Input::Write(_));
-            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel);
+            let show = |text: &str| {
+                self.emit(Event::ToolOutput {
+                    call_id: &call_id,
+                    text,
+                })
+            };
+            let show = self.sink.shows_output().then_some(&show as &dyn Fn(&str));
+            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel, show);
             let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);

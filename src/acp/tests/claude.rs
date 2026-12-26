@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use super::others::printed;
 use super::*;
 use crate::identity::{
     CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, TEST_ANTHROPIC_URL_ENV, TEST_CLAUDE_WARM_ENV,
@@ -473,6 +474,25 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
         assert_eq!(count(&requests[0], "Write a.txt."), 1);
         assert_eq!(count(&requests[1], "tool_result"), 1);
         cielr.end().await;
+    });
+}
+
+#[test]
+fn a_running_command_shows_the_end_of_its_output_to_another_client_only() {
+    with_claude(1, async |binary| {
+        let shown = "```\nlistening\n```";
+        for (client, expected) in [("zed", &[shown][..]), ("t3-code", &[])] {
+            let scratch = Scratch::new();
+            let replies = vec![bash("echo listening; sleep 1.5"), say("Done.")];
+            let server = FakeServer::start(replies).await;
+            let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+            cielr.acp.client = client;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.acp.set_option(1, &session, "mode", "full").await;
+            let lines = cielr.turn(2, &session, "Run it.").await;
+            assert_eq!(printed(&lines), expected, "{client}");
+            cielr.end().await;
+        }
     });
 }
 

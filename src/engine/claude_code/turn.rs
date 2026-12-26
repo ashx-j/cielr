@@ -1562,7 +1562,10 @@ impl<S: Sink> Turn<'_, S> {
                 }
             } else {
                 let context = &self.thread.context;
-                let run = tools::run(call.input.clone(), call.call_id, context, cancel);
+                let call_id = call.call_id;
+                let show = |text: &str| self.emit(Event::ToolOutput { call_id, text });
+                let show = self.sink.shows_output().then_some(&show as &dyn Fn(&str));
+                let run = tools::run(call.input.clone(), call_id, context, cancel, show);
                 let is_write = matches!(call.input, Input::Write(_));
                 self.run_changing(is_write, granted, run).await
             }
