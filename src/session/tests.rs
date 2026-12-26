@@ -427,6 +427,47 @@ fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
     assert_eq!(&read, b"a line");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_resume_waits_for_a_program_that_has_the_log_for_itself() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let home = TempHome::new();
+    // The end of a long log is read first.
+    let records = (0..2000).map(|index| user(&format!("message {index}")));
+    drop(session(&home, "s1", records.collect()));
+    let log = Paths::new(&home, "s1").unwrap().log();
+    let locks = || {
+        let file = File::open(&log).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let alone = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&log)
+            .unwrap()
+    };
+    for hold in [&locks as &dyn Fn() -> File, &alone] {
+        let held_for_a_while = || {
+            let file = hold();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let held = held_for_a_while();
+        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        held.join().unwrap();
+        assert_eq!(history.entries().len(), 2000);
+        // As the first prompt after the resume does.
+        let held = held_for_a_while();
+        drop(history.lock().unwrap());
+        held.join().unwrap();
+    }
+}
+
 /// Memory pressure takes a log out of the page cache at any time, so also in the middle of a request.
 #[cfg(target_os = "linux")]
 #[test]

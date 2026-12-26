@@ -148,28 +148,43 @@ impl LogFile {
         );
         #[cfg(windows)]
         {
-            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
-            const LOCKED: i32 = 33;
-            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
-            let (mut buffer, mut at) = (buffer, at);
-            while !buffer.is_empty() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
-                    Ok(0) => return Err(self.has_changed()),
-                    Ok(read) => {
-                        buffer = &mut buffer[read..];
-                        at += read as u64;
+            let mut read = 0;
+            once_unlocked(|| {
+                while read < buffer.len() {
+                    let (rest, at) = (&mut buffer[read..], at + read as u64);
+                    match std::os::windows::fs::FileExt::seek_read(&self.file, rest, at) {
+                        Ok(0) => return Err(self.has_changed()),
+                        Ok(more) => read += more,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
-                        if Instant::now() >= give_up {
-                            return Err(io::Error::other("another program keeps it locked"));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(error) => return Err(error),
                 }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// Does `work` on a log. On Windows it does it again while another program, such as a backup, has
+/// the log open for itself or its bytes locked.
+fn once_unlocked<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(not(windows))]
+    return work();
+    #[cfg(windows)]
+    {
+        /// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION, which std gives no kind.
+        const LOCKED: [Option<i32>; 2] = [Some(32), Some(33)];
+        let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
+        loop {
+            match work() {
+                Err(error) if LOCKED.contains(&error.raw_os_error()) => {
+                    if Instant::now() >= give_up {
+                        return Err(io::Error::other("another program keeps it locked"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
             }
-            Ok(())
         }
     }
 }
@@ -598,7 +613,8 @@ impl<B: Body> History<B> {
     }
 
     fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
-        let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
+        let open = || private_file().read(true).write(true).open(self.paths.log());
+        let mut file = match once_unlocked(open) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(&self.paths));
             }
@@ -606,7 +622,7 @@ impl<B: Body> History<B> {
         };
         let path = self.paths.log();
         let replaced = self.seen != Some(stamp(&file)?);
-        if replaced || appended_since(&mut file, self.whole_len)? {
+        if replaced || once_unlocked(|| appended_since(&mut file, self.whole_len))? {
             file.rewind()?;
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
@@ -1043,7 +1059,7 @@ impl LogReader {
     /// Opens the log and reads its header.
     pub(super) fn open(paths: &Paths) -> Result<(LogReader, Header), Error> {
         let path = paths.log();
-        let file = match File::open(&path) {
+        let file = match once_unlocked(|| File::open(&path)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(paths));
             }
@@ -1155,7 +1171,11 @@ impl LogReader {
         loop {
             let held = self.buffer.len();
             let more = (stop - at - held as u64).min((LOG_READ_BYTES - held) as u64);
-            let read = (&self.file).take(more).read_to_end(&mut self.buffer)? as u64;
+            once_unlocked(|| {
+                let left = more - (self.buffer.len() - held) as u64;
+                (&self.file).take(left).read_to_end(&mut self.buffer)
+            })?;
+            let read = (self.buffer.len() - held) as u64;
             let last = read < more || at + self.buffer.len() as u64 == stop;
             // The kind of a line that this piece cuts off is whole in the next one.
             let len = match last {
@@ -1274,7 +1294,7 @@ impl LogReader {
         // The start of the next line moves to the front, so no more than a piece.
         let end = self.buffer.len().min(self.filled + LOG_READ_BYTES);
         let read = loop {
-            match self.file.read(&mut self.buffer[self.filled..end]) {
+            match once_unlocked(|| self.file.read(&mut self.buffer[self.filled..end])) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 read => break read?,
             }
