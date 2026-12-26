@@ -481,6 +481,7 @@ async fn review_once(reply: Reply, limit: Duration) -> (Verdict, Option<Value>) 
         between_events: Duration::from_secs(5),
         backoff: Duration::from_millis(10),
         max_retries: 0,
+        ..Timing::default()
     };
     let client = Client::new(
         http_client().unwrap(),
