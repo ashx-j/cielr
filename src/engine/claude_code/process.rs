@@ -350,7 +350,16 @@ impl Process {
                     executable(claude).to_string_lossy()
                 )),
             ),
-            _ => StartError::Failed(unavailable(format!("Claude Code did not start: {error}."))),
+            kind => StartError::Failed(Failure {
+                // An update writes the program, or the machine is out of processes or memory.
+                retryable: matches!(
+                    kind,
+                    io::ErrorKind::ExecutableFileBusy
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::OutOfMemory
+                ),
+                ..unavailable(format!("Claude Code did not start: {error}."))
+            }),
         })?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -419,9 +428,10 @@ impl Process {
                 Err(StartError::Failed(failure))
             }
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(StartError::Failed(unavailable(
-                "Claude Code did not finish starting in time.".to_owned(),
-            ))),
+            Err(_) => Err(StartError::Failed(Failure {
+                retryable: true,
+                ..unavailable("Claude Code did not finish starting in time.".to_owned())
+            })),
         }
     }
 
@@ -825,21 +835,26 @@ fn signed_out(message: String) -> Failure {
     }
 }
 
+/// The failure of a Claude Code that does not work until the user changes something.
 fn unavailable(message: String) -> Failure {
     Failure {
         class: ErrorClass::ClaudeUnavailable,
         message,
-        retryable: true,
+        retryable: false,
         reset_at: None,
     }
 }
 
 /// The failure of an exit whose stderr ended in `reason`.
 fn exited(reason: &str) -> Failure {
-    unavailable(match reason.lines().next_back() {
+    let message = match reason.lines().next_back() {
         Some(line) => format!("Claude Code exited: {}.", line.trim_end_matches('.')),
         None => "Claude Code exited.".to_owned(),
-    })
+    };
+    Failure {
+        retryable: true,
+        ..unavailable(message)
+    }
 }
 
 /// The `claude` to run: `CIELR_CLAUDE_PATH`, else the one on `PATH`.
