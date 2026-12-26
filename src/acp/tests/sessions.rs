@@ -13,6 +13,37 @@ async fn answer(acp: &mut Acp, method: &str, params: Value) -> Value {
     ask(acp, method, params).await.pop().unwrap()
 }
 
+/// The `used` of the `usage_update` after a thread was opened with `method`.
+async fn used_after(acp: &mut Acp, method: &str, params: Value) -> u64 {
+    let opened = answer(acp, method, params).await;
+    assert!(opened["result"].is_object(), "{opened}");
+    assert_eq!(kind(&acp.next().await), "available_commands_update");
+    let usage = acp.next().await;
+    assert_eq!(kind(&usage), "usage_update", "{usage}");
+    usage["params"]["update"]["used"].as_u64().unwrap()
+}
+
+/// An answer to a request of `tokens`, whose own text is 1 more. With `waits` it runs a command.
+fn used_reply(tokens: u64, waits: bool) -> Reply {
+    let calls = if waits {
+        json!([bash("sleep 30")])
+    } else {
+        json!([])
+    };
+    let spec = json!({"text": ["Yes."], "calls": calls, "usage": [tokens, 0, 1, 0]});
+    reply(&serde_json::from_value(spec).unwrap(), 0)
+}
+
+/// Kills `acp` while the command of a turn runs whose message is about 10,000 tokens.
+async fn killed_in_a_long_turn(mut acp: Acp, session: &str) {
+    acp.set_option(90, session, "mode", "full").await;
+    acp.send(&[prompt_request(91, session, &"x".repeat(40_000))])
+        .await;
+    let runs = |line: &Value| line["params"]["update"]["status"] == "in_progress";
+    acp.next_where(runs).await;
+    acp.child.kill().await.unwrap();
+}
+
 /// A new thread in `cwd`, after its commands.
 async fn session_in(acp: &mut Acp, cwd: &Path) -> String {
     let new = answer(acp, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
@@ -327,6 +358,78 @@ fn a_call_that_another_process_runs_is_not_failed_until_that_process_is_gone() {
         assert!(!statuses.contains(&"in_progress".to_owned()), "{updates:?}");
         let interrupted = |update: &String| update.contains("interrupted, outcome unknown");
         assert!(updates.iter().any(interrupted), "{updates:?}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_thread_opened_after_a_crash_has_a_size_with_what_the_crashed_turn_logged() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![used_reply(10_000, false), used_reply(150_000, true)];
+        let server = FakeServer::start(replies).await;
+        let mut killed = Acp::start(&scratch, &server).await;
+        killed.client = "zed";
+        let session = killed.new_session(&scratch).await;
+        killed.prompt(1, &session, "Hello.").await;
+        killed_in_a_long_turn(killed, &session).await;
+
+        let named = named(&scratch, &session);
+        // A fork starts at the last turn that ended.
+        for (method, sizes) in [
+            ("session/resume", 20_001..20_500),
+            ("session/load", 20_001..20_500),
+            ("session/fork", 10_001..10_500),
+        ] {
+            for again in [false, true] {
+                let mut acp = Acp::start(&scratch, &server).await;
+                acp.client = "zed";
+                acp.initialize().await;
+                if again {
+                    used_after(&mut acp, "session/resume", named.clone()).await;
+                }
+                let used = used_after(&mut acp, method, named.clone()).await;
+                assert!(sizes.contains(&used), "{method} {again}: {used}");
+                acp.end().await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_thread_another_process_went_on_with_has_the_size_of_its_log_or_none() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            used_reply(10_000, false),
+            used_reply(100_000, false),
+            used_reply(150_000, true),
+        ])
+        .await;
+        let mut other = Acp::start(&scratch, &server).await;
+        other.client = "zed";
+        let session = other.new_session(&scratch).await;
+        other.prompt(1, &session, "Hello.").await;
+        let named = named(&scratch, &session);
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let used = used_after(&mut acp, "session/load", named.clone()).await;
+        assert_eq!(used, 10_001);
+
+        other.prompt(2, &session, "Go on.").await;
+        // The resume reads nothing, so it does not know.
+        let resumed = answer(&mut acp, "session/resume", named.clone()).await;
+        assert!(resumed["result"].is_object(), "{resumed}");
+        assert_eq!(kind(&acp.next().await), "available_commands_update");
+        let next = ask(&mut acp, "session/list", json!({})).await;
+        assert_eq!(next.len(), 1, "{next:?}");
+        let used = used_after(&mut acp, "session/load", named.clone()).await;
+        assert_eq!(used, 100_001);
+
+        killed_in_a_long_turn(other, &session).await;
+        let used = used_after(&mut acp, "session/load", named).await;
+        assert!((110_001..110_500).contains(&used), "{used}");
         acp.end().await;
     });
 }

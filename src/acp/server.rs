@@ -406,7 +406,7 @@ impl<E: Engine + 'static> Agent<E> {
                 thread.set_mcp_servers(servers);
                 let session = self.open(thread, route);
                 *self.unprompted.borrow_mut() = Some(session.id().to_owned());
-                self.answer_new(request, &session);
+                self.answer_new(request, &session, 0);
             }
             Err(failure) => {
                 (self.peer).fail(Some(request), RpcError::Failed(error_data(&failure)));
@@ -455,7 +455,8 @@ impl<E: Engine + 'static> Agent<E> {
                 }
                 thread.set_mcp_servers(mcp_servers(fork.mcp_servers, from_ciel));
                 let session = self.open(thread, route);
-                self.answer_new(request, &session);
+                let used = session.context_size().await;
+                self.answer_new(request, &session, used);
             }
             Err(failure) => self.fail_source(request, source, &failure),
         }
@@ -469,15 +470,16 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    /// Answers `session/new` or `session/fork` with the session, then sends its commands and usage.
-    fn answer_new(&self, request: RequestId, session: &Session<E::Thread>) {
+    /// Answers `session/new` or `session/fork` with the session, then sends its commands and the
+    /// size of its context.
+    fn answer_new(&self, request: RequestId, session: &Session<E::Thread>, used: u64) {
         let answer = NewSessionResponse {
             session_id: SessionId(session.id().into()),
             config_options: session.config_options(),
         };
         self.peer.answer(request, answer);
         session.send_commands();
-        session.send_usage();
+        session.send_usage(used);
     }
 
     /// Closes session `id` and deletes its header-only log, unless it had a prompt meanwhile.
@@ -505,10 +507,11 @@ impl<E: Engine + 'static> Agent<E> {
             let _reserved = self.reserve(&id.0).await;
             let (session, was_open) = self.activate(&id.0).await?;
             session.activated(was_open, servers);
-            Ok(session)
+            let used = session.context_size().await;
+            Ok((session, used))
         };
         match activated.await {
-            Ok(session) => self.answer_activation(request, &session),
+            Ok((session, used)) => self.answer_activation(request, &session, used),
             Err(failure) => self.fail_source(request, &id.0, &failure),
         }
     }
@@ -532,8 +535,8 @@ impl<E: Engine + 'static> Agent<E> {
             let quiet = session.quiet()?;
             session.activated(was_open, servers);
             drop(reserved);
-            session.replay(quiet).await?;
-            Ok(session)
+            let used = session.replay(quiet).await?;
+            Ok((session, used))
         };
         let loaded = tokio::select! {
             biased;
@@ -546,7 +549,7 @@ impl<E: Engine + 'static> Agent<E> {
             loaded = load => loaded,
         };
         match loaded {
-            Ok(session) => self.answer_activation(request, &session),
+            Ok((session, used)) => self.answer_activation(request, &session, used),
             Err(Unloaded::Failed(failure)) => self.fail_source(request, &id.0, &failure),
             Err(Unloaded::OtherFolder(own)) => {
                 let error = format!(
@@ -581,11 +584,11 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    fn answer_activation(&self, request: RequestId, session: &Session<E::Thread>) {
+    fn answer_activation(&self, request: RequestId, session: &Session<E::Thread>, used: u64) {
         let config_options = session.config_options();
         (self.peer).answer(request, ConfigOptionsResponse { config_options });
         session.send_commands();
-        session.send_usage();
+        session.send_usage(used);
     }
 
     /// The session of thread `id`, which this opens unless it `was_open`. The caller reserved `id`.

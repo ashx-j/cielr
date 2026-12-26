@@ -263,10 +263,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let state = self.thread.state.borrow();
             (state.used, state.used_seq)
         };
-        let since: u64 = (lock(&self.thread.log).history.entries().iter())
-            .filter(|entry| entry.seq > used_seq)
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
+        let since = compaction::estimate_after(lock(&self.thread.log).history.entries(), used_seq);
         let staged: u64 = (self.pending.borrow().iter())
             .map(|pending| compaction::estimate(&pending.record))
             .sum();

@@ -64,6 +64,11 @@ impl<B: Body> Log<B> {
         Ok(())
     }
 
+    /// Whether the history has all of the log, as far as the log's length tells.
+    pub(super) fn is_current(&self) -> bool {
+        self.writer.is_some() || self.history.is_current()
+    }
+
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }
