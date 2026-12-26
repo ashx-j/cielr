@@ -1,7 +1,7 @@
 //! Background commands: `bash` with `background: true`, `bash_output` and `bash_stop`.
 //!
 //! A thread's [`Commands`] are part of its [`ToolContext`], so a call on any engine reaches them
-//! through [`super::run`]. A task of its own follows each command (`follow`). It sleeps while the
+//! through [`super::run_within`]. A task of its own follows each command (`follow`). It sleeps while the
 //! command prints nothing and writes what it prints to the output file. Memory holds the output
 //! only past the file's limit, and then its last `output::TAIL_BYTES`.
 //!
@@ -553,7 +553,7 @@ async fn save(file: &mut OutputFile, written: &Mutex<Written>, bytes: &[u8]) {
 }
 
 /// The end of an output as text, without the rest of a character the cut split.
-fn readable(output: &[u8]) -> String {
+pub fn readable(output: &[u8]) -> String {
     let split = (output.iter().take(3))
         .take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000)
         .count();

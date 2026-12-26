@@ -29,6 +29,7 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
     ToolCall {
         tool_call_id: ToolCallId(Cow::Borrowed(call.call_id)),
         title: Cow::Owned(title(call) + &target_note(call)),
+        name: None,
         kind: match (call.tool, call.namespace, call.name) {
             (Some(tool), _, _) => kind(tool.kind),
             // Claude Code's own.
@@ -44,6 +45,20 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
         raw_input: Cow::Owned(to_raw_value(call.input).expect("arguments always serialize")),
         content: Vec::new(),
     }
+}
+
+/// `tool_call` with the tool's name and the line a `read` starts at.
+pub fn detailed_tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
+    let mut card = tool_call(call);
+    card.name = Some(match (call.tool, call.namespace) {
+        (None, Some(namespace)) => format!("{namespace}.{}", call.name).into(),
+        _ => call.name.into(),
+    });
+    if let (Input::Read(args), [location]) = (call.input, card.locations.as_mut_slice()) {
+        let offset = args.offset.as_ref().and_then(|offset| offset.as_u64());
+        location.line = offset.filter(|line| *line > 0);
+    }
+    card
 }
 
 /// The change a `write` or `edit` asks for, which a client that shows no `rawInput` needs in the
@@ -117,6 +132,20 @@ pub fn running(call_id: &str) -> ToolCallUpdate<'_> {
         status: Some(ToolCallStatus::InProgress),
         content: None,
         raw_output: None,
+    }
+}
+
+/// The `tool_call_update` with what a running command printed last. `fenced` as in `output_text`.
+pub fn printed<'a>(call_id: &'a str, text: &'a str, fenced: bool) -> ToolCallUpdate<'a> {
+    let text = output_text(text, fenced);
+    ToolCallUpdate {
+        status: None,
+        content: Some(vec![ToolCallContent::Content {
+            content: ResultBlock::Text {
+                text: LongText(text),
+            },
+        }]),
+        ..running(call_id)
     }
 }
 

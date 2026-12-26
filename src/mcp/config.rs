@@ -1,5 +1,5 @@
 //! The user's own MCP servers: `<cielR home>/mcp.json` and `<cwd>/.cielr/mcp.json`, in the format
-//! of Claude Code's `.mcp.json`, what the user approved of the second one, and the tool lists of
+//! of Claude Code's `.mcp.json`, the servers a client other than Ciel sent, what the user approved of the second one, and the tool lists of
 //! stdio servers ("The user's MCP servers" in `reference/contract.md`).
 //!
 //! A repository brings the second file, so anyone may have written it. Each of its servers has
@@ -76,16 +76,21 @@ pub enum Target {
     Stdio(ServerCommand),
 }
 
-/// The servers of both files, the user's own first. A project's with the name of one of those is
-/// left out, also when cielR cannot use the user's. `variable` gives an environment variable.
-pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) -> Vec<Entry> {
+/// The servers of both files and those a client `sent`, the user's own first. One with the name of an
+/// earlier one is left out, also when cielR cannot use that. `variable` gives an environment variable.
+pub fn read(
+    home: &Path,
+    cwd: &Path,
+    sent: Vec<(String, Value)>,
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Entry> {
     let own = home.join(FILE);
     let project = cwd.join(HOME_DIR).join(FILE);
     let mut servers = Vec::new();
     // By namespace in small letters: what a warning calls the server that has it.
     let mut taken: BTreeMap<String, String> = BTreeMap::new();
-    let mut add = |file: &Path, scope: Scope<'_>| {
-        for (name, value) in servers_of(file) {
+    let mut add = |entries: Vec<(String, Value)>, from: &str, scope: Scope<'_>| {
+        for (name, value) in entries {
             let key = namespace(&name).map(|namespace| namespace.to_lowercase());
             let made = match key.as_ref().and_then(|key| taken.get(key)) {
                 Some(first) => Err(format!("{first} has its name")),
@@ -93,6 +98,7 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
             };
             let whose = match scope {
                 Scope::User { .. } => "your own server",
+                Scope::Client { .. } => "the client's server",
                 Scope::Project { .. } => "the project's server",
             };
             if let Some(key) = key {
@@ -100,21 +106,22 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
             }
             match made {
                 Ok(entry) => servers.push(entry),
-                Err(why) => warn(&format!(
-                    "leaving out MCP server {name:?} of {}: {why}",
-                    file.display()
-                )),
+                Err(why) => warn(&format!("leaving out MCP server {name:?} of {from}: {why}")),
             }
         }
     };
-    add(&own, Scope::User { home });
+    let shown = |file: &Path| file.display().to_string();
+    add(servers_of(&own), &shown(&own), Scope::User { home });
+    // Before the project's, which could take their names else.
+    add(sent, "the client", Scope::Client { home });
     let missing = |file: &Path| {
         fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
     // In the home folder both are one file, which is the user's own.
     if !missing(&project) && real(&own) != real(&project) {
         let checkout = checkout(cwd).to_string_lossy().into_owned();
-        add(&project, Scope::Project { checkout });
+        let scope = Scope::Project { checkout };
+        add(servers_of(&project), &shown(&project), scope);
     }
     if servers.len() > MCP_SERVERS_MAX {
         warn(&format!(
@@ -127,12 +134,15 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
     servers
 }
 
-/// Whose file an entry is in.
+/// Where an entry comes from.
 enum Scope<'a> {
     User {
         /// cielR's folder.
         home: &'a Path,
     },
+    /// The client sent it, and has filled in its variables. The user set it up there, so the rest is
+    /// as in the user's own file.
+    Client { home: &'a Path },
     Project {
         /// What an approval counts for.
         checkout: String,
@@ -235,7 +245,10 @@ fn entry(
         .map_err(|_| "a field has the wrong type".to_owned())?;
     let project = matches!(scope, Scope::Project { .. });
     let mut variables = Variables {
-        get: variable,
+        get: match scope {
+            Scope::Client { .. } => None,
+            _ => Some(variable),
+        },
         project: None,
         used: BTreeSet::new(),
     };
@@ -288,14 +301,14 @@ fn entry(
                             "a project's server starts in the project and takes no cwd".to_owned()
                         );
                     }
-                    (Scope::User { home }, None) => {
+                    (Scope::User { home } | Scope::Client { home }, None) => {
                         let run = home.join(RUN);
                         private_dir(&run).map_err(|error| {
                             format!("cielR cannot make {}: {error}", run.display())
                         })?;
                         run
                     }
-                    (Scope::User { .. }, Some(folder)) => {
+                    (Scope::User { .. } | Scope::Client { .. }, Some(folder)) => {
                         Some(PathBuf::from(variables.expand(folder)?))
                             .filter(|folder| folder.is_absolute())
                             .ok_or("its cwd is not an absolute path")?
@@ -341,6 +354,7 @@ fn entry(
     }
     let scope = match scope {
         Scope::User { .. } => "user",
+        Scope::Client { .. } => "client",
         Scope::Project { checkout } => checkout,
     };
     if project && question.chars().count() > MCP_QUESTION_MAX_CHARS {
@@ -380,9 +394,12 @@ fn shown(word: &str) -> String {
     }
 }
 
+type ReadVariable<'v> = dyn Fn(&str) -> Option<String> + 'v;
+
 /// Fills in `${NAME}` and `${NAME:-default}`, as Claude Code does.
 struct Variables<'v> {
-    get: &'v dyn Fn(&str) -> Option<String>,
+    /// `None` leaves every text as it is.
+    get: Option<&'v ReadVariable<'v>>,
     /// What `PROJECT` stands for, where an entry may use it.
     project: Option<&'v Path>,
     /// The names of all it read, also of those that were not set: they may be by the next start.
@@ -391,6 +408,9 @@ struct Variables<'v> {
 
 impl Variables<'_> {
     fn expand(&mut self, text: &str) -> Result<String, String> {
+        let Some(get) = self.get else {
+            return Ok(text.to_owned());
+        };
         let (mut filled, mut rest) = (String::new(), text);
         while let Some((before, after)) = rest.split_once("${") {
             filled.push_str(before);
@@ -410,7 +430,7 @@ impl Variables<'_> {
                 Some(project) => Some(project.to_string_lossy().into_owned()),
                 None => {
                     self.used.insert(name.to_owned());
-                    (self.get)(name).filter(|value| !value.is_empty())
+                    get(name).filter(|value| !value.is_empty())
                 }
             };
             match (value, default) {

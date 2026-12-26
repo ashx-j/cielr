@@ -13,7 +13,7 @@ use crate::approvals::Mode;
 use crate::engine::native::NativeThread;
 use crate::engine::{Engine, Event, Listen, NewThread, Stop, Thread, new_id};
 use crate::mcp::testkit::{FakeMcp, Reply, standard};
-use crate::mcp::toolbox::HttpServer;
+use crate::mcp::toolbox::{HttpServer, Servers};
 use crate::model::testkit::{FakeServer, run};
 
 const NOT_CONNECTED: &str = "No MCP server with the tool tool_search is connected.";
@@ -35,12 +35,11 @@ pub(super) async fn ciel() -> FakeMcp {
 }
 
 pub(super) fn connect(thread: &NativeThread<Account>, server: &FakeMcp) {
-    thread.set_mcp_servers(vec![HttpServer {
+    thread.set_mcp_servers(Servers::Ciel(vec![HttpServer {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
-        from_ciel: true,
-    }]);
+    }]));
 }
 
 fn calls(id: &str, name: &str) -> crate::model::testkit::Reply {
@@ -173,12 +172,8 @@ fn a_call_of_ciels_tool_reaches_no_server_that_took_the_place_of_ciels_before_it
         connect(&thread, &own);
         let replace = |event: Event<'_>| {
             if matches!(event, Event::ToolCall(_)) {
-                thread.set_mcp_servers(vec![HttpServer {
-                    name: "ciel".to_owned(),
-                    url: other.url(),
-                    headers: Vec::new(),
-                    from_ciel: false,
-                }]);
+                let entry = json!({"type": "http", "url": other.url()});
+                thread.set_mcp_servers(Servers::Client(vec![("ciel".to_owned(), entry)]));
             }
         };
         let ended = thread.turn(prompt(1, "Find."), &Listen::new(replace)).await;

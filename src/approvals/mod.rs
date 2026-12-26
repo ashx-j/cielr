@@ -117,6 +117,16 @@ impl Mode {
         }
     }
 
+    /// What a client other than Ciel shows next to the name.
+    pub fn description(self) -> &'static str {
+        match self {
+            Mode::Ask => "Asks before commands, file changes and MCP tools",
+            Mode::Auto => "A reviewer decides, and asks you about what it does not approve",
+            Mode::Full => "Runs every tool without asking",
+            Mode::Plan => "Changes no files, asks before commands, and proposes a plan",
+        }
+    }
+
     pub fn parse(id: &str) -> Option<Mode> {
         Mode::ALL.into_iter().find(|mode| mode.id() == id)
     }
@@ -457,7 +467,7 @@ pub fn asked(typed: &str, added: &str) -> Option<Asked> {
     })
 }
 
-/// Whether the user typed a prompt with this record, or sent it as images alone. One without a
+/// Whether the user typed a prompt with this record, or sent it as images or attachments alone. One without a
 /// record holds nothing the user typed.
 pub fn by_user(asked: Option<&Asked>) -> bool {
     asked.is_some_and(|asked| {
@@ -523,7 +533,7 @@ pub struct LastAsked {
 
 impl LastAsked {
     pub fn takes(&mut self, asked: &Asked) -> bool {
-        // A prompt of images only.
+        // A prompt of images or attachments only.
         if asked.typed.is_none() && asked.added.is_none() && asked.answers.is_empty() {
             return false;
         }

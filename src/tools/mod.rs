@@ -7,7 +7,7 @@
 //! 2. [`Scheduler::run_in_order`] runs one model answer's calls: consecutive read-only calls at
 //!    once, every other call alone, results in the model's order.
 //! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
-//!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
+//!    reads that. Each call runs through [`run_within`] with a [`CancelSignal`]. An interrupt calls
 //!    [`CancelSignal::cancel`], which kills a running command's process group.
 //! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
 //!    plus the ACP `diff` and `rawOutput` for the tool card.
@@ -140,29 +140,23 @@ impl CancelSignal {
     }
 }
 
+/// Takes the end of the output of a command that still runs, and replaces what it took before.
+pub type Show<'s> = Option<&'s dyn Fn(&str)>;
+
 /// Runs one call with `input`.
 ///
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
-/// started. A background command keeps running. The tools that talk to the user run through
-/// [`user::run`] instead.
-pub async fn run(
-    input: Input,
-    call_id: &str,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> ToolOutput {
-    run_within(input, MayChange::Anything, call_id, ctx, cancel).await
-}
-
-/// The same for a call that may change only what `may` says.
+/// started. A background command keeps running. `show` gets what a foreground one prints. The tools
+/// that talk to the user run through [`user::run`] instead. `may` is `change`'s.
 pub async fn run_within(
     input: Input,
     may: MayChange,
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
+    show: Show<'_>,
 ) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
@@ -178,7 +172,7 @@ pub async fn run_within(
             Input::Grep(args) => blocking(move || grep::run(&args, &ctx, &cancel)).await,
             Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
             Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
-            Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
+            Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel, show).await,
             // Not a part of the code that every other call runs.
             Input::BashOutput(args) => on_heap(ctx.commands.output(args)).await,
             Input::BashStop(args) => on_heap(ctx.commands.stop(args)).await,
@@ -198,8 +192,19 @@ pub async fn run_within(
     result.unwrap_or_else(failure)
 }
 
-/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks. It fails
-/// when the path leads to a file that it may not change.
+/// Runs a call that may change anything, and shows nobody what it prints.
+#[cfg(test)]
+pub async fn run(
+    input: Input,
+    call_id: &str,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
+    run_within(input, MayChange::Anything, call_id, ctx, cancel, None).await
+}
+
+/// Runs a `write` or an `edit` as [`run_within`] does, on the caller's thread, which it blocks. It
+/// fails when the path leads to a file that it may not change.
 pub fn change(
     input: Input,
     may: &MayChange,
@@ -499,6 +504,7 @@ pub(crate) mod test_support {
             "call_1",
             ctx,
             &CancelSignal::default(),
+            None,
         )
         .await
     }

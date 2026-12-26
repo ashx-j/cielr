@@ -1,4 +1,4 @@
-//! The user's own MCP servers in a thread, and `find_tools`, by which the model finds their
+//! The user's own MCP servers in a thread, with those a client other than Ciel sent, and `find_tools`, by which the model finds their
 //! tools.
 //!
 //! A thread is offered none of their tools until a search finds them, so a server costs the
@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
@@ -112,12 +112,19 @@ pub struct UserServer {
     asking: Mutex<()>,
 }
 
-/// The servers of `folders`' 2 files. Starts and sends nothing.
-pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[UserServer]> {
+/// The servers of `folders`' 2 files and those a client `sent`. Starts and sends nothing. One that
+/// `known` has too stays as it is there, with its child and the user's answers.
+pub async fn read(
+    folders: Folders,
+    sent: Vec<(String, Value)>,
+    known: &[Rc<UserServer>],
+    http: &HttpClients,
+    timing: Timing,
+) -> Rc<[Rc<UserServer>]> {
     let from = folders.clone();
     let entries = blocking(move || {
         let variable = |name: &str| std::env::var(name).ok();
-        config::read(&from.home, &from.cwd, &variable)
+        config::read(&from.home, &from.cwd, sent, &variable)
     });
     let servers = entries.await.into_iter().filter_map(|entry| {
         let Entry {
@@ -128,6 +135,9 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
             list,
             question,
         } = entry;
+        if let Some(known) = known.iter().find(|known| known.key == key) {
+            return Some(known.clone());
+        }
         let client = match target {
             Target::Stdio(command) => Client::stdio(&name, command, timing),
             Target::Http { url, headers } => {
@@ -141,7 +151,7 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
                 }
             }
         };
-        Some(UserServer {
+        Some(Rc::new(UserServer {
             namespace,
             client,
             folders: folders.clone(),
@@ -155,13 +165,13 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
             definitions: RefCell::default(),
             starting: Mutex::default(),
             asking: Mutex::default(),
-        })
+        }))
     });
     servers.collect()
 }
 
 /// `find_tools` as the model sees it, in a thread that has `servers`.
-pub fn find_tools(servers: &[UserServer], reach: Reach) -> Tool {
+pub fn find_tools(servers: &[Rc<UserServer>], reach: Reach) -> Tool {
     let then = match reach {
         Reach::Call => "can call them right after it",
         Reach::ToolSearch => "load them with ToolSearch before you call them",
@@ -415,7 +425,7 @@ impl Drop for StopOnDrop<'_> {
 
 /// Whether the full name of a project's tool could be one of a user's own server's. That counts also
 /// while the server does not answer, since a tool that was offered under a name keeps it.
-fn looks_like_the_users(servers: &[UserServer], namespace: &str, name: &str) -> bool {
+fn looks_like_the_users(servers: &[Rc<UserServer>], namespace: &str, name: &str) -> bool {
     let full = sdk_server::full_name(namespace, name);
     let mut own = servers.iter().filter(|server| !server.is_projects());
     own.any(|own| full.starts_with(&sdk_server::full_name(&own.namespace, "")))
@@ -424,7 +434,7 @@ fn looks_like_the_users(servers: &[UserServer], namespace: &str, name: &str) -> 
 /// Runs `find_tools`: the result for the model of `api`, and the tools it found. `is_taken` says
 /// whether the model already calls another tool by the name it would have for this one.
 pub async fn search(
-    servers: &[UserServer],
+    servers: &[Rc<UserServer>],
     api: Api,
     reach: Reach,
     is_taken: impl Fn(&str, &str) -> bool,
@@ -442,7 +452,7 @@ pub async fn search(
         let none = "The user has no MCP servers here now.".to_owned();
         return (failure(none), found);
     }
-    let lists = join_all(servers.iter().map(UserServer::tools)).await;
+    let lists = join_all(servers.iter().map(|server| server.tools())).await;
     let mut unusable = Vec::new();
     let mut tools = Vec::new();
     let mut listed = HashSet::new();

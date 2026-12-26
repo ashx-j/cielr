@@ -84,6 +84,11 @@ impl Client {
         }
     }
 
+    /// Whether the client has read every line sent so far.
+    pub fn is_up_to_date(&self) -> bool {
+        self.unread_bytes.load(Ordering::SeqCst) == 0
+    }
+
     /// Before a call that changes a file, waits until at most `UNREAD_MAX_BYTES` are unread, since
     /// the call's own line holds the text of the whole file. The wait ends on `cancel` and after
     /// `UNREAD_WAIT`. After one that ran out there is no other until the client reads a line.

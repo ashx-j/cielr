@@ -59,7 +59,7 @@ use super::{
 use crate::approvals::{self, Mode, Rejections};
 use crate::limits;
 use crate::mcp::client::{self, HttpClients};
-use crate::mcp::toolbox::{HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{Offers, Servers, Toolbox};
 use crate::mcp::{self, sdk_server};
 use crate::model::{Api, Usage};
 use crate::prompt::SystemPrompt;
@@ -975,8 +975,8 @@ impl Thread for ClaudeThread {
         }
     }
 
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
-        self.0.mcp.set_servers(servers);
+    fn set_mcp_servers(&self, servers: Servers) {
+        self.0.mcp.activate(servers);
         self.0.mcp.use_folders(mcp::user::Folders {
             home: self.0.shared.config.home.clone(),
             cwd: self.0.context.cwd.clone(),

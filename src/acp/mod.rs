@@ -9,12 +9,14 @@
 //! - `server` reads each line and runs its request. `session` keeps one session's options and
 //!   applies the contract's turn rules to its engine thread. `peer` sends cielR's lines and
 //!   matches the client's answers to cielR's own requests.
-//! - `prompt` turns a prompt's content into the engine's `Prompt`, `typed` finds the user's own
+//! - `prompt` turns a prompt's content into the engine's `Prompt`, `attached` writes what the
+//!   client attached to it, `typed` finds the user's own
 //!   words in it for the Auto reviewer, `cards` turns tool calls
 //!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
 //!   and `models` reads the route's models.
 
 mod agent;
+mod attached;
 mod cards;
 mod client;
 mod common;
@@ -37,6 +39,7 @@ use std::rc::Rc;
 
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
+use crate::auth::login;
 use crate::auth::route::SignIn;
 use crate::auth::store::Store;
 use crate::engine::claude_code::{self, ClaudeCode};
@@ -58,11 +61,15 @@ mod wire_tests;
 
 const USAGE: &str = "usage: cielr acp --route <id>";
 
+/// What a client adds to the arguments when it opens a terminal for the route's sign-in.
+const SIGN_IN_FLAG: &str = "--login";
+
 /// `cielr acp` with the arguments after `acp`. Returns when stdin closed and every session
 /// ended.
 pub fn main(args: &[&str]) -> ExitCode {
     let route = match args {
         ["--route", route] => *route,
+        ["--route", route, SIGN_IN_FLAG] => return login::main(&[route]),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
