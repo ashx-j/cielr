@@ -1080,14 +1080,14 @@ impl Sink for AllowWithCancel<'_> {
     }
 }
 
-/// A sink in mode `auto` that breaks the session log before each review, and keeps the reason
-/// of the block it gets.
-struct ReviewOnBrokenLog<'t> {
-    thread: &'t NativeThread<Account>,
+/// A sink in mode `auto` that calls `before` before each review, and keeps the reason of the block
+/// it gets.
+struct BlockedReview<'t> {
+    before: &'t dyn Fn(),
     reason: RefCell<String>,
 }
 
-impl Sink for ReviewOnBrokenLog<'_> {
+impl Sink for BlockedReview<'_> {
     fn event(&self, _event: Event<'_>) {}
 
     async fn permission(
@@ -1095,13 +1095,13 @@ impl Sink for ReviewOnBrokenLog<'_> {
         _call: &super::ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        self.thread.break_log_after(0);
+        (self.before)();
         let model = ReviewModel {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
         let Verdict::Block { reason, .. } = review(&model).await else {
-            panic!("a review that cannot be logged is a block");
+            panic!("the review allowed the call");
         };
         self.reason.replace(reason.clone());
         Permission::Reject(reason)
@@ -1126,8 +1126,8 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
             .await;
             let engine = engine(&scratch, &server);
             let thread = new_thread(&engine, &scratch, None).await;
-            let sink = ReviewOnBrokenLog {
-                thread: &thread,
+            let sink = BlockedReview {
+                before: &|| thread.break_log_after(0),
                 reason: RefCell::default(),
             };
             let ended = thread.turn(prompt(1, "touch it"), &sink).await;
@@ -1137,6 +1137,69 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
                 format!("{reason}cielR could not write the review to the session log.")
             );
             assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+#[test]
+fn a_review_that_cannot_read_the_lines_of_a_changed_file_blocks() {
+    for while_reviewed in [false, true] {
+        let scratch = Scratch::new();
+        fs::write(scratch.file("a.txt"), "before\n").unwrap();
+        run(LIMIT, async {
+            let write = json!({"path": "a.txt", "content": "after\n"});
+            let mut replies = vec![
+                answer(&[call("call_1", "write", write)]),
+                text_answer("Wrote ", "it."),
+                answer(&[call("call_2", "bash", json!({"command": "touch ran"}))]),
+            ];
+            if while_reviewed {
+                let item = done(&message(r#"{"decision":"allow"}"#));
+                replies.push(Reply::Sse(vec![
+                    Chunk::Delay(Duration::from_millis(100)),
+                    Chunk::Bytes(sse_body(&[CREATED, &item, COMPLETED])),
+                ]));
+            }
+            replies.push(text_answer("Not ", "run."));
+            let requests = replies.len();
+            let server = FakeServer::start(replies).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            assert_eq!(turn(&thread, "write it").await.0, Ok(Stop::EndTurn));
+
+            let log = log_path(&scratch, thread.id());
+            let change_hashes = || {
+                let mut bytes = fs::read(&log).unwrap();
+                let key = br#""before":""#;
+                let hashes = bytes.windows(key.len()).position(|part| part == key);
+                bytes[hashes.unwrap() + key.len()] ^= 1;
+                fs::write(&log, bytes).unwrap();
+            };
+            let sink = BlockedReview {
+                before: &|| {
+                    if !while_reviewed {
+                        change_hashes();
+                    }
+                },
+                reason: RefCell::default(),
+            };
+            let change_later = async {
+                while while_reviewed && server.seen().len() < 4 {
+                    tokio::task::yield_now().await;
+                }
+                if while_reviewed {
+                    change_hashes();
+                }
+            };
+            let turn = thread.turn(prompt(2, "touch it"), &sink);
+            let (ended, ()) = tokio::join!(turn, change_later);
+            assert_eq!(ended.result, Ok(Stop::EndTurn));
+            assert_eq!(
+                sink.reason.into_inner(),
+                "cielR could not read the session log."
+            );
+            assert!(!scratch.file("ran").exists());
+            assert_eq!(server.seen().len(), requests);
         });
     }
 }
