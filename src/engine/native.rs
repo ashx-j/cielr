@@ -2226,19 +2226,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let cwd = &self.thread.context.cwd;
         let target = lands_in(location, cwd).await?;
-        let changed = self.named_changes(&call.input).await;
         let namespace = call.namespace.as_deref().unwrap_or_default();
         let grant = self.thread.mcp.grant(namespace, &call.name);
         let stops = self.stopped_by(call);
         let mut asked = ToolCall {
             stops: stops.as_deref(),
             target: target.as_ref(),
-            changed: &changed,
             writes: self.thread.state.borrow().writes.last,
             grant: grant.as_deref(),
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
+        let is_full = || self.thread.state.borrow().want.mode == Mode::Full;
+        let changed = match !is_full() && self.sink.has_allowed(&subject) {
+            true => self.named_changes(&call.input).await,
+            false => Vec::new(),
+        };
+        asked.changed = &changed;
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
         let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
@@ -2287,7 +2291,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let covered = matches!(permission, Permission::Covered);
         // In mode `full` a call runs wherever its path leads.
-        let anywhere = !waited && self.thread.state.borrow().want.mode == Mode::Full;
+        let anywhere = !waited && is_full();
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
             && !anywhere
