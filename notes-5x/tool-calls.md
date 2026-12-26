@@ -14,6 +14,8 @@ A lab that connects cielR with pipes shows more than a user of Ciel has: each li
 | 1 with the append of the answer | 1b, never built | Closed with 1a |
 | 3, the end of a turn | #172, first commit | A small turn takes 12 to 20 us less (4 to 7%) and 5% less CPU |
 | 6 without `ls` | #172, second commit | A `grep` makes 11% fewer system calls. It is about 2% faster in a small project, and 2 to 4% in `rust` and `node` with a warm cache |
+| 5, the heap during a trip | #181, open. Ash decides whether the rules allow it | A `read` takes 9% less time and CPU, a `find` 8% and a `grep` 3%. A whole coding turn takes about 1% less CPU, which is within the noise, and 2% less of cielR's own time |
+| 5, its price in memory | #181 | Rest is the same. A long answer holds 0.3 MiB more in its first second and nothing more after it, a waiting `bash` 0.02 MiB. The peak of a turn with an image is 0.19 MiB higher, with a file of 4 MB 0.20 MiB |
 
 **Why 1a was dropped.** The rule was that a warm `read` or `ls` had to get faster by more than a second copy of the base differs, on both makes of processor. Run 51920454171 played 5 binaries round by round, with fresh processes 5 times on each runner. The change against the base in us, as the median of 200 rounds:
 
@@ -117,6 +119,14 @@ After the sync the same job looks where the path leads, logs the change, writes 
 Each of these calls has 2 to 4 `madvise`, 7 to 12 us each: 26 us in a `read`. The next step takes the same pages again, with page faults. It could wait until the runtime thread is about to sleep for the network or the client.
 
 - **Risk:** the peak. The heap keeps at most 96 pages either way, but it would reach that more often. This is the same thing as the coding peak of #154. Only with the owner of `heap.rs`, and only if `limits` shows the same peak.
+
+**What came of it (#181, 7f209481 against 6af17fc4).**
+
+- The first version held the pages until the turn waited or ended. During a long answer that was 0.34 MiB more for nothing. Now the heap looks every 12 of its checks, about 700 characters of answer, for held pages that nothing needed, and gives them back.
+- The gain of single calls does not carry over to whole turns. The model writes text before its calls, and most of the CPU goes into that text. Measure whole coding turns before you count on a row for 1 tool.
+- Giving back more at the start of a wait lowers the memory of that wait, but a request sent again then cost about 30 page faults, against 3. That is memory trimmed before an idle moment, so it is out.
+- A heap that knows nothing of turns and waits for 3, 4 or 6 checks in place of 2 does not replace it. 3 and 4 keep nothing for calls with text before them. 6 keeps about 8% of ordinary coding calls, and holds 0.09 to 0.28 MiB more at rest after a short last answer. That is from a model and measured trip lengths, not from a run.
+- Large blocks cannot use the held pages, which makes the peak with an image or a large file higher. `climb/keep-large` gives the held pages back before such a block. It is not measured. A turn with such a block in every call would lose the whole gain.
 
 ### 6. Small ones, each for itself
 
