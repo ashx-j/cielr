@@ -81,6 +81,7 @@ struct Replaced {
 
 /// Why `replace_history` left the old history.
 enum Unreplaced {
+    /// There is no summary, or none that fits the history.
     NoSummary(Failure),
     /// The `compaction` record could not be written.
     Log(Failure),
@@ -94,6 +95,16 @@ struct Rest {
     acted: Vec<Record>,
     /// How many entries the history had then.
     read: usize,
+    ends: Option<Ends>,
+}
+
+/// The `seq` of the first entry a compaction keeps and of the last one it read. When they are at
+/// other places in the history, so is all that the compaction planned.
+type Ends = [Option<u64>; 2];
+
+fn ends(entries: &[Entry], cut: usize, read: usize) -> Option<Ends> {
+    let entries = entries.get(..read)?;
+    Some([entries.get(cut), entries.last()].map(|entry| entry.map(|entry| entry.seq)))
 }
 
 impl Rest {
@@ -111,6 +122,7 @@ impl Rest {
             tail,
             acted: acted_before(history, cut)?,
             read: entries.len(),
+            ends: ends(entries, cut, entries.len()),
         })
     }
 }
@@ -147,7 +159,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
     pub(super) async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        thread.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }
@@ -384,11 +398,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     mut tail,
                     acted,
                     read,
+                    ends: planned,
                 } = rest;
+                if ends(entries, cut, read) != planned {
+                    let changed = "the thread's history changed during the compaction";
+                    return Err(Unreplaced::NoSummary(Failure::internal(changed)));
+                }
                 // What the thread logged since has no request items, so this reads no file.
                 let mut items = log.history.ahead(&entries[read..]);
                 for entry in &entries[read..] {
-                    tail.extend(kept(&mut items, entry, true).map_err(read_failure)?);
+                    let kept = kept(&mut items, entry, true).map_err(read_failure);
+                    tail.extend(kept.map_err(Unreplaced::Log)?);
                 }
                 // The turn does not know of a change `log_settings` wrote since it started.
                 let logged = Logged::read(&log.history);
@@ -430,10 +450,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)
                     .and_then(|()| Ok(log.writer()?.sync()))
-                    .map_err(log_failure)
+                    .map_err(|error| Unreplaced::Log(log_failure(error)))
             })
-            .await
-            .map_err(Unreplaced::Log)?;
+            .await?;
         self.wrote.set(true);
 
         let (logged, latest) = {

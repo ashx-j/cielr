@@ -402,9 +402,18 @@ impl<B: Body> History<B> {
     fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
         // A long thread's vector is full after a resume. `push` would double it for the next record.
         // A short one doubles, because every size on the way may take a page of the heap.
+        let spare = Some(self.entries.len() / 8).filter(|spare| *spare >= 8);
+        // While a read of the log holds the entries, the copy gets its room at once.
+        if Arc::get_mut(&mut self.entries).is_none() {
+            let room = records.len() + spare.unwrap_or(0);
+            let mut copy = Vec::with_capacity(self.entries.len() + room);
+            copy.extend_from_slice(&self.entries);
+            self.entries = Arc::new(copy);
+        }
         let entries = Arc::make_mut(&mut self.entries);
-        let spare = entries.len() / 8;
-        if spare >= 8 && entries.capacity() - entries.len() < records.len() {
+        if let Some(spare) = spare
+            && entries.capacity() - entries.len() < records.len()
+        {
             entries.reserve_exact(records.len() + spare);
         }
         let mut lines = NewLines::new(lines, at);

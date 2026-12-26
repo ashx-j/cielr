@@ -95,7 +95,8 @@ use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::http::{self, Ahead};
 use crate::limits::{
-    ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+    ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES,
+    STEERING_QUEUE_MAX_MESSAGES, STOPPED_TURN_WAIT,
 };
 use crate::mcp;
 use crate::mcp::client::HttpClients;
@@ -832,6 +833,7 @@ impl<C: Credentials> NativeThread<C> {
             wrote: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
+            lockless: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let work = async {
@@ -868,8 +870,11 @@ impl<C: Credentials> NativeThread<C> {
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
         drop(running);
-        // A model or level change made during the turn is logged only once the turn is over.
-        let _ = self.log_settings().await;
+        // A model or level change made during the turn is logged only once the turn is over. While a
+        // stopped turn's wait for the lock still holds the log up, the next turn logs it.
+        if !turn.lockless.get() {
+            let _ = turn.unless_stopped_for_long(self.log_settings()).await;
+        }
         Ended {
             result,
             turn_id: Some(turn.id),
@@ -885,6 +890,12 @@ impl<C: Credentials> NativeThread<C> {
     #[cfg(all(test, unix))]
     pub(super) fn has_session_lock(&self) -> bool {
         lock(&self.log).writer.is_some()
+    }
+
+    /// Reads the log again in the middle of a turn, which no turn does.
+    #[cfg(all(test, unix))]
+    pub(super) fn read_log_again(&self) {
+        lock(&self.log).read_again().expect("the log reads");
     }
 
     /// Makes every later log write fail, the way a full disk does.
@@ -1134,6 +1145,8 @@ struct Turn<'t, C, S> {
     proposed: Cell<bool>,
     /// The turn's last event is out, so an exit that comes now waits for the next turn.
     closed: Cell<bool>,
+    /// The user stopped the turn before it got the session lock.
+    lockless: Cell<bool>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -1251,7 +1264,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        thread.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
@@ -1278,7 +1293,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
-        let (mut front, read_with_front) = self.front(new).await?;
+        let Some((mut front, read_with_front)) = self.front(new).await? else {
+            return Ok(Stop::Cancelled);
+        };
         let first = !(lock(&thread.log).history.entries().iter())
             .any(|entry| matches!(&entry.record, Record::User(item) if item.environment));
         if let Some(prompt) = prompt {
@@ -1431,6 +1448,36 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// The result of `work`, or `None` when it takes longer than `STOPPED_TURN_WAIT` after the user's
+    /// stop.
+    async fn unless_stopped_for_long<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let late = async {
+            self.cancel.cancelled().await;
+            tokio::time::sleep(STOPPED_TURN_WAIT).await;
+        };
+        tokio::select! {
+            result = work => Some(result),
+            () = late => None,
+        }
+    }
+
+    /// `NativeThread::lock_log`, or `false` when the user stopped the turn and the thread has no
+    /// lock. What still waits for a disk then goes on without the turn.
+    async fn lock_log(&self) -> Result<bool, Failure> {
+        let resumed = self.thread.resumed.get();
+        match self.unless_stopped_for_long(self.thread.lock_log()).await {
+            Some(Ok(())) => Ok(true),
+            Some(Err(failure)) if !self.cancel.is_cancelled() => Err(failure),
+            _ => {
+                if resumed {
+                    self.thread.resumed.set(true);
+                }
+                self.lockless.set(true);
+                Ok(false)
+            }
+        }
+    }
+
     /// Offers the model MCP tools it did not have, from this point of the history on.
     async fn offer(&self, new: Offers) -> Result<(), Failure> {
         if new.is_empty() {
@@ -1478,11 +1525,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// instruction files, unless the thread is offered no tools, and writes the prefix with the
     /// MCP tools in `new`. Later it offers those after the history. Logs the mode the thread has
     /// now and the other settings it had when the turn started, if they changed since the log's
-    /// last ones.
+    /// last ones. `None` when the user interrupted a read of the instruction files that hangs.
     ///
     /// The second value is the environment item's text if it was read with the prefix, and in it
     /// `None` when the user interrupted that.
-    async fn front(&self, new: Offers) -> Result<(Front, Option<Option<String>>), Failure> {
+    async fn front(&self, new: Offers) -> Result<Option<(Front, Option<Option<String>>)>, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
         let (mut want, mut logged) = {
@@ -1498,7 +1545,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (prompt, text) = thread.read_front(want.tools);
             // An interrupt ends only the wait for the text. The log still gets the settings.
             environment = Some(self.uninterrupted(text).await);
-            let prompt = prompt.await.expect("the prompt's reader sends it");
+            let Some(prompt) = self.unless_stopped_for_long(prompt).await else {
+                return Ok(None);
+            };
+            let prompt = prompt.expect("the prompt's reader sends it");
             let mcp = stored_offers(&new, |_, _| true);
             let prefix = prefix_body(&want, &prompt, thread.paths.id(), mcp);
             records.push(Record::Prefix(prefix));
@@ -1528,7 +1578,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let prefix = log.history.prefix().expect("the prefix was written");
         let api = self.thread.shared.config.api;
         let front = encode_front(prefix, &want, self.sink.efforts(), api)?;
-        Ok((front, environment))
+        Ok(Some((front, environment)))
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
