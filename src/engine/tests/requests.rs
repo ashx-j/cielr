@@ -100,9 +100,16 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
         let at = bytes.windows(3).position(|text| text == b"Hi.").unwrap();
         [&bytes[..at], b"ab\xff", &bytes[at + 3..]].concat()
     }
-    let damages = [cut as fn(&[u8]) -> Vec<u8>, moved, overwritten];
+    const PATH: &str = "cannot read the session log: ";
+    const REQUEST: &str = "Could not read ";
+    // The first message is most of the log, so the request breaks off in the middle of it.
+    let damages = [
+        (cut as fn(&[u8]) -> Vec<u8>, REQUEST),
+        (moved, PATH),
+        (overwritten, REQUEST),
+    ];
     let cases = [Api::ChatGpt, Api::Anthropic].map(|api| damages.map(|damage| (api, damage)));
-    for (api, damage) in cases.into_iter().flatten() {
+    for (api, (damage, lead)) in cases.into_iter().flatten() {
         let scratch = Scratch::new();
         run(LIMIT, async {
             let (first, settings) = match api {
@@ -112,7 +119,8 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             let server = FakeServer::start(vec![first]).await;
             let engine = engine_on(&scratch, server.url(), api);
             let thread = new_thread_with(&engine, &scratch, None, settings).await;
-            assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+            let long = "hello ".repeat(50_000);
+            assert_eq!(turn(&thread, &long).await.0, Ok(Stop::EndTurn));
             let log = log_path(&scratch, thread.id());
             let bytes = std::fs::read(&log).unwrap();
             std::fs::write(&log, damage(&bytes)).unwrap();
@@ -120,15 +128,46 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             let failure = turn(&thread, "go on").await.0.unwrap_err();
             assert_eq!(failure.class, ErrorClass::Internal);
             assert!(!failure.retryable);
-            assert!(
-                failure.message.contains(&*log.to_string_lossy()),
-                "{failure:?}"
-            );
+            let named = format!("{lead}{}", log.display());
+            assert!(failure.message.starts_with(&named), "{failure:?}");
             let why = "something else changed it, resume the thread to read it again";
             assert!(failure.message.contains(why), "{failure:?}");
             assert_eq!(server.seen().len(), 1);
         });
     }
+}
+
+#[test]
+fn a_prompt_changed_in_the_log_fails_the_turn_and_a_resume_reads_it_again() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(["Hi.", "Yes."].map(|text| text_answer(text, "")).into());
+        let server = server.await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let log = log_path(&scratch, thread.id());
+        let before = std::fs::read_to_string(&log).unwrap();
+        let after = before.replacen("cielR's own tools.", "cielR's own Tools.", 1);
+        assert_ne!(before, after);
+        std::fs::write(&log, &after).unwrap();
+
+        let failure = turn(&thread, "go on").await.0.unwrap_err();
+        assert_eq!(
+            failure.message,
+            format!(
+                "cannot read the session log: {}: something else changed it, resume the thread to \
+                 read it again",
+                log.display()
+            )
+        );
+        assert_eq!(server.seen().len(), 1);
+
+        thread.resumed();
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(sent.contains("cielR's own Tools."), "{sent}");
+    });
 }
 
 #[test]
