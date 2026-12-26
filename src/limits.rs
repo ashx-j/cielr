@@ -184,6 +184,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a stopped turn still waits for the session lock and for the instruction files. Usually
+/// they come at once, and the log then keeps the settings of the turn.
+pub const STOPPED_TURN_WAIT: Duration = Duration::from_millis(250);
+
 /// How long a read of the session log waits on Windows while another program has the bytes locked.
 #[cfg(windows)]
 pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
@@ -393,6 +397,10 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// threads, and its `request_secret` waits up to 60 minutes for the user, so it is longer.
 /// Past it the call's outcome is unknown.
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
+
+/// How long an event stream of an MCP server has to end after its answer, so that the next request
+/// can have the connection. Past it cielR closes the connection.
+pub const MCP_STREAM_END_WAIT: Duration = Duration::from_secs(1);
 
 /// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
 /// the turn runs without that server's new tools, and a later list tries again.
