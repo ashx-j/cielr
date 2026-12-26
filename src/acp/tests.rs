@@ -4316,6 +4316,8 @@ impl Acp {
             ])
             .env(ARGS_ENV, json!(["--route", route]).to_string())
             .env(HOME_ENV, scratch.home())
+            // `Scratch::fifo` holds cielR with a pipe in place of a file of the project.
+            .env("CIELR_TEST_PIPES_WAIT", "1")
             .env("HOME", scratch.dir.join("user"))
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())

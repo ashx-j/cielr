@@ -490,6 +490,27 @@ pub(crate) mod test_support {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// Makes a pipe at `path`.
+    #[cfg(unix)]
+    pub fn make_pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` ends with a NUL and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// What `work` returns, on a thread of its own, since nothing can stop one that waits for a pipe.
+    #[cfg(unix)]
+    pub fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the work took too long")
+    }
+
     /// The process id the OS knows a shell's `$$` or `$!` by, as shell text.
     pub fn os_pid(shell_pid: &str) -> String {
         match cfg!(windows) {
