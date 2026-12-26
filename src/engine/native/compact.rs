@@ -157,7 +157,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
     pub(super) async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        thread.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }

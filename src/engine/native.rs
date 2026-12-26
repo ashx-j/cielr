@@ -625,7 +625,14 @@ struct LastUsed {
 
 impl LastUsed {
     fn read(history: &History, want: &Settings, api: Api) -> io::Result<LastUsed> {
-        let reported = history.entries().iter().rev().find_map(|entry| {
+        match LastUsed::reported(history) {
+            Some(reported) => Ok(reported),
+            None => LastUsed::estimated(history, want, api),
+        }
+    }
+
+    fn reported(history: &History) -> Option<LastUsed> {
+        history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
             };
@@ -635,16 +642,22 @@ impl LastUsed {
                 used,
                 used_seq: end.used_seq.unwrap_or(entry.seq),
             })
-        });
-        if let Some(reported) = reported {
-            return Ok(reported);
-        }
+        })
+    }
+
+    /// Where the history ends that a missing report is about, for `at`.
+    fn end(history: &History) -> u64 {
         let last = (history.entries().iter().rev())
             .find(|entry| matches!(entry.record, Record::TurnEnd(_) | Record::Compaction(_)));
+        last.map_or(0, |entry| entry.seq)
+    }
+
+    /// Reads the prefix from the log.
+    fn estimated(history: &History, want: &Settings, api: Api) -> io::Result<LastUsed> {
         let prefix = history.read_prefix()?;
         let front = prefix.and_then(|prefix| encode_front(&prefix, want, None, api).ok());
         Ok(LastUsed {
-            at: last.map_or(0, |entry| entry.seq),
+            at: LastUsed::end(history),
             used: front.map_or(0, |front| compact::estimated(history, &front)),
             used_seq: last_seq(history),
         })
@@ -753,13 +766,12 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and rejections again, because the lock reloads a log another process appended to
-    /// since it was read. The same goes for `used`, when the log holds a newer one.
-    async fn lock_log(&self) -> Result<(), Failure> {
-        let want = self.settings();
+    /// since it was read. The same goes for `used`, when the log holds a newer one. Returns whether
+    /// that is still to do with `estimate_used`.
+    async fn lock_log(&self) -> Result<bool, Failure> {
         let known = self.state.borrow().logged.prefix.clone();
-        let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let (logged, latest, rejections, last) = self
+        let (logged, latest, rejections, reported, end) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -770,7 +782,8 @@ impl<C: Credentials> NativeThread<C> {
                     Logged::read(history, known).map_err(read_failure)?,
                     held_blocks(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want, api).map_err(read_failure)?,
+                    LastUsed::reported(history),
+                    LastUsed::end(history),
                 ))
             })
             .await?;
@@ -781,9 +794,20 @@ impl<C: Credentials> NativeThread<C> {
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
-        if last.at > state.used_seq {
+        let is_estimate = reported.is_none() && end > state.used_seq;
+        if let Some(last) = reported.filter(|last| last.at > state.used_seq) {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
+        Ok(is_estimate)
+    }
+
+    /// Sets `used` for a history whose log reports none.
+    async fn estimate_used(&self) -> Result<(), Failure> {
+        let (want, api) = (self.settings(), self.shared.config.api);
+        let read = move |history: &History| LastUsed::estimated(history, &want, api);
+        let last = self.read_log(read).await?;
+        let state = &mut *self.state.borrow_mut();
+        (state.used, state.used_seq) = (last.used, last.used_seq);
         Ok(())
     }
 
@@ -1348,7 +1372,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        thread.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
@@ -1518,6 +1544,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 )));
             }
         }
+    }
+
+    /// `NativeThread::lock_log` with all it leaves to do. Returns false when the user interrupted.
+    async fn lock_log(&self) -> Result<bool, Failure> {
+        if !self.thread.lock_log().await? {
+            return Ok(true);
+        }
+        let estimated = self.uninterrupted(self.thread.estimate_used()).await;
+        Ok(estimated.transpose()?.is_some())
     }
 
     /// The result of `work`, or `None` when the user interrupts it.

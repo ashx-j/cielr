@@ -581,10 +581,18 @@ fn a_write_then_a_read_of_the_same_file_run_in_order() {
 
 #[test]
 fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
+    hangs(text_answer("One.", ""), Ok(Stop::EndTurn));
+    // The log has no size of a thread whose first turn failed, so the next one estimates it.
+    hangs(
+        Reply::status(400, &[], r#"{"error":{"message":"No."}}"#),
+        Err(ErrorClass::Internal),
+    );
+}
+
+fn hangs(first: Reply, ended: Result<Stop, ErrorClass>) {
     let scratch = Scratch::new();
     run_on_one_blocking_thread(async {
-        let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
-        let server = FakeServer::start(answers).await;
+        let server = FakeServer::start(vec![first, text_answer("Two.", "")]).await;
         let timing = Timing {
             max_retries: 0,
             ..fast()
@@ -593,18 +601,21 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
         let accounts = Rc::new(RefCell::new(accounts));
         let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
         let thread = new_thread(&engine, &scratch, None).await;
-        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        let result = turn(&thread, "first").await.0;
+        assert_eq!(result.map_err(|failure| failure.class), ended);
 
         for stops in [false, true] {
             let mut hanging = pin!(turn(&thread, "second"));
-            // The disk hangs once the turn has the session lock, which this first poll asks for.
+            // The disk hangs once the turn has the session lock. Its work waits behind `lock` in the
+            // one blocking thread, and `held` behind that work.
+            let lock = hold_files(LIMIT);
             tokio::select! {
                 biased;
                 _ = &mut hanging => panic!("the turn waits for the lock"),
                 () = async {} => {}
             }
-            // Not by the clock, which a busy machine may pass before the turn runs again.
             let held = hold_files(LIMIT);
+            drop(lock);
             if stops {
                 assert!(
                     timeout(Duration::from_millis(50), &mut hanging)
