@@ -71,6 +71,7 @@ dependencies = [
  "openssl-probe",
  "percent-encoding",
  "regex",
+ "regex-syntax",
  "ring",
  "rustls",
  "rustls-native-certs",

@@ -22,6 +22,7 @@ mod bash;
 mod edit;
 mod find;
 mod grep;
+mod ignore_file;
 mod input;
 mod ls;
 mod output;
@@ -569,6 +570,23 @@ pub(crate) mod test_support {
                 .rsplit(") ")
                 .next()
                 .is_some_and(|rest| rest.starts_with('Z')),
+        }
+    }
+
+    /// Numbers that are the same in every run.
+    pub struct Numbers(pub u64);
+
+    impl Numbers {
+        pub fn below(&mut self, end: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) as usize % end
+        }
+
+        pub fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
         }
     }
 }
