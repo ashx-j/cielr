@@ -151,33 +151,41 @@ fn auto_asks_about_a_flagged_web_fetch() {
 }
 
 #[test]
-fn a_web_fetch_rejected_in_auto_asks_again_in_ask_and_not_in_full_or_plan() {
+fn a_web_fetch_rejected_in_auto_asks_again_in_ask_and_plan_and_not_in_full() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
         let fetch = |id, site: &str, check| {
             let input = json!({"url": format!("https://{site}/"), "prompt": "Read it."});
             (id, "WebFetch", input, check)
         };
-        let again = |id| checked(&[fetch(id, "a.invalid", None)], Duration::ZERO);
         let flagged = [fetch("toolu_1", "a.invalid", Some(Err("[Exfil]")))];
-        let both = [
-            fetch("toolu_2", "a.invalid", None),
-            fetch("toolu_3", "b.invalid", None),
-        ];
+        let both = |again, other| {
+            let calls = [
+                fetch(again, "a.invalid", None),
+                fetch(other, "b.invalid", None),
+            ];
+            checked(&calls, Duration::ZERO)
+        };
         let server = FakeServer::start(vec![
             checked(&flagged, Duration::ZERO),
             say("1"),
-            checked(&both, Duration::ZERO),
+            both("toolu_2", "toolu_3"),
             say("2"),
-            again("toolu_4"),
+            both("toolu_4", "toolu_5"),
             say("3"),
-            again("toolu_5"),
+            both("toolu_6", "toolu_7"),
             say("4"),
         ])
         .await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
-        for (id, mode, call) in [(1, "auto", "toolu_1"), (3, "ask", "toolu_2")] {
+        // A fetch that runs fails for want of a network.
+        let ran = ["pending", "in_progress", "failed"];
+        for (id, mode, call, other) in [
+            (1, "auto", "toolu_1", None),
+            (3, "ask", "toolu_2", Some("toolu_3")),
+            (5, "plan", "toolu_4", Some("toolu_5")),
+        ] {
             cielr.acp.set_option(id, &session, "mode", mode).await;
             let prompt = prompt_request(id + 1, &session, "Read it.");
             cielr.acp.send(&[prompt]).await;
@@ -189,19 +197,38 @@ fn a_web_fetch_rejected_in_auto_asks_again_in_ask_and_not_in_full_or_plan() {
             cielr.acp.send(&[reject]).await;
             lines.extend(cielr.acp.lines_until(answers(id + 1)).await);
             assert_eq!(statuses(&lines, call), ["pending", "failed"]);
-            if mode == "ask" {
-                // It runs, and fails for want of a network.
-                let ran = ["pending", "in_progress", "failed"];
-                assert_eq!(statuses(&lines, "toolu_3"), ran);
+            if let Some(other) = other {
+                assert_eq!(statuses(&lines, other), ran, "{mode}");
             }
         }
-        for (id, mode, call) in [(5, "full", "toolu_4"), (7, "plan", "toolu_5")] {
-            cielr.acp.set_option(id, &session, "mode", mode).await;
-            let lines = cielr.turn(id + 1, &session, "Read it.").await;
-            assert!(!lines.iter().any(asks_permission), "{mode}: {lines:#?}");
-            let ran = ["pending", "in_progress", "failed"];
-            assert_eq!(statuses(&lines, call), ran, "{mode}");
-        }
+        cielr.acp.set_option(7, &session, "mode", "full").await;
+        let lines = cielr.turn(8, &session, "Read it.").await;
+        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+        assert_eq!(statuses(&lines, "toolu_6"), ran);
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn a_web_fetch_allowed_after_a_switch_to_plan_runs() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let input = json!({"url": "https://a.invalid/", "prompt": "Read it."});
+        let flagged = [("toolu_1", "WebFetch", input, Some(Err("[Exfil]")))];
+        let replies = vec![checked(&flagged, Duration::ZERO), say("Done.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        let prompt = prompt_request(2, &session, "Read it.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        cielr.acp.set_option(3, &session, "mode", "plan").await;
+        let allow = permission_answer(&asked, "allow_once");
+        cielr.acp.send(&[allow]).await;
+        let lines = cielr.acp.lines_until(answers(2)).await;
+        // It fails for want of a network.
+        assert_eq!(statuses(&lines, "toolu_1"), ["in_progress", "failed"]);
         cielr.end().await;
     });
 }

@@ -1400,8 +1400,8 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
-    /// Decides whether a fetch may run. Mode `auto` has every one reviewed, and `ask` asks about one
-    /// the user rejected.
+    /// Decides whether a fetch may run. Mode `auto` has every one reviewed, and `ask` and `plan` ask
+    /// about one the user rejected.
     async fn fetch(
         &self,
         request_id: String,
@@ -1432,11 +1432,11 @@ impl<S: Sink> Turn<'_, S> {
         let refused = match mode {
             _ if self.proposed.get() => Some(AFTER_PLAN.to_owned()),
             _ if cancel.is_cancelled() => Some(CANCELLED.to_owned()),
-            Mode::Ask if !rejected => None,
-            Mode::Auto | Mode::Ask => {
+            Mode::Ask | Mode::Plan if !rejected => None,
+            Mode::Auto | Mode::Ask | Mode::Plan => {
                 (self.granted(Callee::Unknown, &asked, check, &cancel).await).err()
             }
-            Mode::Full | Mode::Plan => None,
+            Mode::Full => None,
         };
         if refused.is_none() {
             self.emit(Event::ToolRunning { call_id: &call.id });

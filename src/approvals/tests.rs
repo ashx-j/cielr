@@ -798,6 +798,20 @@ fn plan_mode_refuses_file_changes_and_asks_for_commands() {
     assert_eq!(decide(Mode::Ask, "read"), Decision::Allow);
 }
 
+/// Such a fetch has neither a tool nor a namespace. The engine asks here only about one the user
+/// rejected or whose review ran.
+#[test]
+fn plan_mode_asks_about_claude_codes_own_fetch_and_refuses_a_users_mcp_tool() {
+    let decide = |namespace| {
+        let arguments = json!({"url": "https://a.example/"});
+        with_call("WebFetch", arguments, Path::new("/project"), |call| {
+            Answers::default().decide(Mode::Plan, &ToolCall { namespace, ..*call })
+        })
+    };
+    assert_eq!(decide(None), Decision::Ask);
+    assert!(matches!(decide(Some("notes")), Decision::Refuse(_)));
+}
+
 #[test]
 fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() {
     let decide = |mode| {
