@@ -10,7 +10,17 @@ What was tried to make cielR cost less than release 0.1.0 (commit 61688f2), and 
 
 - **What a user notices.** With a provider 20 or 60 ms away, everything local before a request is about 1.5 ms of a turn's 31 to 92 ms. All of level 3 (ab1cbac) sends the first request of a second turn at most 0.4 ms earlier than 0.1.0. What saves real time is work that overlaps with the network: connecting while a slow MCP server (30 ms per answer) still starts brings the first turn and a resume 32 to 100 ms forward. The lab's provider is on the same machine and hides both, and it hid a 10 ms wait that cost 11 ms. Test each change of the start with a distant provider too (`climb/review-start`, `far.py`).
 
+- **A real stream comes in bursts.** Recorded on 25 December with 10 requests to the ChatGPT route (gpt-6.3-astra and gpt-6.2-astra writing a file of 150 lines): a burst about every 320 ms, with 1 to 10 reads that lie 0.02 to 0.2 ms apart, and 4.6 to 5.9 events per read. One such answer wakes cielR about 90 times for 1,220 events. The exam and the lab send the pieces evenly, so they show more CPU per answer than a user has, and an idea that merges wakeups looks better there than it is.
+
 ## Attempts
+
+### 3. MERGED: the constants an open thread reads lie next to each other, and guards for the log, #144 (3f7ac828, rebased as ff20c7c9, main 83733b3e)
+
+It holds the 5 commits of #145: a line that something else added or half cut off no longer loses the thread, and a write never lands behind a gap.
+
+**Exam of 3f7ac828:** all limits kept, correctness same, 5 rounds. Memory **2.11x** (2.10 to 2.13, each of 5 open threads 0.994 MiB; 1 thread alone 2.79x), speed **1.44x** (1.43 to 1.50, CPU over all work 2,923 to 2,004 ms; a replayed turn 1.78x; start 2.35x; resume 1.88x). The CPU is the same as in step 2 (1,985 ms): the release was cheaper in this run. sha256 665b5ef2, seed b6d0bbca, ledger lines 92 and 93. The reading found nothing to reject. Its 2 notes: the log is cut before the new lines are written, so a crash between the two loses only bytes that no reader took, and a failed sync keeps refusing writes after a resume.
+
+Judge (runner): REVIEW, memory 18.3 to 17.5 (-4.6%), CPU 90.9 to 90.1 ms (level), new session 1.65 to 1.42 MiB, long thread loaded 3.49 to 3.20, all times level. `limits`: 0 of 96 worse. `differ`: only `resume` seed 10, as in step 2. Late tool updates: 0 of 7,200.
 
 ### 2. MERGED: the history in the log, an HTTP client of cielR's own, and shared root certificates, #134 (545c2f96, main 66a5aa18)
 
@@ -83,13 +93,11 @@ Kaby Lake decodes a jump that crosses such a border slowly, so padding (`-x86-br
 
 On main, handing out the same 64 KiB buffers again took 23 to 25% off the CPU of building a long thread, because every new buffer costs page faults. cielR's own heap keeps those pages, so on top of it only 1.9% (4.0% not pinned to 1 CPU) is left, for 60 lines. A first version with only 2 buffers also lost early answers of the provider: hyper then notices that the body was cut before it reads the answer. Left to try: `BODY_PIECE = 64 * 1024 - 16`, so that a piece fits into 1 write with its chunk frame (135 of 332 writes were tiny ones).
 
-## Sleeping through tool arguments (climb/quiet-args, #106, now #140): allowed under conditions, not merged
+## Rejected: sleep through tool arguments (climb/quiet-args, #106, then #140)
 
-While a call's arguments stream, cielR does nothing with the pieces, and the end of the item repeats them. Raising `SO_RCVLOWAT` on the provider's socket for that time took a paced `write` call of 896 pieces from 76.3 to 15.9 ms of CPU and from 931 to 140 wakeups. But an event shorter than the mark that nothing follows gets stuck: `error`, `response.failed`, `response.incomplete`, a text piece beside the call. A timer that drops the mark after 20 ms frees it (28.3 ms of CPU, 299 wakeups), and then a failure and its retry come up to 20 ms late.
+While a call's arguments stream, cielR does nothing with the pieces, and the end of the item repeats them. Raising `SO_RCVLOWAT` on the provider's socket for that time took a paced `write` call of 896 pieces from 76.3 to 15.9 ms of CPU and from 931 to 140 wakeups. An event shorter than the mark that nothing follows gets stuck, so it needs a timer of 20 ms (28.3 ms of CPU, 299 wakeups).
 
-**Allowed on 25 December, with a timer of at most 20 ms,** when no pace costs more than today (the version of that day failed this for bursts 30 ms apart), the end of a call comes as early as today, also when a TLS record is split over 2 reads, and a recording of a real stream shows that the pieces come close enough together. At a median gap of 10 ms or more, or with 3 or more events per read, it is out. Expected: 250 to 470 of about 2,000 ms.
-
-First parked for this reason: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
+It was allowed under conditions, and the last one decided: a recording of a real stream. The limit was 3 events per read, and the recording has 4.6 to 5.9 (see "A real stream comes in bursts"). The nap would save about 40 of 90 wakeups per long call, 1 to 2 ms of CPU, for up to 20 ms of delay. The gain in the lab came from an even pace that the provider does not have.
 
 ## Rejected: split and sort the code by a profile, climb/hot-code (2f3534b)
 

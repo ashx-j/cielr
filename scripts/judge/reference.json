@@ -62,12 +62,13 @@
     "resume.request_peak_own_mib": 6.52
   },
   "held": {
-    "memory": 0.52596,
+    "memory": 0.49795,
     "cpu_ms": 0.78766
   },
   "accepted": [
     "20261225-133729-ebbf6b7c7.json",
-    "20261225-223358-545c2f96d.json"
+    "20261225-223358-545c2f96d.json",
+    "20261226-000807-ff20c7c9e.json"
   ],
   "noise": {
     "starts.cpu_ms": 5.69,
