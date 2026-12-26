@@ -160,6 +160,9 @@ pub struct Implementation {
 pub struct NewSessionResponse<'a> {
     pub session_id: SessionId<'a>,
     pub config_options: Vec<ConfigOption>,
+    /// Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<SessionModes>,
 }
 
 /// The answer to `session/list`.
@@ -191,6 +194,26 @@ pub struct SessionInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOptionsResponse {
     pub config_options: Vec<ConfigOption>,
+    /// Only after an activation, and not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<SessionModes>,
+}
+
+/// The mode option as ACP's session modes, for a client that does not know config options.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModes {
+    pub current_mode_id: String,
+    pub available_modes: Vec<SessionMode>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct SessionMode {
+    pub id: String,
+    pub name: String,
+    pub description: String,
 }
 
 /// One option of "ACP: config options", in activation answers, `session/set_config_option`
@@ -399,9 +422,13 @@ pub enum SessionUpdate<'a> {
         used: u64,
         size: u64,
     },
-    /// Only for a change cielR made itself.
+    /// Only for a change cielR made itself or that came with `session/set_mode`.
     ConfigOptionUpdate {
         config_options: Vec<ConfigOption>,
+    },
+    /// Only for a change of the mode option, and not for Ciel.
+    CurrentModeUpdate {
+        current_mode_id: String,
     },
     CompactionUpdate {
         compaction_id: String,

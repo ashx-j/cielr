@@ -236,3 +236,96 @@ fn an_error_for_a_notification_gets_no_answer_but_from_ciel() {
         });
     }
 }
+
+#[test]
+fn a_mode_set_in_either_way_shows_in_both_but_ciel_has_only_the_option() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let new = |id: u64| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}})
+        };
+        acp.send(&[new(1)]).await;
+        let opened = acp.next().await["result"].take();
+        acp.next().await;
+        let session = opened["sessionId"].as_str().unwrap();
+        let options = opened["configOptions"].as_array().unwrap();
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(opened["modes"]["currentModeId"], "ask");
+        let mut offered = mode["options"].clone();
+        for choice in offered.as_array_mut().unwrap() {
+            let choice = choice.as_object_mut().unwrap();
+            let id = choice.remove("value").unwrap();
+            choice.insert("id".into(), id);
+        }
+        assert_eq!(opened["modes"]["availableModes"], offered);
+        acp.prompt(2, session, "Hello.").await;
+
+        acp.set_option(3, session, "mode", "plan").await;
+        let update = acp.next().await["params"]["update"].take();
+        let expected = json!({"sessionUpdate": "current_mode_update", "currentModeId": "plan"});
+        assert_eq!(update, expected);
+        acp.sets_modes = true;
+        acp.set_option(4, session, "mode", "full").await;
+        let update = acp.next().await["params"]["update"].take();
+        assert_eq!(update["sessionUpdate"], "config_option_update");
+        assert_eq!(mode_of(&json!({"result": update})), "full");
+        // The mode it has already, and one that is not offered, change nothing.
+        acp.set_option(5, session, "mode", "full").await;
+        let unknown = acp.option_request(6, session, "mode", "yolo");
+        acp.send(&[unknown]).await;
+        let refused = acp.next().await;
+        assert_eq!(refused["id"], 6, "{refused}");
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+        // 2 changes at once: whatever the client is told last is the mode the thread has.
+        let first = acp.option_request(7, session, "mode", "plan");
+        let second = acp.option_request(8, session, "mode", "auto");
+        acp.send(&[first, second]).await;
+        let mut lines = acp.lines_until(|line| line["id"] == 8).await;
+        lines.push(acp.next().await);
+        let answered = lines.iter().filter(|line| line["result"] == json!({}));
+        assert_eq!(answered.count(), 2, "{lines:?}");
+        let updates = lines.iter().map(|line| &line["params"]["update"]);
+        let updates = updates.filter(|update| update["sessionUpdate"] == "config_option_update");
+        let told: Vec<_> = updates
+            .map(|update| mode_of(&json!({"result": update})).to_owned())
+            .collect();
+        assert!(told.len() == 2 && told[1] == "auto", "{told:?}");
+
+        let resumed = acp.resume(9, session).await;
+        assert_eq!(resumed["result"]["modes"]["currentModeId"], "auto");
+        acp.next_where(|line| kind(line) == "usage_update").await;
+        // A fork starts in Ask.
+        let fork = json!({"jsonrpc": "2.0", "id": 10, "method": "session/fork",
+            "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": []}});
+        acp.send(&[fork]).await;
+        let forked = acp.next().await["result"].take();
+        assert_eq!(forked["modes"], opened["modes"]);
+        acp.next_where(|line| kind(line) == "usage_update").await;
+        acp.end().await;
+
+        let mut ciel = Acp::start(&scratch, &server).await;
+        ciel.initialize().await;
+        ciel.send(&[new(1)]).await;
+        let opened = ciel.next().await["result"].take();
+        ciel.next().await;
+        assert!(opened.get("modes").is_none(), "{opened}");
+        let session = opened["sessionId"].as_str().unwrap();
+        ciel.set_option(2, session, "mode", "plan").await;
+        ciel.sets_modes = true;
+        let set = ciel.option_request(3, session, "mode", "full");
+        ciel.send(&[set]).await;
+        let refused = ciel.next().await;
+        assert_eq!(refused["id"], 3, "{refused}");
+        assert_eq!(refused["error"]["code"], -32601, "{refused}");
+        ciel.end().await;
+    });
+}

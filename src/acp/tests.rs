@@ -116,6 +116,7 @@ fn replay_cancel() {
 #[test]
 fn replay_set_config_option() {
     replay("set-config-option");
+    replay("plain/set-mode");
 }
 
 #[test]
@@ -666,6 +667,11 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
     let session_id = r#""retryable":false,"sessionId":"<session:"#;
     for (ciels, others) in [
         (INITIALIZE.to_owned(), PLAIN_INITIALIZE.to_owned()),
+        (
+            r#""configOptions":"<any>""#.into(),
+            r#""configOptions":"<any>","modes":"<any>""#.into(),
+        ),
+        ("session/set_mode".into(), "session/set_model".into()),
         (coded(-32000, "limit"), coded(-32003, "limit")),
         (
             r#""resetAt":"2030-01-01T00:00:00Z""#.into(),
@@ -1314,8 +1320,18 @@ async fn wait_for_requests(server: &FakeServer, count: usize) {
 
 /// A session in mode `auto` on a server with `replies`.
 async fn auto_session(scratch: &Scratch, replies: Vec<Reply>) -> (FakeServer, Acp, String) {
+    auto_session_of(scratch, replies, false).await
+}
+
+/// `auto_session` of a client with `Acp::setting_modes`.
+async fn auto_session_of(
+    scratch: &Scratch,
+    replies: Vec<Reply>,
+    older_modes: bool,
+) -> (FakeServer, Acp, String) {
     let server = FakeServer::start(replies).await;
-    let mut acp = Acp::start(scratch, &server).await;
+    let acp = Acp::start(scratch, &server).await;
+    let mut acp = acp.setting_modes(older_modes);
     let session = acp.new_session(scratch).await;
     acp.set_option(2, &session, "mode", "auto").await;
     (server, acp, session)
@@ -1412,7 +1428,12 @@ fn the_text_of_a_commands_file_is_not_the_users_words_also_after_a_resume() {
 
 #[test]
 fn a_mode_change_during_a_review_decides_the_call() {
-    for mode in ["ask", "plan"] {
+    for (mode, older_modes) in [
+        ("ask", false),
+        ("plan", false),
+        ("ask", true),
+        ("plan", true),
+    ] {
         let scratch = Scratch::new();
         run(LIMIT, async {
             let replies = vec![
@@ -1420,14 +1441,11 @@ fn a_mode_change_during_a_review_decides_the_call() {
                 after(Duration::from_millis(500), allow_reply()),
                 text_reply("Stopped."),
             ];
-            let (server, mut acp, session) = auto_session(&scratch, replies).await;
+            let (server, mut acp, session) = auto_session_of(&scratch, replies, older_modes).await;
             acp.send(&[prompt_request(3, &session, "Go.")]).await;
             wait_for_requests(&server, 2).await;
-            acp.send(&[
-                json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
-                "params": {"sessionId": session, "configId": "mode", "value": mode}}),
-            ])
-            .await;
+            acp.send(&[acp.option_request(4, &session, "mode", mode)])
+                .await;
             if mode == "ask" {
                 let asked = acp.next_where(asks_permission).await;
                 let title = &asked["params"]["toolCall"]["title"];
@@ -1720,22 +1738,24 @@ fn a_command_too_long_to_review_whole_goes_to_the_user_without_a_review() {
 
 #[test]
 fn an_allow_given_after_a_switch_to_plan_does_not_write() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let replies = vec![
-            calls_reply(0, json!([write_call(".envrc")])),
-            block_reply(),
-            text_reply("Stopped."),
-        ];
-        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
-        acp.send(&[prompt_request(3, &session, "Go.")]).await;
-        let asked = acp.next_where(asks_permission).await;
-        acp.set_option(4, &session, "mode", "plan").await;
-        acp.send(&[permission_answer(&asked, "allow_once")]).await;
-        acp.next_where(|line| line["id"] == 3).await;
-        acp.end().await;
-        assert!(!scratch.work().join(".envrc").exists());
-    });
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = vec![
+                calls_reply(0, json!([write_call(".envrc")])),
+                block_reply(),
+                text_reply("Stopped."),
+            ];
+            let (_server, mut acp, session) = auto_session_of(&scratch, replies, older_modes).await;
+            acp.send(&[prompt_request(3, &session, "Go.")]).await;
+            let asked = acp.next_where(asks_permission).await;
+            acp.set_option(4, &session, "mode", "plan").await;
+            acp.send(&[permission_answer(&asked, "allow_once")]).await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+            assert!(!scratch.work().join(".envrc").exists());
+        });
+    }
 }
 
 #[test]
@@ -1828,32 +1848,35 @@ fn an_allow_then_a_cancel_and_2_prompts_in_one_batch_end_the_turn() {
 #[test]
 #[cfg(unix)]
 fn a_cancel_ends_a_turn_that_waits_for_a_file_of_the_environment_and_keeps_the_settings() {
-    let scratch = Scratch::new();
-    scratch.fifo("work/.git/HEAD");
-    run(LIMIT, async {
-        let server = FakeServer::start(vec![]).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        for (id, option, value) in [(3, "model", "gpt-6-luna"), (4, "mode", "full")] {
-            acp.set_option(id, &session, option, value).await;
-        }
-        acp.send(&[prompt_request(2, &session, "Go.")]).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        acp.send(&[cancel(&session)]).await;
-        let answer = acp.next_where(|line| line["id"] == 2).await;
-        assert_eq!(answer["result"]["stopReason"], "cancelled");
-        scratch.release("work/.git/HEAD").await;
-        acp.end().await;
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        scratch.fifo("work/.git/HEAD");
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![]).await;
+            let acp = Acp::start(&scratch, &server).await;
+            let mut acp = acp.setting_modes(older_modes);
+            let session = acp.new_session(&scratch).await;
+            for (id, option, value) in [(3, "model", "gpt-6-luna"), (4, "mode", "full")] {
+                acp.set_option(id, &session, option, value).await;
+            }
+            acp.send(&[prompt_request(2, &session, "Go.")]).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            acp.send(&[cancel(&session)]).await;
+            let answer = acp.next_where(|line| line["id"] == 2).await;
+            assert_eq!(answer["result"]["stopReason"], "cancelled");
+            scratch.release("work/.git/HEAD").await;
+            acp.end().await;
 
-        let mut acp = Acp::start(&scratch, &server).await;
-        let resumed = acp.resume(5, &session).await;
-        let options = resumed["result"]["configOptions"].as_array().unwrap();
-        for (option, value) in [("model", "gpt-6-luna"), ("mode", "full")] {
-            let current = options.iter().find(|entry| entry["id"] == option);
-            assert_eq!(current.unwrap()["currentValue"], value, "{resumed}");
-        }
-        acp.end().await;
-    });
+            let mut acp = Acp::start(&scratch, &server).await;
+            let resumed = acp.resume(5, &session).await;
+            let options = resumed["result"]["configOptions"].as_array().unwrap();
+            for (option, value) in [("model", "gpt-6-luna"), ("mode", "full")] {
+                let current = options.iter().find(|entry| entry["id"] == option);
+                assert_eq!(current.unwrap()["currentValue"], value, "{resumed}");
+            }
+            acp.end().await;
+        });
+    }
 }
 
 #[test]
@@ -2811,41 +2834,44 @@ fn a_compaction_in_a_turn_keeps_its_actions_and_changed_files_for_the_reviewer()
 
 #[test]
 fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.prompt(1073741826, &session, "Hello.").await;
-        acp.set_option(1073741827, &session, "mode", "full").await;
-        acp.set_option(1073741828, &session, "reasoningEffort", "low")
-            .await;
-        acp.set_option(1073741829, &session, "model", "gpt-6-luna")
-            .await;
-        acp.close_session(1073741830, &session).await;
-        acp.end().await;
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+            let acp = Acp::start(&scratch, &server).await;
+            let mut acp = acp.setting_modes(older_modes);
+            let session = acp.new_session(&scratch).await;
+            acp.prompt(1073741826, &session, "Hello.").await;
+            acp.set_option(1073741827, &session, "mode", "full").await;
+            acp.set_option(1073741828, &session, "reasoningEffort", "low")
+                .await;
+            acp.set_option(1073741829, &session, "model", "gpt-6-luna")
+                .await;
+            acp.close_session(1073741830, &session).await;
+            acp.end().await;
 
-        let mut acp = Acp::start(&scratch, &server).await;
-        let resumed = acp.resume(1073741825, &session).await;
-        let current = |id: &str| {
-            let options = resumed["result"]["configOptions"].as_array().unwrap();
-            let option = options.iter().find(|option| option["id"] == id).unwrap();
-            option["currentValue"].clone()
-        };
-        assert_eq!(current("model"), "gpt-6-luna", "{resumed}");
-        assert_eq!(current("reasoningEffort"), "low", "{resumed}");
-        assert_eq!(current("mode"), "full", "{resumed}");
-        // A client may still ask for Codex's name for the highest level.
-        acp.send(&[json!({"jsonrpc": "2.0", "id": 1073741826,
+            let mut acp = Acp::start(&scratch, &server).await;
+            let resumed = acp.resume(1073741825, &session).await;
+            let current = |id: &str| {
+                let options = resumed["result"]["configOptions"].as_array().unwrap();
+                let option = options.iter().find(|option| option["id"] == id).unwrap();
+                option["currentValue"].clone()
+            };
+            assert_eq!(current("model"), "gpt-6-luna", "{resumed}");
+            assert_eq!(current("reasoningEffort"), "low", "{resumed}");
+            assert_eq!(current("mode"), "full", "{resumed}");
+            // A client may still ask for Codex's name for the highest level.
+            acp.send(&[json!({"jsonrpc": "2.0", "id": 1073741826,
             "method": "session/set_config_option",
             "params": {"sessionId": session, "configId": "reasoningEffort", "value": "ultra"}})])
-            .await;
-        let answer = acp.next().await;
-        let options = answer["result"]["configOptions"].as_array().unwrap();
-        let level = (options.iter()).find(|option| option["id"] == "reasoningEffort");
-        assert_eq!(level.unwrap()["currentValue"], "high", "{answer}");
-        acp.end().await;
-    });
+                .await;
+            let answer = acp.next().await;
+            let options = answer["result"]["configOptions"].as_array().unwrap();
+            let level = (options.iter()).find(|option| option["id"] == "reasoningEffort");
+            assert_eq!(level.unwrap()["currentValue"], "high", "{answer}");
+            acp.end().await;
+        });
+    }
 }
 
 #[test]
@@ -3117,21 +3143,24 @@ async fn mode_after_a_kill(
 
 #[test]
 fn a_mode_changed_during_a_turn_survives_a_kill_right_after_its_answer() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let slow = after(Duration::from_secs(60), text_reply("Done."));
-        let server = FakeServer::start(vec![slow]).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.set_option(2, &session, "mode", "full").await;
-        acp.send(&[prompt_request(3, &session, "Go.")]).await;
-        wait_for_requests(&server, 1).await;
-        acp.set_option(4, &session, "mode", "plan").await;
-        assert_eq!(
-            mode_after_a_kill(acp, &session, &scratch, &server).await,
-            "plan"
-        );
-    });
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let slow = after(Duration::from_secs(60), text_reply("Done."));
+            let server = FakeServer::start(vec![slow]).await;
+            let acp = Acp::start(&scratch, &server).await;
+            let mut acp = acp.setting_modes(older_modes);
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "full").await;
+            acp.send(&[prompt_request(3, &session, "Go.")]).await;
+            wait_for_requests(&server, 1).await;
+            acp.set_option(4, &session, "mode", "plan").await;
+            assert_eq!(
+                mode_after_a_kill(acp, &session, &scratch, &server).await,
+                "plan"
+            );
+        });
+    }
 }
 
 /// The log of a thread has no place for a mode before the first turn starts it.
@@ -3176,31 +3205,34 @@ fn a_mode_changed_while_the_first_turn_lists_its_tools_is_the_one_it_logs() {
 
 #[test]
 fn a_mode_changed_early_in_a_turn_is_the_one_a_later_compaction_of_the_turn_keeps() {
-    let scratch = Scratch::new();
-    let long = "x".repeat(99) + "\n";
-    scratch.write("work/long.txt", &long.repeat(490));
-    run(LIMIT, async {
-        let read = json!({"name": "read", "arguments": {"path": "long.txt"}});
-        let full = json!({"calls": [read], "usage": [280_000, 0, 1, 0]});
-        let server = FakeServer::start(vec![
-            after(Duration::from_secs(1), calls_reply(0, json!([read]))),
-            calls_reply(1, json!([read])),
-            reply(&serde_json::from_value(full).unwrap(), 2),
-            text_reply("SUMMARY"),
-            after(Duration::from_secs(60), text_reply("Done.")),
-        ])
-        .await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.set_option(2, &session, "mode", "full").await;
-        acp.send(&[prompt_request(3, &session, "Go.")]).await;
-        wait_for_requests(&server, 1).await;
-        acp.set_option(4, &session, "mode", "plan").await;
-        wait_for_requests(&server, 5).await;
-        assert!(model_bodies(&server)[4].contains("SUMMARY"));
-        let mode = mode_after_a_kill(acp, &session, &scratch, &server).await;
-        assert_eq!(mode, "plan");
-    });
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        let long = "x".repeat(99) + "\n";
+        scratch.write("work/long.txt", &long.repeat(490));
+        run(LIMIT, async {
+            let read = json!({"name": "read", "arguments": {"path": "long.txt"}});
+            let full = json!({"calls": [read], "usage": [280_000, 0, 1, 0]});
+            let server = FakeServer::start(vec![
+                after(Duration::from_secs(1), calls_reply(0, json!([read]))),
+                calls_reply(1, json!([read])),
+                reply(&serde_json::from_value(full).unwrap(), 2),
+                text_reply("SUMMARY"),
+                after(Duration::from_secs(60), text_reply("Done.")),
+            ])
+            .await;
+            let acp = Acp::start(&scratch, &server).await;
+            let mut acp = acp.setting_modes(older_modes);
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "full").await;
+            acp.send(&[prompt_request(3, &session, "Go.")]).await;
+            wait_for_requests(&server, 1).await;
+            acp.set_option(4, &session, "mode", "plan").await;
+            wait_for_requests(&server, 5).await;
+            assert!(model_bodies(&server)[4].contains("SUMMARY"));
+            let mode = mode_after_a_kill(acp, &session, &scratch, &server).await;
+            assert_eq!(mode, "plan");
+        });
+    }
 }
 
 #[test]
@@ -3636,48 +3668,51 @@ fn a_no_to_a_projects_server_lasts_and_an_answer_the_form_did_not_offer_is_none(
 
 #[test]
 fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let server = FakeServer::start(vec![
-            text_reply("Noted: teal."),
-            text_reply("Noted: amber."),
-            Reply::Hang,
-            text_reply("Teal and amber."),
-        ])
-        .await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.prompt(1073741826, &session, "Remember teal.").await;
-        acp.prompt(1073741827, &session, "Remember amber.").await;
-        acp.send(&[prompt_request(1073741828, &session, "/compact")])
+    for older_modes in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                text_reply("Noted: teal."),
+                text_reply("Noted: amber."),
+                Reply::Hang,
+                text_reply("Teal and amber."),
+            ])
             .await;
-        while server.seen().len() < 3 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        acp.set_option(1073741829, &session, "mode", "plan").await;
-        acp.send(&[
-            json!({"jsonrpc": "2.0", "id": 1073741830, "method": "session/close",
+            let acp = Acp::start(&scratch, &server).await;
+            let mut acp = acp.setting_modes(older_modes);
+            let session = acp.new_session(&scratch).await;
+            acp.prompt(1073741826, &session, "Remember teal.").await;
+            acp.prompt(1073741827, &session, "Remember amber.").await;
+            acp.send(&[prompt_request(1073741828, &session, "/compact")])
+                .await;
+            while server.seen().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            acp.set_option(1073741829, &session, "mode", "plan").await;
+            acp.send(&[
+                json!({"jsonrpc": "2.0", "id": 1073741830, "method": "session/close",
             "params": {"sessionId": session}}),
-        ])
-        .await;
-        let lines = acp.lines_until(|line| line["id"] == 1073741830).await;
-        let answer = (lines.iter())
-            .find(|line| line["id"] == 1073741828)
-            .unwrap_or_else(|| panic!("the prompt is answered first: {lines:?}"));
-        assert_eq!(answer["result"]["stopReason"], "cancelled");
+            ])
+            .await;
+            let lines = acp.lines_until(|line| line["id"] == 1073741830).await;
+            let answer = (lines.iter())
+                .find(|line| line["id"] == 1073741828)
+                .unwrap_or_else(|| panic!("the prompt is answered first: {lines:?}"));
+            assert_eq!(answer["result"]["stopReason"], "cancelled");
 
-        // The lock is free and the log whole while the first process still runs.
-        let mut next = Acp::start(&scratch, &server).await;
-        let resumed = next.resume(1073741825, &session).await;
-        let options = resumed["result"]["configOptions"].as_array().unwrap();
-        let mode = options.iter().find(|option| option["id"] == "mode");
-        assert_eq!(mode.unwrap()["currentValue"], "plan");
-        next.prompt(1073741826, &session, "Which words?").await;
-        next.end().await;
-        acp.end().await;
-        let last = &model_bodies(&server)[3];
-        assert!(last.contains("Remember teal.") && last.contains("Remember amber."));
-    });
+            // The lock is free and the log whole while the first process still runs.
+            let mut next = Acp::start(&scratch, &server).await;
+            let resumed = next.resume(1073741825, &session).await;
+            let options = resumed["result"]["configOptions"].as_array().unwrap();
+            let mode = options.iter().find(|option| option["id"] == "mode");
+            assert_eq!(mode.unwrap()["currentValue"], "plan");
+            next.prompt(1073741826, &session, "Which words?").await;
+            next.end().await;
+            acp.end().await;
+            let last = &model_bodies(&server)[3];
+            assert!(last.contains("Remember teal.") && last.contains("Remember amber."));
+        });
+    }
 }
 
 #[test]
@@ -4725,6 +4760,8 @@ struct Acp {
     compactions: bool,
     /// The client's name in `initialize`: Ciel's, unless a test sets another.
     client: &'static str,
+    /// It sets the mode with `session/set_mode`, which Ciel does not have.
+    sets_modes: bool,
     initialized: bool,
 }
 
@@ -4796,6 +4833,7 @@ impl Acp {
             forms: true,
             compactions: false,
             client: "t3-code",
+            sets_modes: false,
             initialized: false,
         }
     }
@@ -4967,14 +5005,44 @@ impl Acp {
         lines.pop().expect("the last line")
     }
 
+    /// Another client than Ciel that sets the mode with `session/set_mode`, when `older_modes`.
+    fn setting_modes(mut self, older_modes: bool) -> Acp {
+        if older_modes {
+            (self.client, self.sets_modes) = ("zed", true);
+        }
+        self
+    }
+
+    fn option_request(&self, id: u64, session: &str, option: &str, value: &str) -> Value {
+        let (method, params) = match (option, self.sets_modes) {
+            ("mode", true) => (
+                "session/set_mode",
+                json!({"sessionId": session, "modeId": value}),
+            ),
+            _ => (
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": option, "value": value}),
+            ),
+        };
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
     async fn set_option(&mut self, id: u64, session: &str, option: &str, value: &str) {
-        self.send(&[
-            json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
-            "params": {"sessionId": session, "configId": option, "value": value}}),
-        ])
-        .await;
-        let answer = self.next().await;
-        assert!(answer.get("result").is_some(), "{answer}");
+        let request = self.option_request(id, session, option, value);
+        self.send(&[request]).await;
+        // Another client may still have the update of an earlier mode to read. Ciel gets none.
+        let answer = match self.client {
+            "t3-code" => self.next().await,
+            _ => self.next_where(|line| line["id"] == id).await,
+        };
+        let result = &answer["result"];
+        if option == "mode" && self.sets_modes {
+            assert_eq!(*result, json!({}), "{answer}");
+        } else {
+            let options = result["configOptions"].as_array().expect("the options");
+            assert!(options.iter().any(|now| now["id"] == option), "{answer}");
+            assert_eq!(result.as_object().unwrap().len(), 1, "{answer}");
+        }
     }
 
     async fn close_session(&mut self, id: u64, session: &str) {
