@@ -227,7 +227,11 @@ pub const WALK_OPEN_FOLDERS: usize = 32;
 
 /// The longest path of a folder that a walk goes into, which is the longest that the system takes:
 /// in bytes on Linux, in UTF-16 units on Windows.
-pub const WALK_PATH_MAX: usize = if cfg!(windows) { 32_767 } else { PATH_MAX_BYTES };
+pub const WALK_PATH_MAX: usize = if cfg!(windows) {
+    32_767
+} else {
+    PATH_MAX_BYTES
+};
 
 /// How much of a folder's listing Windows gives at once, about 150 names.
 #[cfg(windows)]
