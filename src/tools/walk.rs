@@ -18,7 +18,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
-use crate::project::{is_on_drive, read_file};
+use crate::project::{may_follow, read_file};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -273,7 +273,7 @@ fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
 
 /// The folder that all worktrees of the repository with `git`, its `.git`, share. In a worktree
 /// `.git` is a file that names the worktree's own folder, and that one names the shared one. `None`
-/// when 1 of the 2 is not on a drive.
+/// when `may_follow` refuses 1 of the 2.
 fn shared_git_folder(git: &Path) -> Option<PathBuf> {
     if !git.is_file() {
         return Some(git.to_owned());
@@ -282,8 +282,9 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         let line = read_file(file)?.lines().next()?.ok()?;
         (!line.is_empty()).then_some(line)
     };
+    let folder = git.parent()?;
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
-    if !is_on_drive(&own) {
+    if !may_follow(&own, folder) {
         return None;
     }
     let shared = first_line(&own.join("commondir"))?;
@@ -291,7 +292,7 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         true => own.join(shared),
         false => shared.into(),
     };
-    is_on_drive(&shared).then_some(shared)
+    may_follow(&shared, folder).then_some(shared)
 }
 
 #[cfg(test)]

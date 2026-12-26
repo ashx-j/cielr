@@ -456,6 +456,9 @@ fn a_worktree_leads_only_to_a_drive() {
     let share = format!("{}$", &drive[..1]);
     for (start, expected) in [
         (drive.to_owned(), Head::Branch("topic".into())),
+        // As git in WSL writes it.
+        (String::new(), Head::Branch("topic".into())),
+        (format!(r"\??\UNC\localhost\{share}"), Head::Unknown),
         (format!(r"\\localhost\{share}"), Head::Unknown),
         (format!(r"\\?\UNC\localhost\{share}"), Head::Unknown),
         (format!(r"\\.\{drive}"), Head::Unknown),

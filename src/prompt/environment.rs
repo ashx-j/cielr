@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::instructions::{real, repo_root};
-use crate::project::{is_on_drive, read_file};
+use crate::project::{may_follow, read_file};
 
 /// Where a repository's HEAD points.
 #[derive(Debug, PartialEq, Eq)]
@@ -71,15 +71,16 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
 }
 
 /// The git folder of a `.git` entry: the entry itself when it is a folder, or the path of its
-/// `gitdir:` line, relative to the folder that holds the file. `None` for a path that is not on a drive.
+/// `gitdir:` line, relative to the folder that holds the file. `None` for one that `may_follow` refuses.
 fn git_dir(dot_git: &Path) -> Option<PathBuf> {
     if dot_git.is_dir() {
         return Some(dot_git.to_owned());
     }
     let file = read_text(dot_git)?;
     let target = file.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
-    let target = Path::new(target.trim());
-    is_on_drive(target).then_some(dot_git.parent()?.join(target))
+    let folder = dot_git.parent()?;
+    let target = folder.join(target.trim());
+    may_follow(&target, folder).then_some(target)
 }
 
 fn read_text(file: &Path) -> Option<String> {
@@ -100,9 +101,9 @@ pub fn checkout(cwd: &Path) -> PathBuf {
         Ok(entry) if entry.is_file() => git_dir(&dot_git).and_then(|git_dir| {
             let git_dir = real(&git_dir);
             let listed = read_text(&git_dir.join("gitdir"))?;
-            let listed = Path::new(listed.trim());
+            let listed = git_dir.join(listed.trim());
             let worktrees = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?;
-            (is_on_drive(listed) && real(&git_dir.join(listed)) == real(&dot_git))
+            (may_follow(&listed, root) && real(&listed) == real(&dot_git))
                 .then(|| worktrees.parent().map(Path::to_owned))?
         }),
         _ => None,
