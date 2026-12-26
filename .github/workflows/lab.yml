@@ -20,12 +20,12 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "d2510adf00dd22de06c889cc66a514bdb4681a54"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "b8e0797299d72eb6959d8276d1b78bc8df461ced"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           cd /tmp/src; cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
           CIELR_SKIP_CLAUDE_TESTS=1 cargo test --locked > /tmp/test.txt 2>&1 || { grep -E "^error|panicked|FAILED" -A6 /tmp/test.txt | head -150; exit 1; }; grep "^test result" /tmp/test.txt
-  look:
+  record:
 
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -37,11 +37,14 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "${{ github.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "b8e0797299d72eb6959d8276d1b78bc8df461ced"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
-          mkdir -p /tmp/bin; touch /tmp/bin/x; for n in ; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D /tmp/bin; done; chmod +x /tmp/bin/*; cd /tmp/lab
-          b=/tmp/own-base; gh run download 51922037992 -R $GITHUB_REPOSITORY -n own-base -D $b; chmod +x $b/own.sym; python3 -B climb/cold/sets.py $b/own.sym /tmp/out/sets.json | tee /tmp/out/sets.txt
+          sudo apt-get -qq update && sudo apt-get -qq install valgrind >/dev/null; npm install -g @anthropic-ai/claude-code@2.1.322
+          export CIELR_CLAUDE_PATH=$(realpath $(which claude)); cd /tmp/src
+          python3 -B scripts/layout/layout.py record > /tmp/out/record.log 2>&1 || { tail -40 /tmp/out/record.log; cp target/layout/*.log /tmp/out/; exit 1; }
+          cat /tmp/out/record.log; cp scripts/layout/order.txt /tmp/out/; export CARGO_PROFILE_RELEASE_STRIP=none
+          cargo build --release --locked --target $TARGET 2>&1 | tail -3; cp target/$TARGET/release/cielr /tmp/out/new.sym; strip -o /tmp/out/new /tmp/out/new.sym
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "look", path: /tmp/out, retention-days: 7 }
+        with: { name: "record", path: /tmp/out, retention-days: 7 }
