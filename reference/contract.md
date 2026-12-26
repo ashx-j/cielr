@@ -601,7 +601,7 @@ A failed prompt keeps the thread. The next prompt is a normal turn.
 - **A provider that says nothing.** cielR waits 120 s for the start of an answer, up to 4 times on the ChatGPT route and 2 times on the key routes. So a turn can send no update for 8 minutes or more and still be fine.
 - A request for a session that is not open has class `internal`, and a prompt's error then has no `kept`.
 
-These failures are about the request itself. They have a code of JSON-RPC and no `data`:
+These failures are about the request itself. They have a code of JSON-RPC. For Ciel they have no `data`, and for another client `data` is `{"details": "<text>"}` with the text of `message`:
 
 | Code | When |
 |---|---|
