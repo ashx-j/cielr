@@ -16,7 +16,8 @@
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept.
+//!   is not kept. Once a later prompt came, the ones before it have to be answered, so the
+//!   new input is written while the response still streams (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -61,12 +62,15 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::{pending, poll_fn};
 use std::io;
 use std::mem;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -241,6 +245,7 @@ impl<C: Credentials> Native<C> {
                 writes: Writes::default(),
             }),
             turn_ended: Notify::new(),
+            steered: Notify::new(),
             warming: RefCell::new(None),
         }
     }
@@ -383,6 +388,8 @@ pub struct NativeThread<C> {
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
+    /// Signalled when a prompt joined the running turn's queue.
+    steered: Notify,
     /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -918,6 +925,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
         self.wakes.reset();
+        self.steered.notify_waiters();
         Ok(turn.id.clone())
     }
 
@@ -1743,6 +1751,35 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// Whether a prompt in `pending` has to be answered once it is kept, because a later one came,
+    /// in the queue or in `pending` too. On route `anthropic` they are kept only once the answer
+    /// ended, since a refusal drops them.
+    fn owes_answer(&self) -> bool {
+        let state = self.thread.state.borrow();
+        let turn = state.turn.as_ref().expect("a running turn has its slot");
+        let pending = self.pending.borrow();
+        let prompts = pending.iter().filter(|pending| pending.prompt.is_some());
+        self.thread.shared.config.api != Api::Anthropic
+            && prompts.count() > usize::from(turn.queue.is_empty())
+    }
+
+    /// Completes once output began and the turn owes an answer. Nothing wakes it when output begins,
+    /// so the same task has to poll it after the request each time.
+    async fn answer_due(&self, output_began: &Cell<bool>) {
+        poll_fn(|_| match output_began.get() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        })
+        .await;
+        loop {
+            let steered = self.thread.steered.notified();
+            if self.owes_answer() {
+                return;
+            }
+            steered.await;
+        }
+    }
+
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
     async fn request(
@@ -1781,10 +1818,32 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
                 }
             });
-            tokio::select! {
-                result = send => Some(result),
+            let writing = Cell::new(false);
+            let mut write = pin!(async {
+                self.answer_due(&output_began).await;
+                writing.set(true);
+                let written = on_heap(self.commit(Vec::new(), false)).await;
+                writing.set(false);
+                written
+            });
+            let write_fails = async {
+                match write.as_mut().await {
+                    Ok(()) => pending().await,
+                    Err(failure) => failure,
+                }
+            };
+            let result = tokio::select! {
+                biased;
                 () = self.cancel.cancelled() => None,
+                result = send => Some(result),
+                // This ends the turn, and its prompts are not kept.
+                failure = write_fails => return Err(failure),
+            };
+            // `commit` took the new input, so it has to end before the turn goes on.
+            if writing.get() {
+                write.await?;
             }
+            result
         };
         // A request that failed or was interrupted before any output leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a

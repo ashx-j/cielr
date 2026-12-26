@@ -252,6 +252,267 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
     replay_inline(&lines, sidecar);
 }
 
+/// An answer that starts with "One" after `wait`, and then goes on with `rest`.
+fn begun_reply(wait: Duration, rest: impl IntoIterator<Item = Part>) -> Reply {
+    let begun =
+        r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"One"}"#;
+    let start = [Part::Delay(wait), Part::Bytes(sse_body(&[begun]))];
+    Reply::Sse(start.into_iter().chain(rest).collect())
+}
+
+fn is_text(line: &Value) -> bool {
+    kind(line) == "agent_message_chunk"
+}
+
+#[test]
+fn a_steered_prompt_is_answered_when_the_answer_to_it_begins() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let Reply::Sse(rest) = after(Duration::from_secs(1), text_reply(" two.")) else {
+            unreachable!()
+        };
+        let server = FakeServer::start(vec![
+            begun_reply(Duration::from_secs(1), rest),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(2, &session, "First.")]).await;
+        wait_for_requests(&server, 1).await;
+        acp.send(&[prompt_request(3, &session, "Second.")]).await;
+        let text = acp.next().await;
+        assert!(is_text(&text), "{text}");
+        let first = acp.next().await;
+        assert_eq!(first["id"], 2, "{first}");
+        assert_eq!(first["result"]["stopReason"], "end_turn");
+        assert_eq!(first["result"]["usage"]["totalTokens"], 0);
+        let mark = first["result"]["_meta"]["cielr"].clone();
+        assert_eq!(mark["kept"], true);
+        assert_eq!(text["params"]["_meta"]["cielr"]["turnId"], mark["turnId"]);
+
+        let lines = acp.lines_until(|line| line["id"] == 3).await;
+        let last = lines.last().unwrap();
+        assert_eq!(last["result"]["_meta"]["cielr"], mark);
+        assert_eq!(last["result"]["usage"]["totalTokens"], 22);
+        assert_eq!(lines.iter().filter(|line| line["id"] == 2).count(), 0);
+        acp.end().await;
+        let second = &model_bodies(&server)[1];
+        assert!(second.contains("First.") && second.contains("Second."));
+    });
+}
+
+#[test]
+fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt() {
+    for cancelled in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let rest = match cancelled {
+                true => vec![Part::Hang],
+                false => vec![Part::Delay(Duration::from_secs(1)), Part::Cut],
+            };
+            let server =
+                FakeServer::start(vec![begun_reply(Duration::ZERO, rest), text_reply("Done.")])
+                    .await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "First.")]).await;
+            acp.next_where(is_text).await;
+            // The first prompt is kept already, so the steer has it answered at once.
+            acp.send(&[prompt_request(3, &session, "Second.")]).await;
+            let first = acp.next().await;
+            assert_eq!(first["id"], 2, "{first}");
+            let mark = &first["result"]["_meta"]["cielr"];
+            assert_eq!(mark["kept"], true);
+            if cancelled {
+                acp.send(&[cancel(&session)]).await;
+            }
+            let lines = acp.lines_until(|line| line["id"] == 3).await;
+            let [marker, last] = &lines[..] else {
+                panic!("{lines:?}");
+            };
+            assert_eq!(marker["params"]["_meta"]["cielr"]["turnEnd"], true);
+            let last = match cancelled {
+                true => &last["result"]["_meta"]["cielr"],
+                false => &last["error"]["data"],
+            };
+            assert_eq!(
+                (&last["kept"], &last["turnId"]),
+                (&json!(false), &mark["turnId"])
+            );
+            if cancelled {
+                // The thread is open, so this has the next turn read the log again.
+                acp.resume(5, &session).await;
+            }
+            acp.prompt(4, &session, "Third.").await;
+            acp.end().await;
+            let next = &model_bodies(&server)[1];
+            assert_eq!(next.matches("First.").count(), 1, "{next}");
+            assert!(!next.contains("Second."), "{next}");
+        });
+    }
+}
+
+/// Kills cielR, and returns the request of `prompt` in the thread it resumes.
+async fn request_after_a_kill(
+    mut acp: Acp,
+    scratch: &Scratch,
+    server: &FakeServer,
+    session: &str,
+    prompt: &str,
+) -> String {
+    acp.child.kill().await.unwrap();
+    let mut acp = Acp::start(scratch, server).await;
+    acp.resume(1, session).await;
+    acp.prompt(2, session, prompt).await;
+    acp.end().await;
+    model_bodies(server).pop().unwrap()
+}
+
+#[test]
+fn a_kill_during_a_response_loses_no_prompt_that_was_answered() {
+    for steered in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let begun = begun_reply(Duration::ZERO, [Part::Hang]);
+            let server = FakeServer::start(vec![begun, text_reply("Done.")]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "First.")]).await;
+            acp.next_where(is_text).await;
+            if steered {
+                acp.send(&[prompt_request(3, &session, "Second.")]).await;
+                let first = acp.next().await;
+                assert_eq!(first["id"], 2, "{first}");
+                assert_eq!(first["result"]["_meta"]["cielr"]["kept"], true);
+            }
+            let next = request_after_a_kill(acp, &scratch, &server, &session, "Third.").await;
+            assert_eq!(next.matches("First.").count(), usize::from(steered));
+            assert!(!next.contains("Second."), "{next}");
+        });
+    }
+}
+
+#[test]
+fn a_prompt_steered_during_the_compaction_before_it_is_answered_once_the_log_holds_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let full = json!({"text": ["Noted."], "usage": [280_000, 0, 1, 0]});
+        let server = FakeServer::start(vec![
+            reply(&serde_json::from_value(full).unwrap(), 0),
+            after(Duration::from_secs(1), text_reply("SUMMARY")),
+            begun_reply(Duration::ZERO, [Part::Hang]),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        // Past the budget of what a compaction keeps as it is.
+        let long = format!("Old. {}", "x".repeat(100_000));
+        acp.prompt(2, &session, &long).await;
+        acp.send(&[prompt_request(3, &session, "First.")]).await;
+        wait_for_requests(&server, 2).await;
+        acp.send(&[prompt_request(4, &session, "Second.")]).await;
+        let answer = acp.next_where(|line| line["id"].is_u64()).await;
+        assert_eq!(answer["id"], 3, "{answer}");
+        assert_eq!(answer["result"]["_meta"]["cielr"]["kept"], true);
+        // Only the summary's request ended.
+        assert_eq!(answer["result"]["usage"]["totalTokens"], 11);
+        let next = request_after_a_kill(acp, &scratch, &server, &session, "Third.").await;
+        assert!(next.contains("SUMMARY"), "{next}");
+        for prompt in ["First.", "Second."] {
+            assert_eq!(next.matches(prompt).count(), 1, "{next}");
+        }
+    });
+}
+
+/// Lets no file of process `pid` grow past `size`, as a full disk does.
+#[cfg(target_os = "linux")]
+fn limit_files(pid: u32, size: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: size,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let pid = pid.try_into().unwrap();
+    // SAFETY: `limit` outlives the call, and the old limit is not asked for.
+    let set = unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prompt_the_full_disk_cannot_hold_is_answered_as_not_kept() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Hi."),
+            begun_reply(Duration::ZERO, [Part::Hang]),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        // SAFETY: `signal` may be called between fork and exec. The write then fails with an
+        // error instead of a signal.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                Ok(())
+            })
+        };
+        let mut acp = Acp::launch(&scratch, "chatgpt", command).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(2, &session, "Hello.").await;
+        acp.send(&[prompt_request(3, &session, "First.")]).await;
+        acp.next_where(is_text).await;
+        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+        let pid = acp.child.id().unwrap();
+        limit_files(pid, fs::metadata(log).unwrap().len());
+        acp.send(&[prompt_request(4, &session, "Second.")]).await;
+        for id in [3, 4] {
+            let answer = acp.next_where(|line| line["id"].is_u64()).await;
+            assert_eq!(answer["id"], id, "{answer}");
+            assert_eq!(answer["error"]["data"]["class"], "internal", "{answer}");
+            assert_eq!(answer["error"]["data"]["kept"], false);
+        }
+        limit_files(pid, libc::RLIM_INFINITY);
+        // The running thread and the log hold the same.
+        acp.prompt(5, &session, "Third.").await;
+        let running = model_bodies(&server).pop().unwrap();
+        let resumed = request_after_a_kill(acp, &scratch, &server, &session, "Fourth.").await;
+        for request in [running, resumed] {
+            assert!(request.contains("Hello.") && request.contains("Third."));
+            assert!(!request.contains("First.") && !request.contains("Second."));
+        }
+    });
+}
+
+#[test]
+fn a_steered_prompt_the_model_did_not_begin_to_answer_waits_for_the_turns_end() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The first try fails before any output, and the retry hangs.
+        let server = FakeServer::start(vec![Reply::status(500, &[], "{}"), Reply::Hang]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[
+            prompt_request(2, &session, "First."),
+            prompt_request(3, &session, "Second."),
+        ])
+        .await;
+        wait_for_requests(&server, 2).await;
+        acp.send(&[cancel(&session)]).await;
+        for id in [2, 3] {
+            let answer = acp.next().await;
+            assert_eq!(answer["id"], id, "{answer}");
+            assert_eq!(answer["result"]["stopReason"], "cancelled");
+            assert_eq!(answer["result"]["_meta"]["cielr"], json!({"kept": false}));
+        }
+        acp.end().await;
+    });
+}
+
 #[test]
 fn a_model_picked_during_a_turn_takes_effect_with_its_level_at_the_next_turn() {
     let lines = script(&[
@@ -557,14 +818,17 @@ fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read
         run(LIMIT, async {
             // More than a pipe holds, so its lines wait for the client.
             let text = "a".repeat(100_000);
-            let write =
-                |path| json!([{"name": "write", "arguments": {"path": path, "content": text}}]);
-            let server = FakeServer::start(vec![
-                calls_reply(0, write("read")),
-                text_reply("Done."),
-                calls_reply(1, write("unread")),
-                text_reply("Done."),
-            ])
+            let mut requests = 0;
+            // The first request of each turn gets a call that writes `<turn>.txt`.
+            let server = FakeServer::answering(move |_| {
+                requests += 1;
+                if requests % 2 == 0 {
+                    return text_reply("Done.");
+                }
+                let path = format!("{}.txt", requests / 2 + 1);
+                let input = json!({"path": path, "content": text});
+                calls_reply(requests, json!([{"name": "write", "arguments": input}]))
+            })
             .await;
             let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
             command.env(TEST_RESPONSES_URL_ENV, server.url());
@@ -574,18 +838,38 @@ fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read
             let session = acp.new_session(&scratch).await;
             acp.set_option(3, &session, "mode", "full").await;
 
-            acp.send(&[prompt_request(4, &session, "Write it.")]).await;
-            let path = scratch.work().join("read");
-            while fs::metadata(&path).map_or(0, |file| file.len()) < 100_000 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            // On a slow machine cielR may stop to wait before the test looks. Such a turn says
+            // nothing, so another one is played.
+            let mut turn = 0;
+            loop {
+                turn += 1;
+                assert!(turn <= 20, "every look came too late");
+                let id = 10 + turn;
+                acp.send(&[prompt_request(id, &session, "Write it.")]).await;
+                let path = scratch.work().join(format!("{turn}.txt"));
+                let mut unwritten = Instant::now();
+                loop {
+                    let now = Instant::now();
+                    if fs::metadata(&path).is_ok_and(|file| file.len() == 100_000) {
+                        break;
+                    }
+                    unwritten = now;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(TOLD_WAIT / 3).await;
+                let requests = server.seen().len() as u64;
+                let in_time = unwritten.elapsed() < TOLD_WAIT;
+                let first = requests == 2 * turn - 1;
+                assert!(first || !in_time, "the provider heard of it first");
+                acp.lines_until(|line| line["id"] == id).await;
+                assert_eq!(server.seen().len() as u64, 2 * turn);
+                if in_time {
+                    break;
+                }
             }
-            tokio::time::sleep(TOLD_WAIT / 3).await;
-            assert_eq!(server.seen().len(), 1, "the provider heard of it first");
-            acp.lines_until(|line| line["id"] == 4).await;
-            assert_eq!(server.seen().len(), 2);
 
             acp.send(&[prompt_request(5, &session, "Write it.")]).await;
-            while server.seen().len() < 4 {
+            while (server.seen().len() as u64) < 2 * turn + 2 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             acp.lines_until(|line| line["id"] == 5).await;
@@ -1491,6 +1775,14 @@ fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
 
 #[test]
 fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
+    // cielR stops to wait at some time. On a slow machine the folder may change only after that,
+    // which says nothing, so the test is played again.
+    let told = (0..5).any(|_| changed_while_a_write_waits());
+    assert!(told, "every change came too late");
+}
+
+/// `false` when the write ran before the folder changed, because its wait was over.
+fn changed_while_a_write_waits() -> bool {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let (user, folder) = (scratch.dir.join("user"), scratch.work().join("d"));
@@ -1507,9 +1799,14 @@ fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
             text_reply("Stopped."),
         ];
         let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        let before = Instant::now();
         acp.send(&[prompt_request(3, &session, "Go.")]).await;
         wait_for_requests(&server, 1).await;
         tokio::time::sleep(UNREAD_WAIT / 4).await;
+        if folder.join("f.txt").exists() {
+            assert!(before.elapsed() >= UNREAD_WAIT, "the write did not wait");
+            return false;
+        }
         fs::remove_dir(&folder).unwrap();
         fs::rename(&link, &folder).unwrap();
         let asked = acp.next_where(asks_permission).await;
@@ -1519,7 +1816,8 @@ fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
         acp.next_where(|line| line["id"] == 3).await;
         acp.end().await;
         assert!(!user.join("f.txt").exists());
-    });
+        true
+    })
 }
 
 #[test]
