@@ -443,7 +443,7 @@ class Sockets:
             queue = server.queue("model", session); early = queue and getattr(queue[0], "read", "all") not in ("all", "slow")
         if early: self.say(stream, {"type": "error", "status": 503, "error": {"code": "early"}}); self.counts["refused"] += 1; return None
         request["kind"], reply = world.route(request)
-        if reply and reply.code >= 400:
+        if reply and reply.code != 200:
             with server.lock: server.queue("model", session).appendleft(reply)
             try: error = json.loads(b"".join(p for p in reply.parts if isinstance(p, bytes))); error = error if isinstance(error, dict) else {}
             except ValueError: error = {}
@@ -461,6 +461,8 @@ class Sockets:
             if at and name is None: server.failed[session] = (at - 2, asked)
         for part in reply.parts:
             if not isinstance(part, bytes):
+                # Over HTTP the next request would come on another connection.
+                if part[0] == "hang" and end: break
                 if not server.mark(part, stream, request): cut(); return False
                 continue
             events, left = events_in(left + part)
@@ -468,7 +470,7 @@ class Sockets:
                 try: event = json.loads(data)
                 except ValueError: event = {}
                 if not isinstance(event, dict): event = {}
-                if event.get("type") == "response.created": name = event["response"]["id"]
+                if event.get("type") == "response.created": name = (event.get("response") or {}).get("id")
                 if event.get("type") == "response.output_item.done": items += b"," + raw_item(data)
                 if event.get("type") in LAST: end = event["type"]
                 try: self.send(stream, 1, data)
@@ -1775,7 +1777,7 @@ def play(case, seed, binary):
     for r in w.server.requests:
         name = r["kind"] + " requests" + (f" of session {w.sessions.index(r['session']) + 1}" if r["session"] in w.sessions else "")
         body = "(not read)" if r["body"] is None else text_of(r["body"])
-        trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[None if SOCKET else r["reused"]]), *r["headers"], *r["log"], "", body]))
+        trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[None if SOCKET else r["reused"]]), *r["headers"], *(l for l in r["log"] if not (SOCKET and l in ("sent at once after a failure", "sent after a pause"))), "", body]))
     # Nobody needs an HTTP connection while there is a socket, so cielR opens none ahead.
     if SOCKET: trace = {k: v for k, v in trace.items() if not k.startswith("head requests")}
     for name in trace:  # cielR posts these next to its other work
