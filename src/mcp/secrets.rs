@@ -1,6 +1,7 @@
 //! The values cielR gives an MCP server and shows nobody else.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use memchr::memmem;
@@ -105,6 +106,13 @@ enum Finder {
     Many(AhoCorasick),
 }
 
+/// Takes the credentials out of 1 result or 1 list of tools. The first one it finds builds the
+/// automaton, and the texts after that use it.
+pub struct Credentials<'s> {
+    finder: &'s Finder,
+    built: OnceCell<AhoCorasick>,
+}
+
 impl Finder {
     fn new(secrets: Vec<String>) -> Finder {
         let secrets = long_enough(secrets);
@@ -112,23 +120,6 @@ impl Finder {
             return Finder::Many(automaton(&secrets));
         }
         Finder::Few(secrets)
-    }
-
-    fn is_match(&self, text: &str) -> bool {
-        match self {
-            Finder::Few(secrets) => (secrets.iter())
-                .any(|secret| memmem::find(text.as_bytes(), secret.as_bytes()).is_some()),
-            Finder::Many(automaton) => automaton.is_match(text),
-        }
-    }
-
-    /// `text` itself when it holds no secret.
-    fn hide<'t>(&self, text: &'t str) -> Cow<'t, str> {
-        match self {
-            _ if !self.is_match(text) => Cow::Borrowed(text),
-            Finder::Few(secrets) => Cow::Owned(without(&automaton(secrets), text)),
-            Finder::Many(automaton) => Cow::Owned(without(automaton, text)),
-        }
     }
 }
 
@@ -149,24 +140,55 @@ impl Secrets {
 
     /// `text` without any value of the entry.
     pub fn hide(&self, text: &str) -> String {
-        without(&automaton(&self.all), text)
+        match has_any(&self.all, text) {
+            true => without(&automaton(&self.all), text),
+            false => text.to_owned(),
+        }
     }
 
-    /// `text` without the credentials of the entry.
-    pub fn hide_credentials(&self, text: String) -> String {
-        match self.credentials.hide(&text) {
+    pub fn credentials(&self) -> Credentials<'_> {
+        Credentials {
+            finder: &self.credentials,
+            built: OnceCell::new(),
+        }
+    }
+}
+
+impl Credentials<'_> {
+    /// The automaton, unless `text` is known to hold no credential without it.
+    fn finds(&self, text: &str) -> Option<&AhoCorasick> {
+        let automaton = match (self.finder, self.built.get()) {
+            (Finder::Many(automaton), _) | (_, Some(automaton)) => automaton,
+            (Finder::Few(secrets), None) if has_any(secrets, text) => {
+                self.built.get_or_init(|| automaton(secrets))
+            }
+            (Finder::Few(_), None) => return None,
+        };
+        automaton.is_match(text).then_some(automaton)
+    }
+
+    /// `text` itself when it holds no credential.
+    fn without<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        match self.finds(text) {
+            Some(automaton) => Cow::Owned(without(automaton, text)),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    pub fn hide(&self, text: String) -> String {
+        match self.without(&text) {
             Cow::Borrowed(_) => text,
             Cow::Owned(hidden) => hidden,
         }
     }
 
     /// A result's `json` without the credentials of the entry.
-    pub fn hide_credentials_in(&self, json: Box<RawValue>) -> Box<RawValue> {
+    pub fn hide_in(&self, json: Box<RawValue>) -> Box<RawValue> {
         self.clean(json, |_| true)
     }
 
     /// A tool's schema without the credentials of the entry in the texts a model reads.
-    pub fn hide_credentials_in_schema(&self, schema: Box<RawValue>) -> Box<RawValue> {
+    pub fn hide_in_schema(&self, schema: Box<RawValue>) -> Box<RawValue> {
         self.clean(schema, |name| SCHEMA_TEXTS.contains(&name))
     }
 
@@ -227,13 +249,13 @@ impl Secrets {
             }
             let token = &text[start..at];
             let hidden = match serde_json::from_str::<String>(token) {
-                Ok(string) => match self.credentials.hide(&string) {
+                Ok(string) => match self.without(&string) {
                     Cow::Borrowed(_) => continue,
                     Cow::Owned(hidden) => hidden,
                 },
                 // A string with half of a surrogate pair, such as an emoji cut in 2.
-                Err(_) if is_string && self.credentials.is_match(token) => HIDDEN.to_owned(),
-                Err(_) if !is_string && self.credentials.hide(token) == HIDDEN => HIDDEN.to_owned(),
+                Err(_) if is_string && self.finds(token).is_some() => HIDDEN.to_owned(),
+                Err(_) if !is_string && self.without(token) == HIDDEN => HIDDEN.to_owned(),
                 Err(_) => continue,
             };
             clean.push_str(&text[copied..start]);
@@ -246,6 +268,11 @@ impl Secrets {
         clean.push_str(&text[copied..]);
         RawValue::from_string(clean).expect("a string in place of a string or number keeps it JSON")
     }
+}
+
+fn has_any(secrets: &[String], text: &str) -> bool {
+    let mut secrets = secrets.iter();
+    secrets.any(|secret| memmem::find(text.as_bytes(), secret.as_bytes()).is_some())
 }
 
 fn long_enough(mut secrets: Vec<String>) -> Vec<String> {
@@ -377,7 +404,7 @@ mod tests {
     use super::*;
 
     fn hidden(secrets: &Secrets, text: &str) -> String {
-        secrets.hide_credentials(text.to_owned())
+        secrets.credentials().hide(text.to_owned())
     }
 
     fn raw(json: &str) -> Box<RawValue> {
@@ -510,7 +537,7 @@ mod tests {
                 r#"["[hidden]", "cut \ud83d", "\\", "[hidden]", 47114711470]"#,
             ),
         ] {
-            assert_eq!(secrets.hide_credentials_in(raw(json)).get(), clean);
+            assert_eq!(secrets.credentials().hide_in(raw(json)).get(), clean);
         }
     }
 
@@ -538,14 +565,25 @@ mod tests {
                 Finder::Few(_) => few += 1,
                 Finder::Many(_) => many += 1,
             }
+            // The second text with a secret finds the automaton that the first one built.
+            let credentials = Credentials {
+                finder: &finder,
+                built: OnceCell::new(),
+            };
             for _ in 0..5 {
                 let mut said = text(0, 30);
                 let some = &secrets[said.len() % secrets.len()];
                 let cut = some.floor_char_boundary(some.len() / 2);
                 said = [&some[cut..], &said, some, &said, some, &some[..cut]].concat();
-                assert_eq!(finder.is_match(&said), whole.is_match(&said));
-                assert_eq!(finder.hide(&said), without(&whole, &said), "{secrets:?}");
-                hits += usize::from(whole.is_match(&said));
+                let hidden = without(&whole, &said);
+                assert_eq!(credentials.without(&said), hidden, "{secrets:?}");
+                let is_hit = whole.is_match(&said);
+                assert_eq!(credentials.finds(&said).is_some(), is_hit);
+                assert_eq!(
+                    credentials.without(&some[cut..]),
+                    without(&whole, &some[cut..])
+                );
+                hits += usize::from(is_hit);
             }
         }
         assert!(
@@ -561,7 +599,9 @@ mod tests {
             json!({"type": "object", "description": format!("Use {text}."), "required": ["password"],
                 "properties": {"password": {"type": "string", "default": text, "enum": ["password"]}}})
         };
-        let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
+        let clean = secrets
+            .credentials()
+            .hide_in_schema(raw(&schema("password").to_string()));
         assert_eq!(clean.get(), schema("[hidden]").to_string());
     }
 
@@ -582,7 +622,9 @@ mod tests {
                 },
             })
         };
-        let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
+        let clean = secrets
+            .credentials()
+            .hide_in_schema(raw(&schema("password").to_string()));
         assert_eq!(clean.get(), schema("[hidden]").to_string());
     }
 }
