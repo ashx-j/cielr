@@ -41,6 +41,7 @@ mod background;
 mod compaction;
 mod ending;
 mod mcp;
+mod reading;
 mod recovery;
 mod requests;
 

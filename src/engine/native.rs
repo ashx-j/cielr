@@ -61,6 +61,7 @@ mod bodies;
 mod change;
 mod compact;
 mod images;
+mod look;
 mod review;
 
 use std::borrow::Cow;
@@ -2446,6 +2447,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 return (error_output(unfit.clone()), None);
             }
             let loads_once = *loads_once;
+            let call = match self.look(call, place).await {
+                ControlFlow::Break(looked) => return looked,
+                ControlFlow::Continue(call) => call,
+            };
             let Call { call_id, input, .. } = match self.change(call, &granted, place).await {
                 ControlFlow::Break(changed) => return changed,
                 ControlFlow::Continue(call) => call,

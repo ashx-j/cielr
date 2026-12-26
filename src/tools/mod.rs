@@ -157,10 +157,9 @@ pub async fn run(
     let work = async {
         let (ctx, cancel) = (ctx.clone(), cancel.clone());
         match input {
-            Input::Read(args) => blocking(move || read::run(&args, &ctx, &cancel)).await,
-            Input::Grep(args) => blocking(move || grep::run(&args, &ctx, &cancel)).await,
-            Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
-            Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
+            input @ (Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)) => {
+                blocking(move || Ok(look(&input, &ctx, &cancel))).await
+            }
             Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
@@ -176,6 +175,18 @@ pub async fn run(
     let result = tokio::select! {
         result = work => result,
         () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
+    };
+    result.unwrap_or_else(failure)
+}
+
+/// Runs a `read`, `grep`, `find` or `ls` as [`run`] does, on the caller's thread, which it blocks.
+pub fn look(input: &Input, ctx: &ToolContext, cancel: &CancelSignal) -> ToolOutput {
+    let result = match input {
+        Input::Read(args) => read::run(args, ctx, cancel),
+        Input::Grep(args) => grep::run(args, ctx, cancel),
+        Input::Find(args) => find::run(args, ctx, cancel),
+        Input::Ls(args) => ls::run(args, ctx, cancel),
+        _ => unreachable!("only these 4 look at files"),
     };
     result.unwrap_or_else(failure)
 }
