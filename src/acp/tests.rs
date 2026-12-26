@@ -694,15 +694,13 @@ fn a_prompt_past_the_limit_is_answered_by_its_id_and_the_next_line_works() {
             let server = FakeServer::start(vec![text_reply("Hello.")]).await;
             let mut acp = Acp::start_on(streams(), &scratch, &server).await;
             let session = acp.new_session(&scratch).await;
-            let mut prompt = prompt_request(3, &session, "Look.");
             let image = "A".repeat(crate::limits::ACP_LINE_MAX_BYTES);
-            prompt["params"]["prompt"][1] =
-                json!({"type": "image", "mimeType": "image/png", "data": image});
-            // As clients write it. `Value` would put the params in another order.
+            let image = json!({"type": "image", "mimeType": "image/png", "data": image});
+            let params = json!({"sessionId": session, "prompt": [image]});
+            // In the order clients write it. `json!` sorts the names.
             let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{}}}\n",
-                prompt["params"]
-            );
+                r#"{{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{params}}}"#
+            ) + "\n";
             let stdin = acp.stdin.as_mut().unwrap();
             stdin.write_all(line.as_bytes()).await.unwrap();
             let answer = acp.next().await;
