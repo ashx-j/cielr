@@ -10,6 +10,10 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// What is kept of a line past `ACP_LINE_MAX_BYTES`, to answer it by its id. ACP's clients write the
+/// id before the params.
+pub const ACP_LONG_LINE_START_BYTES: usize = 256;
+
 /// A line of this many bytes is read without the images in it, which are taken out before. A
 /// shorter one has no image worth that.
 pub const ACP_IMAGES_CUT_FROM_BYTES: usize = 64 * KIB;
