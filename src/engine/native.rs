@@ -98,8 +98,8 @@ use super::log::{
 };
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
-    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
-    restore, with_wait,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, compaction, lands_in, new_id, of_route,
+    on_heap, restore, with_wait,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -1156,6 +1156,30 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().used
     }
 
+    async fn context_size(&self) -> u64 {
+        let (used, used_seq) = {
+            let state = self.state.borrow();
+            if state.turn.is_some() || state.used == 0 {
+                return state.used;
+            }
+            (state.used, state.used_seq)
+        };
+        self.with_log(move |log| {
+            if !log.is_current() {
+                return 0;
+            }
+            // A change of the settings may have read a longer log since `used`.
+            let history = &log.history;
+            let (used, used_seq) = match LastUsed::reported(history) {
+                Some(last) if last.at > used_seq => (last.used, last.used_seq),
+                None if LastUsed::end(history) > used_seq => return 0,
+                _ => (used, used_seq),
+            };
+            used + compaction::estimate_after(history.entries(), used_seq)
+        })
+        .await
+    }
+
     fn latest(&self) -> Latest {
         self.state.borrow().latest.clone()
     }
@@ -1221,7 +1245,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
 
     const REPLAYS: bool = true;
 
-    async fn replay(&self, sink: &impl Sink) -> Result<(), Failure> {
+    async fn replay(&self, sink: &impl Sink) -> Result<u64, Failure> {
         replay::run(self, sink).await
     }
 

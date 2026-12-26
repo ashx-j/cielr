@@ -354,10 +354,17 @@ impl<T: Thread + 'static> Session<T> {
         );
     }
 
-    /// Tells another client than Ciel how full the context of a thread it opened is, once cielR knows.
-    pub fn send_usage(&self) {
-        let used = self.thread.used();
-        if self.peer.client.get().ciel || used == 0 {
+    /// How full the context of the thread is, for another client than Ciel that opens it. 0 is unknown.
+    pub async fn context_size(&self) -> u64 {
+        match self.peer.client.get().ciel {
+            true => 0,
+            false => self.thread.context_size().await,
+        }
+    }
+
+    /// Sends a `context_size`, once cielR knows it and the model's window.
+    pub fn send_usage(&self, used: u64) {
+        if used == 0 {
             return;
         }
         let models = self.models.borrow();
@@ -596,11 +603,16 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    /// Sends the whole thread for `session/load`, without turn ids.
-    pub async fn replay(&self, _quiet: Quiet<'_>) -> Result<(), Failure> {
+    /// Sends the whole thread for `session/load`, without turn ids. Returns its `context_size`.
+    pub async fn replay(&self, _quiet: Quiet<'_>) -> Result<u64, Failure> {
         let view = View::new(false);
         let sink = TurnSink::new(self, &view, false);
-        self.thread.replay(&sink).await
+        let logged = self.thread.replay(&sink).await?;
+        Ok(match self.context_size().await {
+            // Another process has gone on with the thread since this one read it.
+            0 => logged,
+            used => used,
+        })
     }
 
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
