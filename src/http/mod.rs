@@ -56,7 +56,7 @@ use proxy::{Proxies, Proxy};
 
 use crate::limits::MODEL_CONNECT;
 use crate::tls::rest::Rest;
-use crate::{identity, tls};
+use crate::{identity, tasks, tls};
 
 /// Sends requests and keeps the connections between them. Clones share the connections.
 #[derive(Clone)]
@@ -249,7 +249,7 @@ impl Client {
         opened: impl Future<Output = io::Result<Connection>> + Send + 'static,
     ) {
         let client = self.clone();
-        task::spawn(async move {
+        tasks::spawn(async move {
             if let Ok(Ok(connection)) = timeout(MODEL_CONNECT, opened).await {
                 Home { client, origin }.keep(connection);
             }
