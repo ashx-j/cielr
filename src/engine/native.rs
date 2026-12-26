@@ -54,6 +54,7 @@
 //! dropped turn's last write ends before the next turn reads the history.
 
 mod bodies;
+mod change;
 mod compact;
 mod images;
 mod review;
@@ -65,6 +66,7 @@ use std::convert::Infallible;
 use std::future::{pending, poll_fn};
 use std::io;
 use std::mem;
+use std::ops::ControlFlow;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -73,7 +75,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
@@ -89,7 +91,7 @@ use super::log::{self, blocking, held_blocks, hold, lock, log_failure, ordered, 
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    on_heap, restore,
+    on_heap, restore, with_wait,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -237,6 +239,8 @@ impl<C: Credentials> Native<C> {
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
                 want,
+                changes: 1,
+                changes_logged: 0,
                 logged,
                 latest,
                 rejections,
@@ -398,6 +402,10 @@ pub struct NativeThread<C> {
 struct State {
     /// The settings the next turn and request use.
     want: Settings,
+    /// How often `want` changed, or differed from the log when a turn read it.
+    changes: u64,
+    /// `changes` when `log_settings` last logged all of `want`.
+    changes_logged: u64,
     /// The settings the log says the thread uses. A turn appends what differs from `want`.
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
@@ -414,6 +422,12 @@ struct State {
 }
 
 impl State {
+    /// `want`, to change it.
+    fn want_mut(&mut self) -> &mut Settings {
+        self.changes += 1;
+        &mut self.want
+    }
+
     /// The settings of the running turn's requests. A model picked during the turn waits for
     /// the next one, and so does its thinking level, which this turn's model may not offer.
     fn turn_settings(&self) -> Settings {
@@ -515,13 +529,22 @@ impl Logged {
     }
 
     fn read(history: &History) -> Logged {
+        /// What it takes of a `PrefixBody`.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Prefix {
+            model: String,
+            effort: Option<String>,
+            #[serde(default)]
+            not_loaded: Vec<String>,
+        }
         let mut logged = Logged::default();
         for entry in history.entries() {
             match &entry.record {
                 Record::Prefix(body) => {
-                    if let Ok(prefix) = serde_json::from_str::<PrefixBody>(body.get()) {
-                        logged.model = Some(prefix.model.into_owned());
-                        logged.effort = prefix.effort.map(Cow::into_owned);
+                    if let Ok(prefix) = serde_json::from_str::<Prefix>(body.get()) {
+                        logged.model = Some(prefix.model);
+                        logged.effort = prefix.effort;
                         logged.not_loaded = prefix.not_loaded;
                     }
                 }
@@ -709,7 +732,10 @@ impl<C: Credentials> NativeThread<C> {
                 ))
             })
             .await?;
-        let mut state = self.state.borrow_mut();
+        let state = &mut *self.state.borrow_mut();
+        if !logged.clone().changes(&state.want).is_empty() {
+            state.changes += 1;
+        }
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
@@ -898,14 +924,14 @@ impl<C: Credentials> NativeThread<C> {
         lock(&self.log).read_again().expect("the log reads");
     }
 
-    /// Makes every later log write fail, the way a full disk does.
+    /// Makes every log write after the next `writes` fail, the way a full disk does.
     #[cfg(test)]
-    pub(super) fn break_log(&self) {
+    pub(super) fn break_log_after(&self, writes: usize) {
         lock(&self.log)
             .writer
             .as_mut()
             .expect("the turn took the session lock")
-            .break_now();
+            .break_after(writes);
     }
 }
 
@@ -952,15 +978,15 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     fn set_model(&self, model: &str) {
-        self.state.borrow_mut().want.model = model.to_owned();
+        self.state.borrow_mut().want_mut().model = model.to_owned();
     }
 
     fn set_effort(&self, effort: Option<&str>) {
-        self.state.borrow_mut().want.effort = effort.map(sent_level).map(str::to_owned);
+        self.state.borrow_mut().want_mut().effort = effort.map(sent_level).map(str::to_owned);
     }
 
     fn set_mode(&self, mode: Mode) {
-        self.state.borrow_mut().want.mode = mode;
+        self.state.borrow_mut().want_mut().mode = mode;
     }
 
     fn resumed(&self) {
@@ -976,6 +1002,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
+        let changes = {
+            let state = self.state.borrow();
+            if state.changes == state.changes_logged {
+                return Ok(());
+            }
+            state.changes
+        };
         // Without a prefix there is nothing to log. While no log operation runs, a look at the
         // history does not wait.
         if let Ok(_alone) = self.log_order.try_lock()
@@ -1012,8 +1045,14 @@ impl<C: Credentials> Thread for NativeThread<C> {
             })
             .await?;
         let mut state = self.state.borrow_mut();
+        let Some(logged) = logged else {
+            return Ok(());
+        };
+        if !in_turn {
+            state.changes_logged = changes;
+        }
         // A turn that started meanwhile keeps the record of what it logged itself.
-        if let (Some(logged), None) = (logged, &state.turn) {
+        if state.turn.is_none() {
             state.logged = logged;
         }
         Ok(())
@@ -1169,7 +1208,6 @@ impl Pending {
 }
 
 /// A function call of a finished response, copied out of its item.
-#[derive(Clone)]
 struct Call {
     call_id: String,
     namespace: Option<String>,
@@ -1177,14 +1215,29 @@ struct Call {
     input: Input,
 }
 
+/// What the record of a call's result needs of the call.
+#[derive(Clone)]
+struct ResultOf {
+    call_id: String,
+    namespace: Option<String>,
+    name: String,
+}
+
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
-    calls: Vec<Call>,
+    calls: Vec<ResultOf>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
     /// Read right after the last result was appended.
     sign_in: Cell<Option<Stored>>,
+}
+
+/// A call's place in its round.
+#[derive(Clone, Copy)]
+struct Place<'r> {
+    round: &'r Round,
+    index: usize,
 }
 
 impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
@@ -2042,28 +2095,40 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         calls: Vec<Call>,
         callees: Vec<Callee>,
     ) -> Result<Option<Stored>, Failure> {
+        let of = |call: &Call| ResultOf {
+            call_id: call.call_id.clone(),
+            namespace: call.namespace.clone(),
+            name: call.name.clone(),
+        };
         let round = Round {
-            calls,
+            calls: calls.iter().map(of).collect(),
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
             sign_in: Cell::new(None),
         };
         let failed = RefCell::new(None);
-        let runs = round
-            .calls
-            .iter()
+        let runs = calls
+            .into_iter()
             .zip(&callees)
             .enumerate()
             .map(|(index, (call, callee))| {
                 let lane = callee.lane();
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, callee).await;
-                    round.outputs.borrow_mut()[index] = Some(output);
-                    // The scheduler ran this call alone, after every earlier one ended.
-                    if lane == Lane::Alone
-                        && let Err(failure) = self.append_results(round).await
-                    {
+                    let place = Place { round, index };
+                    let (output, logged) = self.run_call(call, callee, place).await;
+                    let logged = match logged {
+                        Some(logged) => logged,
+                        None => {
+                            round.outputs.borrow_mut()[index] = Some(output);
+                            // The scheduler ran this call alone, after every earlier one ended.
+                            match lane {
+                                Lane::Alone => self.append_results(round).await,
+                                Lane::Read | Lane::Remote => Ok(()),
+                            }
+                        }
+                    };
+                    if let Err(failure) = logged {
                         // The turn fails: the later calls end as "Operation aborted" unrun.
                         self.thread.interrupt();
                         failed.borrow_mut().get_or_insert(failure);
@@ -2082,7 +2147,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// model's order, up to the first call still running.
     async fn append_results(&self, round: &Round) -> Result<(), Failure> {
         let start = round.appended.get();
-        let ended: Vec<(Call, ToolOutput)> = round.outputs.borrow_mut()[start..]
+        let ended: Vec<(ResultOf, ToolOutput)> = round.outputs.borrow_mut()[start..]
             .iter_mut()
             .map_while(Option::take)
             .zip(&round.calls[start..])
@@ -2128,36 +2193,44 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+    /// Runs a call and reports its end. The second value is there when the log holds its result, or
+    /// failed to take it.
+    async fn run_call(
+        &self,
+        call: Call,
+        callee: &Callee,
+        place: Place<'_>,
+    ) -> (ToolOutput, Option<Result<(), Failure>>) {
+        let call_id = &place.round.calls[place.index].call_id;
         (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
+        let mut logged = None;
         let output = match callee {
-            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
+            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(&call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
-            _ => match self.permitted(call, callee).await {
+            _ => match self.permitted(&call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
                     if !call.input.is_background() {
-                        self.emit(Event::ToolRunning {
-                            call_id: &call.call_id,
-                        });
+                        self.emit(Event::ToolRunning { call_id });
                     }
                     match callee {
-                        Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
-                        _ => self.run_mcp(call, granted.grant.as_deref()).await,
+                        Callee::Own { tool, .. } => {
+                            let ran = self.run_own(call, tool, granted, place).await;
+                            logged = ran.1;
+                            ran.0
+                        }
+                        _ => self.run_mcp(&call, granted.grant.as_deref()).await,
                     }
                 }
             },
         };
         if let Some(Background::Started { task_id }) = &output.background {
-            self.emit(Event::BackgroundStarted {
-                call_id: &call.call_id,
-                task_id,
-            });
-            return output;
+            self.emit(Event::BackgroundStarted { call_id, task_id });
+            return (output, None);
         }
         if let Some(Background::Told { .. }) = &output.background {
             // The command's final update comes before the result that tells of its end. A log
@@ -2165,31 +2238,42 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let _ = self.show_exits().await;
         }
         self.emit(Event::ToolDone {
-            call_id: &call.call_id,
+            call_id,
             output: &output,
         });
-        output
+        (output, logged)
     }
 
-    /// Runs a call of one of cielR's own tools.
-    async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
-        let (id, input) = (&call.call_id, &call.input);
+    /// Runs a call of one of cielR's own tools. The second value is `run_call`'s.
+    async fn run_own(
+        &self,
+        call: Call,
+        tool: &'static Tool,
+        granted: Granted,
+        place: Place<'_>,
+    ) -> (ToolOutput, Option<Result<(), Failure>>) {
         if !tool.talks_to_user() {
             let Granted {
                 loads_once, unfit, ..
             } = &granted;
             if let Some(unfit) = unfit {
-                return error_output(unfit.clone());
+                return (error_output(unfit.clone()), None);
             }
             let loads_once = *loads_once;
-            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
-            let output = self.run_changing(input, granted, run).await;
+            let Call { call_id, input, .. } = match self.change(call, &granted, place).await {
+                ControlFlow::Break(changed) => return changed,
+                ControlFlow::Continue(call) => call,
+            };
+            let is_write = matches!(input, Input::Write(_));
+            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel);
+            let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
             }
-            return output;
+            return (output, None);
         }
         let mode = self.thread.state.borrow().want.mode;
+        let (id, input) = (&call.call_id, &call.input);
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
@@ -2200,7 +2284,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.id == ToolId::ProposePlan && !output.is_error {
             self.proposed.set(true);
         }
-        output
+        (output, None)
     }
 
     async fn run_mcp(&self, call: &Call, grant: Option<&str>) -> ToolOutput {
@@ -2260,19 +2344,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let cwd = &self.thread.context.cwd;
         let target = lands_in(location, cwd).await?;
-        let changed = self.named_changes(&call.input).await;
         let namespace = call.namespace.as_deref().unwrap_or_default();
         let grant = self.thread.mcp.grant(namespace, &call.name);
         let stops = self.stopped_by(call);
         let mut asked = ToolCall {
             stops: stops.as_deref(),
             target: target.as_ref(),
-            changed: &changed,
             writes: self.thread.state.borrow().writes.last,
             grant: grant.as_deref(),
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
+        let is_full = || self.thread.state.borrow().want.mode == Mode::Full;
+        let changed = match !is_full() && self.sink.has_allowed(&subject) {
+            true => self.named_changes(&call.input).await,
+            false => Vec::new(),
+        };
+        asked.changed = &changed;
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
         let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
@@ -2291,11 +2379,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             review.verdict
         };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
-        let mut permission = tokio::select! {
-            biased;
-            permission = self.sink.permission(&asked, review) => permission,
-            () = self.cancel.cancelled() => Permission::Cancel,
-        };
+        let (mut permission, waited) = with_wait(async {
+            tokio::select! {
+                biased;
+                permission = self.sink.permission(&asked, review) => permission,
+                () = self.cancel.cancelled() => Permission::Cancel,
+            }
+        })
+        .await;
         // Before the cancel below, which may have come together with the answer.
         let (ended, allowed_once) = (
             matches!(permission, Permission::AllowAlways),
@@ -2317,8 +2408,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.uninterrupted(self.sink.delivered()).await;
         }
         let covered = matches!(permission, Permission::Covered);
+        // In mode `full` a call runs wherever its path leads.
+        let anywhere = !waited && is_full();
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
+            && !anywhere
             && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());

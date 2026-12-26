@@ -7,21 +7,21 @@ use std::time::Instant;
 
 use super::bodies::PrefixBody;
 use super::{
-    CHANGED_MEANWHILE, Call, Entry, History, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
-    blocking, lock, named,
+    CHANGED_MEANWHILE, Call, Entry, Failure, History, NAMESPACE, Turn, UNLOGGED_REVIEW,
+    UNREADABLE_LOG, lock, named,
 };
-use crate::approvals::files::{ChangedFiles, Content, FileHash, Pending};
+use crate::approvals::files::{self, ChangedFiles, Content, FileHash, Pending};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
     Verdict, needs_review,
 };
 use crate::engine::Sink;
-use crate::engine::changed::Changes;
+use crate::engine::changed::{Changes, change_state};
 use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
-use crate::session::record::{Acted, Asked, LogItem, Record};
+use crate::session::record::{Acted, Asked, Lines, LogItem, Record};
 use crate::tools::{self, Input, Private};
 
 /// What `Turn::review` made of a call.
@@ -123,10 +123,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 });
             }
             let files = match &command {
-                None => ChangedFiles::default(),
+                None => Ok(ChangedFiles::default()),
                 Some(command) => self.changed_files(command).await,
             };
-            let pending = match self.pending(&call.input, lands).await {
+            let (Ok(files), Ok(pending)) = (files, self.pending(&call.input, lands).await) else {
+                return Reviewed::blocked(UNREADABLE_LOG);
+            };
+            let pending = match pending {
                 Ok(pending) => pending,
                 Err(unfit) => return Reviewed::unasked(Some(unfit)),
             };
@@ -148,12 +151,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approvals::review(&thread.client, model, &input, Patience::default()).await;
             // A process an earlier command left running may have changed them during the review.
             if matches!(verdict, Verdict::Allow { .. }) {
-                let changed = match &command {
-                    Some(command) => self.changed_files(command).await != files,
-                    None => self.pending(&call.input, lands).await.as_ref() != Ok(&pending),
+                let same = match &command {
+                    Some(command) => (self.changed_files(command).await).map(|now| now == files),
+                    None => (self.pending(&call.input, lands).await)
+                        .map(|now| now.as_ref() == Ok(&pending)),
                 };
-                if changed {
-                    verdict = Verdict::block(CHANGED_MEANWHILE);
+                match same {
+                    Ok(true) => {}
+                    Ok(false) => verdict = Verdict::block(CHANGED_MEANWHILE),
+                    Err(_) => verdict = Verdict::block(UNREADABLE_LOG),
                 }
             }
             let mut cited = files.cited(&verdict);
@@ -209,9 +215,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// The files the agent changed without a review, as they are now, for a review of `command`.
-    async fn changed_files(&self, command: &str) -> ChangedFiles {
-        let files = self.read_changed(command, ChangedFiles::read).await;
-        files.unwrap_or_default()
+    async fn changed_files(&self, command: &str) -> Result<ChangedFiles, Failure> {
+        if files::latest(lock(&self.thread.log).history.entries()).is_empty() {
+            return Ok(ChangedFiles::default());
+        }
+        let (command, context) = (command.to_owned(), self.thread.context.clone());
+        let read = move |history: &History| {
+            let changed = (files::latest(history.entries()).into_iter())
+                .map(|changed| changed.clone().try_map(|lines| lines_of(history, &lines)))
+                .collect::<io::Result<Vec<_>>>()?;
+            // The paths of the records have their symlinks followed.
+            let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
+            let private = Private::of(&context);
+            Ok(ChangedFiles::read(&changed, &command, &workspace, &private))
+        };
+        self.thread.read_log(read).await
     }
 
     /// `Pending::read` for the file `input` changes at `target`.
@@ -219,19 +237,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         &self,
         input: &Input,
         target: Option<&Target>,
-    ) -> Result<Option<Pending>, String> {
+    ) -> Result<Result<Option<Pending>, String>, Failure> {
         let Some(Target { path, .. }) = target else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
-        let state = self.change_state(path);
         let (input, path, context) = (input.clone(), path.to_owned(), self.thread.context.clone());
-        let read = blocking(move || {
+        let read = move |history: &History| {
+            let state = change_state(history, &path).cloned();
+            let state = state.map(|state| state.try_map(|lines| lines_of(history, &lines)));
             let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
             let private = Private::of(&context);
+            let state = state.transpose()?;
             Ok(Pending::read(&input, &path, state, &workspace, &private))
-        });
-        read.await.unwrap_or(Ok(None))
+        };
+        self.thread.read_log(read).await
     }
+}
+
+fn lines_of(history: &History, lines: &LogItem) -> io::Result<Lines> {
+    Lines::from_json(&history.read(lines)?)
 }
 
 /// A tool's name as the reviewer reads it: bare for cielR's own.
