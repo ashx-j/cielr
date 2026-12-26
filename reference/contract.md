@@ -578,7 +578,7 @@ A failed request of Ciel carries JSON-RPC error code `-32000` and the data `{"cl
 | `claude_unavailable` | Claude Code is missing, too old, set up to send its requests elsewhere, did not start in time, or exited. `retryable` is always true, also when the user has to change something first. | `session/prompt` |
 | `internal` | Anything else. | any |
 
-**Other clients.** ACP defines `-32000` as "Authentication required", and clients such as Zed then ask the user to sign in. So every client but Ciel gets the code that ACP has for the failure, with the same `data`:
+**Other clients.** ACP defines `-32000` as "Authentication required", and clients such as Zed then ask the user to sign in. So every client but Ciel gets the code that ACP has for the failure. The `data` is the same, with the text of `message` also in `details`, where ACP's SDK for TypeScript puts it, because Toad shows only that:
 
 | Failure | Code | More `data` |
 |---|---|---|
