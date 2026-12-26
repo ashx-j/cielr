@@ -13,8 +13,8 @@ use super::compaction::{image_prompt, log_path};
 use super::mcp::{ciel, connect};
 use super::{
     Accounts, DUE_SIGN_IN, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, broken_answer, call_in,
-    engine, engine_on, engine_with, hold_files, message, new_thread, new_thread_with, prompt,
-    run_on_one_blocking_thread, settings, text_answer, turn,
+    engine, engine_on, engine_with, hold_files, kinds, message, new_thread, new_thread_with,
+    prompt, run_on_one_blocking_thread, settings, text_answer, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
@@ -23,7 +23,7 @@ use crate::engine::{Engine, Event, Listen, Prompt, Settings, Stop, Thread, ToolS
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
-use crate::model::testkit::{FakeServer, Reply, run};
+use crate::model::testkit::{FakeServer, Reply, join2, run};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::tools;
@@ -539,11 +539,13 @@ fn a_refused_prompt_and_its_partial_answer_leave_the_thread() {
 
 #[test]
 fn a_steer_the_model_never_got_after_a_broken_answer_leaves_the_thread() {
-    for (api, in_wait) in [
-        (Api::ChatGpt, false),
-        (Api::ChatGpt, true),
-        (Api::Anthropic, false),
-        (Api::Anthropic, true),
+    for (api, in_wait, stopped) in [
+        (Api::ChatGpt, false, false),
+        (Api::ChatGpt, true, false),
+        (Api::ChatGpt, true, true),
+        (Api::Anthropic, false, false),
+        (Api::Anthropic, true, false),
+        (Api::Anthropic, true, true),
     ] {
         let scratch = Scratch::new();
         run(LIMIT, async {
@@ -551,8 +553,11 @@ fn a_steer_the_model_never_got_after_a_broken_answer_leaves_the_thread() {
                 Api::Anthropic => (Reply::blocks(&[text("Hi.")], "end_turn"), claude("medium")),
                 _ => (text_answer("Hi", "."), settings(None)),
             };
-            let refused = Reply::status(400, &[], "{}");
-            let server = FakeServer::start(vec![broken_answer(api), refused, end]).await;
+            let next = match stopped {
+                true => Reply::Hang,
+                false => Reply::status(400, &[], "{}"),
+            };
+            let server = FakeServer::start(vec![broken_answer(api), next, end]).await;
             let engine = engine_on(&scratch, server.url(), api);
             let thread = new_thread_with(&engine, &scratch, None, settings).await;
             let kept = RefCell::new(Vec::new());
@@ -566,10 +571,18 @@ fn a_steer_the_model_never_got_after_a_broken_answer_leaves_the_thread() {
                 Event::Kept { prompt } => kept.borrow_mut().push(prompt),
                 _ => {}
             });
-            let ended = thread.turn(prompt(1, "greet me"), &sink).await;
-            assert!(ended.result.is_err());
+            let stop = async {
+                while stopped && server.seen().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if stopped {
+                    thread.interrupt();
+                }
+            };
+            let (ended, ()) = join2(thread.turn(prompt(1, "greet me"), &sink), stop).await;
+            assert_eq!(ended.result.ok(), stopped.then_some(Stop::Cancelled));
             assert_eq!(server.seen().len(), 2);
-            assert_eq!(*kept.borrow(), [1], "{api:?}, in the wait: {in_wait}");
+            assert_eq!(*kept.borrow(), [1], "{api:?}, {in_wait}, {stopped}");
             let blobs = log_path(&scratch, thread.id()).with_extension("blobs");
             assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
 
@@ -579,6 +592,32 @@ fn a_steer_the_model_never_got_after_a_broken_answer_leaves_the_thread() {
             assert!(!sent.contains("in French"), "{sent}");
         });
     }
+}
+
+#[test]
+fn a_refusal_after_a_broken_answer_leaves_no_folder_item_alone_in_the_log() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            broken_answer(Api::Anthropic),
+            Reply::blocks(&[text("Half.")], "refusal"),
+            Reply::status(400, &[], "{}"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        let mut steered = false;
+        let sink = Listen::new(|event| {
+            let is_second = matches!(event, Event::Text(_)) && server.seen().len() == 2;
+            if is_second && !mem::replace(&mut steered, true) {
+                assert!(thread.steer(prompt(2, "something else")).is_ok());
+            }
+        });
+        let ended = thread.turn(prompt(1, "a forbidden thing"), &sink).await;
+        assert!(ended.result.is_err());
+        assert_eq!(server.seen().len(), 3);
+        assert_eq!(kinds(&scratch, thread.id()), ["prefix", "turn_end"]);
+    });
 }
 
 #[test]

@@ -1506,6 +1506,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Status::Refused => {
                     // No prompt brought the environment, and a steering prompt that waits needs it.
                     self.drop_pending(|pending| !pending.is_environment()).await;
+                    self.mark_answered(false);
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1571,7 +1572,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             unfinished = if again.is_some() { unfinished + 1 } else { 0 };
             if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
                 // The model had the prompt, so the thread keeps it.
-                self.mark_answered();
+                self.mark_answered(true);
                 let how = match status {
                     Status::Paused => "paused its answer without finishing it",
                     _ => "wrote a tool call that does not fit the tool",
@@ -1848,10 +1849,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// The model began an answer to all of the new input.
-    fn mark_answered(&self) {
+    /// Sets `Pending::answered` of all the new input.
+    fn mark_answered(&self, answered: bool) {
         for pending in &mut *self.pending.borrow_mut() {
-            pending.answered = true;
+            pending.answered = answered;
         }
     }
 
@@ -2107,7 +2108,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
         if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
-            self.mark_answered();
+            self.mark_answered(true);
         }
         let error = match result {
             None => return Ok(Reply::Interrupted),
@@ -2198,7 +2199,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
-                    self.mark_answered();
+                    self.mark_answered(true);
                     return Err(error.into());
                 }
             };
