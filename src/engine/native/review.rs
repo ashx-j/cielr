@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::io;
+use std::path::Path;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
@@ -99,6 +100,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Input::Bash(args) => Some(args.command.clone()),
             other => Some(other.json()),
         };
+        // `pending` holds the file only where the reviewer reads what it would become. What the file
+        // is now counts for a review that a message starts again too, since nobody reads it.
+        let unshown = match (&command, lands) {
+            (None, None) => target.map(|target| &*target.path),
+            _ => None,
+        };
+        let before = self.hash_of(unshown).await;
         loop {
             self.sink.delivered().await;
             let (queued, waiting, rejections) = {
@@ -157,8 +165,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         .map(|now| now.as_ref() == Ok(&pending)),
                 };
                 match same {
-                    Ok(true) => {}
-                    Ok(false) => verdict = Verdict::block(CHANGED_MEANWHILE),
+                    Ok(true) if self.hash_of(unshown).await == before => {}
+                    Ok(_) => verdict = Verdict::block(CHANGED_MEANWHILE),
                     Err(_) => verdict = Verdict::block(UNREADABLE_LOG),
                 }
             }
@@ -203,6 +211,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 unfit: None,
             };
         }
+    }
+
+    async fn hash_of(&self, path: Option<&Path>) -> Option<FileHash> {
+        self.hash(path?).await
     }
 
     /// The command that `call`, a `bash_stop`, stops.
