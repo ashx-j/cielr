@@ -38,6 +38,10 @@ jobs:
           # Ubuntu lets no program make a user namespace, which the sessions need.
           - name: layout
             run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && python3 -B scripts/layout/layout.py check
+          # ACP's own conformance kit, against a fake model. Red only for the rows every agent must pass.
+          - name: ACP kit
+            run: cargo build --features fake-endpoint && python3 -B scripts/acp_kit.py target/debug/cielr
+            uv: true
           - name: release for Linux
             run: cargo build --release --target x86_64-unknown-linux-musl
             binary: cielr
@@ -56,6 +60,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1
           rm zig.tar.xz
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+      - if: matrix.uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.1
+          enable-cache: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

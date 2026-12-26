@@ -257,7 +257,7 @@ impl Case {
             order: arrived(),
             by_user,
             by_other: !by_user,
-            answers: vec![vec!["yes".to_owned()]],
+            answers: vec![vec![crate::tools::user::Given::Chosen("yes".to_owned())]],
         };
         self.asked.extend(answered(&questions, &reply));
         self

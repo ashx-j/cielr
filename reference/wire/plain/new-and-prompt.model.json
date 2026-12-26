@@ -1,0 +1,51 @@
+{
+  "files": {
+    "work/README.md": "# demo\n\nA small command line tool that prints the weather.\n"
+  },
+  "replies": [
+    {
+      "thinking": "I'll read the README first.",
+      "calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "README.md"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        70,
+        40
+      ]
+    },
+    {
+      "text": [
+        "README.md describes a small command line tool ",
+        "that prints the weather."
+      ],
+      "usage": [
+        9690,
+        9600,
+        40,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 0,
+      "has": [
+        "Summarize README.md in one sentence."
+      ]
+    },
+    {
+      "index": 1,
+      "has": [
+        "\"type\":\"function_call_output\"",
+        "prints the weather."
+      ]
+    }
+  ]
+}

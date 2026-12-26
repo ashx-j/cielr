@@ -10,17 +10,24 @@ use super::*;
 use crate::approvals::Owner;
 use crate::limits::TOOL_RESULT_MAX_BYTES;
 use crate::mcp::sdk_server::{is_taken, mcp_tool};
-use crate::mcp::toolbox::{CIEL, Call, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{CIEL, Call, Found, HttpServer, Offers, Toolbox};
 use crate::tools::test_support::Scratch;
 use crate::tools::{self, CancelSignal, ToolOutput};
 
 const FOUND: &str = r#"[{"name":"tool_search","inputSchema":{"type":"object"}},{"name":"preview_open","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]"#;
+
+const CIEL_TOOL: Found = Found {
+    owner: Owner::Ciel,
+    read_only: false,
+    connected: true,
+};
 
 fn http_server(server: &FakeMcp) -> HttpServer {
     HttpServer {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
+        from_ciel: true,
     }
 }
 
@@ -48,6 +55,7 @@ async fn call(toolbox: &Toolbox, name: &str, arguments: &str, dir: &Path) -> Too
         namespace: CIEL,
         name,
         arguments,
+        found: CIEL_TOOL,
         grant: None,
     };
     toolbox.call(&call, dir, &CancelSignal::default()).await
@@ -219,6 +227,7 @@ fn a_call_stopped_after_it_was_sent_ends_at_once_with_an_unknown_outcome() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            found: CIEL_TOOL,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -245,6 +254,7 @@ fn a_call_stopped_before_it_was_sent_is_aborted() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            found: CIEL_TOOL,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -374,6 +384,7 @@ fn a_replaced_servers_session_ends_after_its_last_call() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            found: CIEL_TOOL,
             grant: None,
         };
         let (_, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -437,6 +448,26 @@ fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
         call(&toolbox, "tool_search", "{}", Path::new("")).await;
         assert!(ciel.methods().contains(&"tools/call".to_owned()));
         assert!(!other.methods().contains(&"tools/call".to_owned()));
+
+        toolbox.set_servers(vec![HttpServer {
+            from_ciel: false,
+            ..named("ciel", &other)
+        }]);
+        assert_eq!(owner(CIEL), Some(Owner::UserMcp), "another client sent it");
+        // Nobody was asked about a call that was decided on while Ciel's server was there.
+        let calls = |server: &FakeMcp| {
+            let methods = server.methods();
+            methods
+                .iter()
+                .filter(|method| *method == "tools/call")
+                .count()
+        };
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert_eq!(calls(&other), 0);
+
+        toolbox.set_servers(Vec::new());
+        let left = toolbox.find(CIEL, "tool_search").unwrap();
+        assert_eq!((left.owner, left.connected), (Owner::UserMcp, false));
     });
 }
 

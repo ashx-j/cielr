@@ -86,7 +86,7 @@ Failure mapping, keeping cielR's class as the stable code:
 | `session_busy`, `claude_unavailable` | prompt | class `transport_error` |
 | `internal` | any | class `unknown` |
 
-Ciel has 6 failure classes (`packages/contracts/src/orchestrationV2.ts:1719-1726`). The contract's error data reaches the flavor (`packages/effect-acp/src/errors.ts:264-267`). cielR uses code `-32000` for all of these, which is not the code ACP uses for "authentication required" (`AcpSessionRuntime.ts:1101`), so sign-in state comes from the class alone.
+Ciel has 6 failure classes (`packages/contracts/src/orchestrationV2.ts:1719-1726`). The contract's error data reaches the flavor (`packages/effect-acp/src/errors.ts:264-267`). cielR sends Ciel code `-32000` for all of these. ACP uses that code for "authentication required", so sign-in state comes from the class alone.
 
 ## Background commands
 

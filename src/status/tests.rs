@@ -17,11 +17,11 @@ use crate::tools::test_support::Scratch;
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// A `/v1/models` row of the plan route that is listed.
-fn listed(slug: &str) -> Value {
+pub(crate) fn listed(slug: &str) -> Value {
     json!({"slug": slug, "display_name": format!("Name of {slug}"), "visibility": "list"})
 }
 
-fn models_answer(rows: Vec<Value>) -> Reply {
+pub(crate) fn models_answer(rows: Vec<Value>) -> Reply {
     Reply::status(200, &[], &json!({ "models": rows }).to_string())
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn offline_sources() -> Sources {
 }
 
 /// Sources that read the model list from `server` and reach no sign-in server.
-fn sources(server: &FakeServer) -> Sources {
+pub(crate) fn sources(server: &FakeServer) -> Sources {
     Sources {
         chatgpt_models: server.url().replace("/v1/responses", "/v1/models"),
         ..offline_sources()
@@ -79,7 +79,7 @@ pub(crate) fn sign_in(home: &Path, scopes: &[&str]) {
     Store::new(home).lock().unwrap().write(&file).unwrap();
 }
 
-const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
+pub(crate) const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
 
 /// Refreshes `route` off the test's runtime, which keeps serving the fake server meanwhile.
 async fn refresh_route(home: &Path, route: Route, claude: ClaudeEnv, sources: Sources) -> Value {
@@ -643,17 +643,16 @@ fn a_refresh_ends_at_its_deadline() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
     sign_in(&home, PLAN_USE);
-    let soon = || std::time::Instant::now() + Duration::from_millis(300);
-    let refresh_by = |sources: Sources| {
+    let refresh_within = |sources: Sources| {
         let home = home.clone();
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let result = super::refresh_by(
+            let result = super::refresh_within(
                 &home,
                 Route::ChatGpt,
                 &ClaudeEnv::default(),
                 &sources,
-                soon(),
+                Duration::from_millis(300),
                 true,
             );
             (result, started.elapsed())
@@ -662,7 +661,7 @@ fn a_refresh_ends_at_its_deadline() {
     run(LIMIT, async {
         // A server that never answers.
         let server = FakeServer::start(vec![Reply::Hang]).await;
-        let (result, took) = refresh_by(sources(&server)).await.unwrap();
+        let (result, took) = refresh_within(sources(&server)).await.unwrap();
         let error = result.unwrap_err();
         assert!(error.contains("did not finish within"), "{error}");
         assert!(took < Duration::from_secs(2), "{took:?}");
@@ -670,7 +669,7 @@ fn a_refresh_ends_at_its_deadline() {
         // Another refresh that holds the lock past the deadline.
         let lock = std::fs::File::create(home.join("status").join("chatgpt.lock")).unwrap();
         lock.lock().unwrap();
-        let (result, took) = refresh_by(offline_sources()).await.unwrap();
+        let (result, took) = refresh_within(offline_sources()).await.unwrap();
         let error = result.unwrap_err();
         assert!(error.contains("did not finish within"), "{error}");
         assert!(took < Duration::from_secs(2), "{took:?}");
@@ -699,9 +698,9 @@ fn a_refresh_that_ends_at_its_deadline_saves_a_token_on_its_way() {
         oauth: fake.endpoints(),
         ..offline_sources()
     };
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let within = Duration::from_millis(400);
     let claude = ClaudeEnv::default();
-    let result = super::refresh_by(&home, Route::ChatGpt, &claude, &sources, deadline, true);
+    let result = super::refresh_within(&home, Route::ChatGpt, &claude, &sources, within, true);
     assert!(result.unwrap_err().contains("did not finish within"));
     let file = Store::new(&home).read().unwrap().chatgpt.unwrap();
     let tokens = file.registrations[0].tokens.clone().unwrap();

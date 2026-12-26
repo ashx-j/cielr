@@ -21,8 +21,8 @@ use crate::model::Api;
 use crate::model::catalog;
 use crate::model::responses::{NOT_ELIGIBLE_CODE, USAGE_URL, http_client, iso_8601};
 
-/// The ChatGPT route's state and models, from the store in `home` and `sources`. `sign_in` gets the
-/// one that it asks with.
+/// The ChatGPT route's state and models, from the store in `home` and `sources`. `sign_in` is the
+/// one of a process that serves the route, or gets the one this asks with.
 pub(super) async fn build(
     home: &Path,
     sources: &Sources,
