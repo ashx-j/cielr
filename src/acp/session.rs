@@ -978,9 +978,8 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 };
                 session.update(view, chunk);
             }
-            // The client has shown it.
-            Event::TextLost { .. } => {}
-            Event::AnswerLost { bytes } => view.broke_off.set(view.broke_off.get() || bytes > 0),
+            // The client keeps it, so the next text starts a new paragraph.
+            Event::TextLost { bytes } => view.broke_off.set(view.broke_off.get() || bytes > 0),
             Event::Thinking(delta) => {
                 let chunk = SessionUpdate::AgentThoughtChunk {
                     content: text(delta),

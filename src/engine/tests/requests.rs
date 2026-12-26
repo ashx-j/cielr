@@ -606,7 +606,7 @@ fn a_steer_the_model_never_got_after_a_broken_answer_leaves_the_thread() {
             };
             let sink = Listen::new(|event| match event {
                 Event::Text(_) if !in_wait => steer(),
-                Event::AnswerLost { .. } if in_wait => steer(),
+                Event::TextLost { .. } if in_wait => steer(),
                 Event::Kept { prompt } => kept.borrow_mut().push(prompt),
                 _ => {}
             });

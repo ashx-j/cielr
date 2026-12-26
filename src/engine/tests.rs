@@ -268,7 +268,6 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         Event::Text(text) => Seen::Text((*text).to_owned()),
         Event::Thinking(_)
         | Event::TextLost { .. }
-        | Event::AnswerLost { .. }
         | Event::Todos(_)
         | Event::PlanProposed { .. }
         | Event::Window { .. }
@@ -787,7 +786,7 @@ fn an_answer_that_breaks_off_is_asked_for_again_and_only_the_new_one_counts() {
         let thread = new_thread(&engine, &scratch, None).await;
         let (seen, lost) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let listen = Listen::new(|event| {
-            if let Event::AnswerLost { bytes } = event {
+            if let Event::TextLost { bytes } = event {
                 lost.borrow_mut().push(bytes);
             }
             record(&seen, &event);
@@ -898,7 +897,7 @@ fn a_message_that_comes_after_a_broken_answer_joins_the_next_try() {
         let requests_when_kept = Cell::new(0);
         let listen = Listen::new(|event| {
             match event {
-                Event::AnswerLost { .. } => {
+                Event::TextLost { .. } => {
                     assert!(thread.steer(prompt(2, "in French")).is_ok());
                 }
                 Event::Kept { prompt: 1 } => requests_when_kept.set(server.seen().len()),
@@ -937,7 +936,7 @@ fn an_interrupt_ends_the_wait_after_a_broken_answer_and_the_prompt_is_kept() {
         let seen = RefCell::new(Vec::new());
         let listen = Listen::new(|event| {
             // It comes right before the wait.
-            if let Event::AnswerLost { .. } = event {
+            if let Event::TextLost { .. } = event {
                 thread.interrupt();
             }
             record(&seen, &event);

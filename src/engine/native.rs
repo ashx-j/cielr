@@ -2158,7 +2158,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         {
             if text_bytes.get() > 0 {
                 let bytes = text_bytes.get();
-                self.emit(Event::AnswerLost { bytes });
+                self.emit(Event::TextLost { bytes });
             }
             // On `anthropic` a refusal of the next answer still drops it.
             if self.thread.shared.config.api != Api::Anthropic {

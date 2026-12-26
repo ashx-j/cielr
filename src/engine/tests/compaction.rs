@@ -63,7 +63,6 @@ impl Sink for Recorder<'_> {
             Event::Text(text) => format!("text {text}"),
             Event::Thinking(_)
             | Event::TextLost { .. }
-            | Event::AnswerLost { .. }
             | Event::Todos(_)
             | Event::PlanProposed { .. }
             | Event::Window { .. } => return,
@@ -328,7 +327,7 @@ fn a_compaction_after_a_broken_answer_keeps_what_the_model_got() {
             let thread = new_thread_with(&engine, &scratch, None, settings).await;
             // Compacts past 15,000 tokens, and keeps the last 8,000.
             let sink = Recorder::with(20_000, |event| {
-                if let Event::AnswerLost { .. } = event {
+                if let Event::TextLost { .. } = event {
                     let long = format!("in French {}", "x".repeat(64_000));
                     assert!(thread.steer(prompt(2, &long)).is_ok());
                 }
