@@ -931,7 +931,7 @@ impl<T: Thread + 'static> Session<T> {
         if view.cancelled.get().is_some() || !client.forms {
             return None;
         }
-        let form = questions::request(&self.id, call_id, questions);
+        let form = questions::request(&self.id, call_id, questions, client.ciel);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
         questions::answers(&answer, questions, client.ciel).filter(|_| !view.too_late(&answer))
     }

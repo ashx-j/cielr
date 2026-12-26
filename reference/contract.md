@@ -180,6 +180,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 - Every failed request has the code `-32000` ("ACP: errors").
 - A proposed plan comes as `plan_update` although the client does not advertise `plan` ("ACP: plans and todos").
+- A question with choices that allows free text has one field and the form's mark `cognition.ai/allowOther` ("ACP: questions").
 - An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
@@ -430,6 +431,7 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 
 - When any question allows free text, cielR puts `"_meta": {"cognition.ai/allowOther": true}` on the `elicitation/create` params. Ciel reads it there and then allows the user's own text on every single-choice field of that form (`adapter.ts:7855-7857`, `elicitationForm.ts:235, 256-261`). Because the flag is form-wide, cielR accepts typed text as the answer to any single-choice question.
 - Choice fields, single and several answers, are listed in `required`. Free-text fields are not, because a required field with a blank answer makes Ciel answer the whole form `cancel` (`elicitationForm.ts:240-243, 265`, `adapter.ts:7866-7870`). Ciel still lets a several-answers field be answered with none.
+- For another client than Ciel, a question that has choices and allows free text gets a second, optional field `q1_other` to `q4_other`, `{"type": "string", "title": "<header> (other)", "description": "<text>"}`, and its choice field is not in `required`. Text in that field replaces the choice, and is one more answer where the question takes several. The form has no `cognition.ai/allowOther`.
 
 The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, `. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
 

@@ -4367,6 +4367,7 @@ impl Acp {
 #[test]
 fn replay_question() {
     replay("question");
+    replay("plain/question");
 }
 
 #[test]

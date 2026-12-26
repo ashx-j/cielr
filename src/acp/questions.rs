@@ -13,11 +13,13 @@ use super::peer::Received;
 use crate::tools::user::{self, Question, Reply};
 
 /// The `elicitation/create` that asks `questions` of tool call `call_id`: one field per
-/// question, `q1` to `q4`.
+/// question, `q1` to `q4`. For every client but Ciel a question with choices that also takes typed
+/// text has a second field for it.
 pub fn request<'a>(
     session_id: &'a str,
     call_id: &'a str,
     questions: &[Question],
+    ciel: bool,
 ) -> ElicitationRequest<'a> {
     let mut properties = BTreeMap::new();
     let mut required = Vec::new();
@@ -49,8 +51,17 @@ pub fn request<'a>(
                 items: Choices { any_of: choices() },
             },
         };
+        let typed = !ciel && question.allow_other && !question.options.is_empty();
+        if typed {
+            let field = FormField::String {
+                title: format!("{} (other)", question.header),
+                description: "An answer of your own, if no choice fits.".to_owned(),
+                one_of: None,
+            };
+            properties.insert(typed_name(index), field);
+        }
         // A required field left blank makes Ciel cancel the whole form.
-        if !question.options.is_empty() {
+        if !question.options.is_empty() && !typed {
             required.push(name.clone());
         }
         properties.insert(name, field);
@@ -69,7 +80,7 @@ pub fn request<'a>(
             properties,
             required,
         },
-        meta: (user::takes_typed(questions)).then_some(FormMeta { allow_other: true }),
+        meta: (ciel && user::takes_typed(questions)).then_some(FormMeta { allow_other: true }),
     }
 }
 
@@ -82,14 +93,22 @@ pub fn answers(answer: &Received, questions: &[Question], ciel: bool) -> Option<
     let ElicitationResponse::Accept { content, meta } = response else {
         return None;
     };
-    let answers = (0..questions.len())
-        .map(|index| {
+    let answers = (questions.iter().enumerate())
+        .map(|(index, question)| {
             let mut values = match content.get(&field_name(index)) {
                 Some(Answer::One(text)) => vec![text.trim().to_owned()],
                 Some(Answer::Several(values)) => values.clone(),
                 Some(Answer::Unreadable(_)) | None => Vec::new(),
             };
             values.retain(|value| !value.trim().is_empty());
+            if let Some(Answer::One(typed)) = content.get(&typed_name(index))
+                && !typed.trim().is_empty()
+            {
+                if !question.multi_select {
+                    values.clear();
+                }
+                values.push(typed.trim().to_owned());
+            }
             values
         })
         .collect();
@@ -102,4 +121,9 @@ pub fn answers(answer: &Received, questions: &[Question], ciel: bool) -> Option<
 
 fn field_name(index: usize) -> String {
     format!("q{}", index + 1)
+}
+
+/// The field for typed text next to the choices of `field_name`.
+fn typed_name(index: usize) -> String {
+    format!("q{}_other", index + 1)
 }
