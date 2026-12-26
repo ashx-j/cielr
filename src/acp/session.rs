@@ -263,6 +263,17 @@ pub struct Activation<T> {
     pub models: Models,
 }
 
+/// Makes `models` offer the model of `thread`, whose level that model may not offer any more.
+fn fit(models: &mut Models, thread: &impl Thread) {
+    let settings = thread.settings();
+    models.include(&settings.model);
+    if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
+        && model.efforts.is_some()
+    {
+        thread.set_effort(models::kept_effort(model, effort));
+    }
+}
+
 impl<T: Thread + 'static> Session<T> {
     pub fn new(activation: Activation<T>) -> Session<T> {
         let Activation {
@@ -272,13 +283,7 @@ impl<T: Thread + 'static> Session<T> {
             mut models,
         } = activation;
         let settings = thread.settings();
-        models.include(&settings.model);
-        // The model may not offer the level the thread's log holds any more.
-        if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
-            && model.efforts.is_some()
-        {
-            thread.set_effort(models::kept_effort(model, effort));
-        }
+        fit(&mut models, &thread);
         Session {
             peer,
             id: thread.id().to_owned(),
@@ -300,6 +305,17 @@ impl<T: Thread + 'static> Session<T> {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Offers `models` from now on, and tells the client when that changes the options.
+    pub fn offer(&self, mut models: Models) {
+        let before = self.config_options();
+        fit(&mut models, &self.thread);
+        *self.models.borrow_mut() = models;
+        let config_options = self.config_options();
+        if config_options != before {
+            self.send(SessionUpdate::ConfigOptionUpdate { config_options }, None);
+        }
     }
 
     /// Drops every `allow_always`, for a `session/resume` of the open session.

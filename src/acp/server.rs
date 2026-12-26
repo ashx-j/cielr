@@ -42,7 +42,7 @@ use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
-use crate::status::Route;
+use crate::status::{Route, Sources};
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
@@ -290,36 +290,68 @@ impl<E: Engine + 'static> Agent<E> {
         cwd: PathBuf,
         servers: Vec<HttpServer>,
     ) {
-        let read_route = self.route_reader(cwd.clone());
-        let plan = move || {
-            let (models, catalog, registration) = read_route();
-            let thread = models.default_model().map(|model| NewThread {
-                id: new_id(),
-                cwd: cwd.to_string_lossy().into_owned(),
-                registration,
-                settings: Settings {
-                    model: model.id.clone(),
-                    effort: models::first_effort(model).map(str::to_owned),
-                    tools: ToolSet::All,
-                    mode: Mode::default(),
-                },
-            });
-            (thread, (models, catalog))
-        };
-        let failure = match self.engine.create_planned(plan).await {
-            Ok((Some(thread), (models, catalog))) => {
-                thread.set_mcp_servers(servers);
-                let session = self.open(thread, models, catalog);
-                *self.unprompted.borrow_mut() = Some(session.id().to_owned());
-                return self.answer_new(request, &session);
+        let plan = || {
+            let (read_route, cwd) = (self.route_reader(cwd.clone()), cwd.clone());
+            move || {
+                let route = read_route();
+                let thread = route.models.default_model().map(|model| NewThread {
+                    id: new_id(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    registration: route.registration.clone(),
+                    settings: Settings {
+                        model: model.id.clone(),
+                        effort: models::first_effort(model).map(str::to_owned),
+                        tools: ToolSet::All,
+                        mode: Mode::default(),
+                    },
+                });
+                (thread, route)
             }
-            Ok((None, _)) => Failure::internal(format!(
-                "cielR knows no models of route {route} yet; run `{NAME} status --json --route {route} --refresh`.",
-                route = self.route.id()
-            )),
-            Err(failure) => failure,
         };
-        (self.peer).fail(Some(request), RpcError::Failed(error_data(&failure)));
+        let created = async {
+            if let (Some(thread), route) = self.engine.create_planned(plan()).await? {
+                return Ok((thread, route));
+            }
+            // Without a model there is no thread, so the list is worth a wait.
+            self.fetch_models().await?;
+            match self.engine.create_planned(plan()).await? {
+                (Some(thread), route) => Ok((thread, route)),
+                (None, _) => Err(Failure::internal("cielR lost the route's list of models.")),
+            }
+        };
+        match created.await {
+            Ok((thread, route)) => {
+                thread.set_mcp_servers(servers);
+                let session = self.open(thread, route);
+                *self.unprompted.borrow_mut() = Some(session.id().to_owned());
+                self.answer_new(request, &session);
+            }
+            Err(failure) => {
+                (self.peer).fail(Some(request), RpcError::Failed(error_data(&failure)));
+            }
+        }
+    }
+
+    async fn fetch_models(&self) -> Result<Models, Failure> {
+        let sources = Sources::default();
+        Models::fetch(&self.home, self.route, &sources, self.sign_in.as_ref()).await
+    }
+
+    /// Asks for the route's models again, and shows them to every client but Ciel, which reads them
+    /// from `cielr status`.
+    fn renew_models(self: &Rc<Self>) {
+        let agent = self.clone();
+        spawn(async move {
+            // The threads keep the list they have when the provider gives none.
+            let Ok(models) = agent.fetch_models().await else {
+                return;
+            };
+            if !agent.peer.client.get().ciel {
+                for session in agent.sessions.borrow().values() {
+                    session.offer(models.clone());
+                }
+            }
+        });
     }
 
     /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
@@ -328,12 +360,12 @@ impl<E: Engine + 'static> Agent<E> {
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let from_ciel = self.peer.client.get().ciel;
         let replaced = self.unprompted.borrow().clone().filter(|_| from_ciel);
-        let (models, catalog, registration) = blocking(self.route_reader(fork.cwd.clone())).await;
+        let route = blocking(self.route_reader(fork.cwd.clone())).await;
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration,
-            settings: fallback_settings(&models),
+            registration: route.registration.clone(),
+            settings: fallback_settings(&route.models),
         };
         let source = &fork.session_id.0;
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
@@ -343,7 +375,7 @@ impl<E: Engine + 'static> Agent<E> {
                     self.drop_unprompted(id).await;
                 }
                 thread.set_mcp_servers(http_servers(fork.mcp_servers, from_ciel));
-                let session = self.open(thread, models, catalog);
+                let session = self.open(thread, route);
                 self.answer_new(request, &session);
             }
             Err(failure) => self.fail_source(request, source, &failure),
@@ -404,7 +436,7 @@ impl<E: Engine + 'static> Agent<E> {
             return session.send_commands();
         }
         // The cwd is the thread's own, from its log, so the catalog is read once it is known.
-        let models = {
+        let (models, models_due) = {
             let (home, route) = (self.home.clone(), self.route);
             blocking(move || Models::read(&home, route)).await
         };
@@ -414,7 +446,15 @@ impl<E: Engine + 'static> Agent<E> {
                 let cwd = thread.cwd().to_owned();
                 let homes = self.homes.clone();
                 let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
-                let session = self.open(thread, models, Arc::new(catalog));
+                let session = self.open(
+                    thread,
+                    RouteRead {
+                        models,
+                        models_due,
+                        catalog: Arc::new(catalog),
+                        registration: None,
+                    },
+                );
                 let config_options = session.config_options();
                 self.peer
                     .answer(request, ConfigOptionsResponse { config_options });
@@ -442,37 +482,46 @@ impl<E: Engine + 'static> Agent<E> {
     /// Reads the route's models, and the catalog and the registration of a new thread in `cwd`. It
     /// blocks. A thread made while the route is signed out has no registration and fails its prompts
     /// with class `auth`.
-    fn route_reader(
-        &self,
-        cwd: PathBuf,
-    ) -> impl FnOnce() -> (Models, Arc<Catalog>, Option<String>) + Send + 'static + use<E> {
+    fn route_reader(&self, cwd: PathBuf) -> impl FnOnce() -> RouteRead + Send + 'static + use<E> {
         let (home, homes, route) = (self.home.clone(), self.homes.clone(), self.route);
         let sign_in = self.sign_in.clone();
         move || {
-            let catalog = Catalog::read(&cwd, &homes);
-            let registration = sign_in.and_then(|sign_in| sign_in.current());
-            (Models::read(&home, route), Arc::new(catalog), registration)
+            let (models, models_due) = Models::read(&home, route);
+            RouteRead {
+                models,
+                models_due,
+                catalog: Arc::new(Catalog::read(&cwd, &homes)),
+                registration: sign_in.and_then(|sign_in| sign_in.current()),
+            }
         }
     }
 
-    fn open(
-        &self,
-        thread: E::Thread,
-        models: Models,
-        catalog: Arc<Catalog>,
-    ) -> Rc<Session<E::Thread>> {
+    fn open(self: &Rc<Self>, thread: E::Thread, route: RouteRead) -> Rc<Session<E::Thread>> {
         let session = Rc::new(Session::new(Activation {
             peer: self.peer.clone(),
             thread,
-            catalog,
-            models,
+            catalog: route.catalog,
+            models: route.models,
         }));
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
         spawn(session.clone().wake_turns());
+        if route.models_due {
+            self.renew_models();
+        }
         session
     }
+}
+
+/// What an activation reads before it opens a thread.
+struct RouteRead {
+    models: Models,
+    /// The list of models is old, or empty.
+    models_due: bool,
+    catalog: Arc<Catalog>,
+    /// The registration of a new thread.
+    registration: Option<String>,
 }
 
 /// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.

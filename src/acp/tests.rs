@@ -2442,6 +2442,69 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
 }
 
 #[test]
+fn a_new_session_without_models_names_the_sign_in_or_the_reason() {
+    let scratch = Scratch::new();
+    fs::remove_file(scratch.dir.join("home/status/chatgpt.json")).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        // The provider's list has no address in a test, so it cannot be read.
+        let unread = acp.new_session_answer(&scratch).await;
+        assert_eq!(unread["error"]["data"]["class"], "internal", "{unread}");
+        fs::remove_file(scratch.dir.join("home/auth.json")).unwrap();
+        let signed_out = acp.new_session_answer(&scratch).await;
+        let data = &signed_out["error"]["data"];
+        assert_eq!(data["class"], "auth", "{signed_out}");
+        assert!(
+            data["message"]
+                .as_str()
+                .unwrap()
+                .contains("cielr login chatgpt"),
+            "{signed_out}"
+        );
+        acp.end().await;
+    });
+}
+
+#[test]
+fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
+    run(LIMIT, async {
+        for client in ["zed", "t3-code"] {
+            let scratch = Scratch::new();
+            let mut cache = status_cache();
+            cache["version"] = json!("0.0.0");
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            // Another refresh runs, whose list cielR takes.
+            let lock = fs::File::create(scratch.dir.join("home/status/chatgpt.lock")).unwrap();
+            lock.lock().unwrap();
+            let server = FakeServer::start(vec![]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = client;
+            acp.new_session(&scratch).await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            cache["version"] = json!(crate::identity::VERSION);
+            cache["builtAtMs"] = json!(now.as_millis() as u64 + 1000);
+            cache["models"][1]["label"] = json!("GPT-6 Luna 2");
+            // cielR waits for the lock from here on.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            drop(lock);
+            if client == "zed" {
+                let update = acp.next().await["params"]["update"].take();
+                assert_eq!(update["sessionUpdate"], "config_option_update", "{update}");
+                assert_eq!(
+                    update["configOptions"][0]["options"][1]["name"],
+                    "GPT-6 Luna 2"
+                );
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            acp.end().await;
+        }
+    });
+}
+
+#[test]
 fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
     let scratch = Scratch::new();
     let mut cache = status_cache();

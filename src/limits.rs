@@ -243,6 +243,13 @@ pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 /// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
 pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
 
+/// The same in a process that serves a native route. A `session/new` without a list of models waits
+/// for it.
+pub const MODELS_REFRESH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A native route's list of models older than this is asked for again when a thread opens.
+pub const MODELS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
 

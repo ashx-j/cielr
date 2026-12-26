@@ -152,7 +152,7 @@ pub struct ConfigOptionsResponse {
 
 /// One option of "ACP: config options", in activation answers, `session/set_config_option`
 /// answers and `config_option_update`.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
@@ -168,7 +168,7 @@ pub struct ConfigOption {
 }
 
 /// The category of the 3 options every route has.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigCategory {
@@ -178,7 +178,7 @@ pub enum ConfigCategory {
 }
 
 /// Every option is a select.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigKind {
@@ -186,7 +186,7 @@ pub enum ConfigKind {
 }
 
 /// One choice of a select option.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct ConfigValue {
     pub value: String,

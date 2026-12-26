@@ -68,7 +68,7 @@ Every command except `--version`, `login` and `logout` takes `--route <id>`.
 | `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. On the Claude route it is Claude Code's own, `claude auth login`. On a key route it asks for the key without showing it, or reads it from stdin when that is no terminal, and saves it unless the provider refuses it. A restricted OpenAI key needs the permission `api.model.read`. Without it the key is saved, but the route has no model list, so `acp` starts no thread. A key as an argument is a usage error. |
 | `cielr logout <route>` | Deletes the route's saved key. On the ChatGPT route it is `cielr login chatgpt --sign-out`. On the Claude route it is `claude auth logout`, which signs out every program on the machine that uses this Claude Code. |
 
-**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
+**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. On the other routes a `cielr acp` process refreshes it when a thread opens and the list of models is missing, older than 1 day, or from another cielR version ("ACP: config options"). Nothing else.
 
 Status document:
 
@@ -177,12 +177,19 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 - Every failed request has the code `-32000` ("ACP: errors").
+- A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`.
 
 ## ACP: config options
 
 `session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.
 
-A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
+A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, which is a list of models that changed, and only to other clients than Ciel.
+
+The models come from the route's status cache. On the routes other than `claude`, which has a list of its own:
+
+- A list that another cielR version saved in the same format is used, although `status` reports `uninitialized` for it.
+- When that list is from another version or older than 1 day, cielR refreshes it in the background. The open threads offer the new list as soon as it is there.
+- `session/new` without any list waits for a refresh, at most 10 s. When the route is signed out, it fails with class `auth`. When the provider gives no list for another reason, it fails with class `internal`.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
@@ -465,7 +472,7 @@ A failed request of Ciel carries JSON-RPC error code `-32000` and the data `{"cl
 | `session_missing` | cielR has no readable thread for the id, the thread belongs to another route, or the turn to fork from is gone. | `session/resume`, `session/fork` |
 | `session_busy` | Another cielR process holds the thread. cielR waited 3 s first. | `session/prompt` |
 | `usage_limit` | The plan's limit, or the credit or spend limit of a key, is reached. `resetAt` only when the provider gave one. | `session/prompt` |
-| `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt` |
+| `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt`, `session/new` |
 | `rate_limit`, `overloaded` | The provider refused after cielR's own retries. | `session/prompt` |
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
 | `claude_unavailable` | Claude Code is missing, too old, or exited and could not be restarted. | `session/prompt` |
