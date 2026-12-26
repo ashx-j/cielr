@@ -25,10 +25,11 @@ use tokio::time::timeout;
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
 use super::config::{self, Entry, Target};
 use super::toolbox::{Call, Offers, valid_name};
-use super::{blocking, sdk_server, warn};
+use super::{sdk_server, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
 use crate::prompt::repeats::hash;
+use crate::tasks::blocking;
 use crate::tools::user::{Choice, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 

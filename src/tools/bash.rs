@@ -28,6 +28,7 @@ use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, push_tail};
 use super::saved::output_path;
 use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
+use crate::engine::on_heap;
 use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT};
 use crate::proc;
 
@@ -67,7 +68,8 @@ pub async fn run(
     let timeout = time_limit(&args)?;
     if args.background == Some(true) {
         let commands = &ctx.commands;
-        return commands.start(&args.command, timeout, call_id, ctx).await;
+        // Not a part of the code that every other command runs.
+        return on_heap(commands.start(&args.command, timeout, call_id, ctx)).await;
     }
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);
