@@ -1,0 +1,30 @@
+name: climb layout
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: write, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          set -o pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          (sudo apt-get update -q && sudo apt-get install -yq valgrind) >/dev/null
+          curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
+          curl -fsSL --retry 5 -o zig.tar.xz https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          export ZIG="$RUNNER_TEMP/zig/zig"; mkdir -p out; root=$PWD; git init -q "$RUNNER_TEMP/src"; cd "$RUNNER_TEMP/src"
+          git fetch -q --depth 1 https://github.com/ashx-j/cielr "@BINARIES@" && git checkout -q FETCH_HEAD && rustup toolchain install >/dev/null 2>&1
+          code=0; python3 -B scripts/layout/layout.py record 2>&1 | tail -200 | tee "$root/out/record.txt" || code=1
+          cp scripts/layout/order.txt "$root/out/"
+          cargo build --release --target x86_64-unknown-linux-musl 2>&1 | tail -5; cp target/x86_64-unknown-linux-musl/release/cielr "$root/out/"
+          exit $code
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: cielr, path: out, retention-days: 7 }
+      - if: always()
+        run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"
