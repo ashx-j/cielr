@@ -1592,7 +1592,9 @@ fn the_list_pages_through_the_threads_with_a_message_by_the_end_of_their_last_tu
         let log = Paths::new(&home, "old").unwrap().log();
         let log = File::options().write(true).open(log).unwrap();
         log.set_modified(before_1970).unwrap();
-        made("empty", "/other", "chatgpt", None, vec![]);
+        // A long system prompt, and a first turn that kept no message.
+        let prefix = Record::Prefix(raw(json!({"systemPrompt": "x".repeat(300_000)})));
+        made("empty", "/other", "chatgpt", None, vec![prefix]);
         let sent = vec![user("sent"), asked("Hi.")];
         made("claude", "/other", "claude", Some(LAST), sent);
         // To open a thread does not move it.
