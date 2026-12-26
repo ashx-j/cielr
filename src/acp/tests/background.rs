@@ -523,6 +523,8 @@ fn a_close_and_a_prompt_right_before_the_end_of_stdin_are_answered_and_the_comma
             let replies = vec![
                 calls_reply(0, json!([background(&sleep)])),
                 text_reply("It runs."),
+                // cielR may ask for the second prompt before it sees the end of stdin.
+                Reply::Hang,
             ];
             let (_server, mut acp, session) = session(&scratch, &[], replies).await;
             acp.prompt(3, &session, "Start it.").await;
