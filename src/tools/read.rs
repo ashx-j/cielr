@@ -188,6 +188,7 @@ fn read_text(
     }
 
     let end = start + shown - 1;
+    // First, because it checks 16 bytes at a time, not 1, and copies nothing.
     let mut text = String::from_utf8(shown_text)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     if end < total {
@@ -342,6 +343,17 @@ mod tests {
                 text(&out),
                 "Offset 3001 is beyond end of file (3000 lines total)"
             );
+        });
+    }
+
+    #[test]
+    fn read_shows_a_replacement_character_for_bytes_that_are_no_text() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            write_file(&scratch.path("a.txt"), b"a\xffb\n\xe6\x97 \xc3\xa9\n");
+            let out = call("read", json!({"path": "a.txt"}), &scratch.context()).await;
+            assert!(!out.is_error);
+            assert_eq!(text(&out), "a\u{fffd}b\n\u{fffd} \u{e9}");
         });
     }
 
