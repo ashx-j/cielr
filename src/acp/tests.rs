@@ -3111,6 +3111,30 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
 }
 
 #[test]
+fn a_fork_of_another_client_drops_no_session() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Still here."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(3, &src, "Hello.").await;
+        let empty = acp.new_session(&scratch).await;
+        acp.send(
+            &[json!({"jsonrpc": "2.0", "id": 4, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}})],
+        )
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 4).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(5, &empty, "And you?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_fork_after_the_newest_session_had_a_prompt_drops_none() {
     let scratch = Scratch::new();
     run(LIMIT, async {

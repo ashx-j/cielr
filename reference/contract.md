@@ -175,6 +175,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 **What only Ciel gets.** cielR knows Ciel by `clientInfo.name`, which is `t3-code`. The name decides these things and nothing else. A new entry needs the owner's approval.
 
 - The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
+- A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 
 ## ACP: config options
 

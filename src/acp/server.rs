@@ -327,9 +327,10 @@ impl<E: Engine + 'static> Agent<E> {
 
     /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
     /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
+    /// Another client's newest session is a chat of its own, which stays.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let from_ciel = self.peer.client.get().ciel;
-        let replaced = self.unprompted.borrow().clone();
+        let replaced = self.unprompted.borrow().clone().filter(|_| from_ciel);
         let (models, catalog, registration) = blocking(self.route_reader(fork.cwd.clone())).await;
         let thread = NewThread {
             id: new_id(),
