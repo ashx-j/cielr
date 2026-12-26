@@ -246,7 +246,11 @@ def win_mem(p):
 
 # The head of a chunk of src/heap.rs at a81e363, as rustc lays it out: 256 slabs of (free bits, used, next, previous), the first page of
 # each page's slab, the free pages, the kept pages, the next chunk and the number of free pages.
-SLABS, SLAB_OF, FREE, KEPT, COUNT, HEAD = 0, 14336, 14592, 14624, 14664, 4
+HEAD, LAYOUTS = 4, [(0, 14336, 14592, 14624, 14664), (344, 80, 16, 48, 8)]  # SLABS, SLAB_OF, FREE, KEPT, COUNT, the 2nd since `Chunk` is repr(C)
+def layout_of(d):
+    """Where the fields of a chunk's head are. In the wrong layout the count of free pages does not fit, or all is zero."""
+    count = lambda l: struct.unpack_from("Q", d, l[4])[0]
+    return max((l for l in LAYOUTS if bits(d, l[2]).bit_count() == count(l)), key=lambda l: (count(l), any(d[l[1]:l[1] + 256])), default=LAYOUTS[0])
 CLASSES = [(16, 1), (32, 1), (48, 1), (64, 1), (80, 1), (96, 1), (112, 1), (128, 1), (160, 1), (192, 1), (224, 1), (256, 1), (320, 1), (384, 1), (448, 1), (512, 1), (640, 1), (768, 1), (896, 2), (1024, 1), (1280, 1), (1536, 3), (2048, 1), (2560, 5), (3072, 3), (3584, 7)]
 BY_COUNT = {pages * 4096 // size: (size, pages) for size, pages in CLASSES}
 def bits(data, at): return int.from_bytes(data[at:at + 32], "little")
@@ -261,7 +265,9 @@ def heap_of(pid):
     out = collections.Counter(chunks=len(chunks)); used = room = slab_pages = runs = 0
     with open(f"/proc/{pid}/mem", "rb", 0) as f, open(f"/proc/{pid}/pagemap", "rb", 0) as g:
         for c in chunks:
-            f.seek(c); d = f.read(HEAD * 4096); free, kept = bits(d, FREE), bits(d, KEPT); g.seek(c // 4096 * 8); pages = struct.unpack("256Q", g.read(2048))
+            g.seek(c // 4096 * 8); pages = struct.unpack("256Q", g.read(2048))
+            # A read of a page that the heap never touched would map it, and the next look would count it.
+            d = b"".join(f.read(4096) if pages[p] >> 62 and f.seek(c + p * 4096) else bytes(4096) for p in range(HEAD)); SLABS, SLAB_OF, FREE, KEPT, COUNT = layout_of(d); free, kept = bits(d, FREE), bits(d, KEPT)
             here = sum(p >> 63 for p in pages); out["held"] += here; out["head"] += sum(p >> 63 for p in pages[:HEAD]); out["kept"] += kept.bit_count()
             if free.bit_count() != struct.unpack_from("Q", d, COUNT)[0]: raise SystemExit("the layout of the heap's chunks changed")
             page = HEAD
