@@ -1,7 +1,7 @@
-//! Opens what a check looked at. A path can lead elsewhere a moment after its check, so nothing here
-//! follows a link in a resolved path (`private::real`). Linux refuses one while it opens the path
-//! (`openat2`), and Windows names the path of the open folder. What a folder holds is reached
-//! through the open folder. So a file is made or changed only where the check said.
+//! Opens what a check looked at, and follows no link in a resolved path (`private::real`). Linux
+//! refuses one while it opens the path (`openat2`), and Windows names the path of the open folder.
+//! What a folder holds is reached through the open folder. So a file is made or changed only where
+//! the check said.
 //!
 //! Where neither works, as in a container without `openat2` and `/proc`, the check of the path is all
 //! there is.
@@ -85,7 +85,7 @@ pub fn change(real: &Path) -> io::Result<File> {
 
 /// Makes the folders that `path` leads through on its way to the resolved path `real`, as in
 /// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one outside of the folder that
-/// `real` is in, since a link may have led there.
+/// `real` is in.
 pub fn make_way(path: &Path, real: &Path) -> io::Result<()> {
     let around = real.ancestors().skip(1).find(|folder| folder.is_dir());
     for folder in missing_folders(path)?.into_iter().rev() {
@@ -246,7 +246,7 @@ mod os {
     }
 
     impl Folder {
-        /// The folder at the resolved path `real`. Fails when a link stands there meanwhile.
+        /// The folder at the resolved path `real`. Fails when a link stands there.
         pub fn at(real: &Path, purpose: Purpose) -> io::Result<Folder> {
             let flags = purpose.flags();
             let opened = without_links(real, flags)
@@ -481,7 +481,7 @@ mod os {
     }
 
     impl Folder {
-        /// The folder at the resolved path `real`. Fails when a link stands there meanwhile.
+        /// The folder at the resolved path `real`. Fails when a link stands there.
         pub fn at(real: &Path, purpose: Purpose) -> io::Result<Folder> {
             let folder = OpenOptions::new()
                 .access_mode(purpose.access())

@@ -30,8 +30,8 @@ const JJ: &str = ".jj";
 /// A walk of a folder that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
 /// keeps dotfiles, and visits entries sorted by name, a folder before what it holds. As in ripgrep,
 /// `.gitignore` applies only inside a git repository, so a `~/.gitignore` of a dotfiles setup does
-/// not hide other folders. It follows no symlink but the folder itself, also none that takes the place
-/// of a folder during the walk, and leaves out the private paths and what cannot be read.
+/// not hide other folders. It follows no symlink but the folder itself, and leaves out the private
+/// paths and what cannot be read.
 pub struct Walk {
     private: Private,
     /// Globs that decide before any ignore rule.

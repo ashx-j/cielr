@@ -99,7 +99,6 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
     if !found.is_file() {
         return Err(unread());
     }
-    // Looks where the open file is, since a command may put a link there at any time.
     let Ok((real, Ok(mut file))) = private.open(path, "") else {
         return Err(unread());
     };

@@ -97,8 +97,7 @@ impl Private {
     }
 
     /// Where `path` leads. Fails when that is a private path or lies inside one, or nowhere.
-    /// `shown` is the path as the model wrote it. A link can lead elsewhere right afterwards, so
-    /// open the result only with `open`'s functions.
+    /// `shown` is the path as the model wrote it. Open the result only with `open`'s functions.
     pub fn check(&self, path: &Path, shown: &str) -> Result<PathBuf, String> {
         let real = real(path).ok_or(UNREACHABLE)?;
         self.permit(&real, shown)?;
