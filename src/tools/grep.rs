@@ -15,6 +15,7 @@
 //! stops the search within one read of the file.
 
 use std::borrow::Cow;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
@@ -25,6 +26,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
 use memchr::{memchr, memchr_iter, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
+use regex_syntax::ast::{Ast, ClassPerl, ClassPerlKind, parse::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -99,7 +101,8 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     let mut found = Found::default();
     let mut buffer = vec![0; READ_BYTES];
     if metadata.is_file() {
-        let shown = root.file_name().unwrap_or_default().to_string_lossy();
+        let name = root.file_name().unwrap_or_default();
+        let shown = || name.to_string_lossy().into_owned();
         search.file(root, &shown, &mut buffer, &mut found, cancel)?;
     } else if is_dir {
         for entry in Walk::all(root, private, globs) {
@@ -109,7 +112,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
             if !entry.kind.is_file() {
                 continue;
             }
-            let shown = relative(root, &entry.path);
+            let shown = || relative(root, &entry.path);
             search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
@@ -202,7 +205,7 @@ impl Search {
     fn file(
         &self,
         path: &Path,
-        shown: &str,
+        shown: &dyn Fn() -> String,
         buffer: &mut Vec<u8>,
         found: &mut Found,
         cancel: &CancelSignal,
@@ -213,14 +216,19 @@ impl Search {
         let mut pieces = Pieces::new(file, buffer, cancel);
         let mut matches = Matches::new(self, shown, found);
         while let Some(piece) = pieces.next()? {
-            let nul = memchr(0, piece);
-            let text = &piece[..nul.map_or(piece.len(), |nul| line_start(piece, nul))];
+            matches.number = piece.lines_before;
+            let nul = memchr(0, &piece.text[piece.checked..]).map(|nul| piece.checked + nul);
+            let end = nul.map_or(piece.text.len(), |nul| line_start(piece.text, nul));
+            let text = &piece.text[..end];
             let (mut at, mut block) = (0, Block::default());
             while at < text.len() {
                 let hit = match matches.at_limit() {
                     true => text.len(),
                     false => self.pattern.next_line(text, at, &mut block),
                 };
+                if hit == text.len() && self.context == 0 {
+                    break;
+                }
                 let context = context_start(text, at, hit, self.context);
                 while at <= hit && at < text.len() {
                     if at < context && matches.waiting.is_empty() {
@@ -250,7 +258,7 @@ impl Search {
 struct Matches<'a> {
     search: &'a Search,
     /// The file's path as the output shows it.
-    shown: &'a str,
+    shown: LazyCell<String, &'a dyn Fn() -> String>,
     found: &'a mut Found,
     /// The bytes `found` held before this file, to go back to when the file turns out binary.
     kept: usize,
@@ -268,10 +276,10 @@ struct Matches<'a> {
 }
 
 impl<'a> Matches<'a> {
-    fn new(search: &'a Search, shown: &'a str, found: &'a mut Found) -> Self {
+    fn new(search: &'a Search, shown: &'a dyn Fn() -> String, found: &'a mut Found) -> Self {
         Matches {
             search,
-            shown,
+            shown: LazyCell::new(shown),
             kept: found.text.len(),
             found,
             matches: 0,
@@ -303,10 +311,10 @@ impl<'a> Matches<'a> {
     /// Adds the file's next line. `true` when the search of the file is over.
     fn add(&mut self, line: &[u8], is_match: bool) -> bool {
         self.number += 1;
-        let (shown, number, context) = (self.shown, self.number, self.search.context);
+        let (number, context) = (self.number, self.search.context);
         if context == 0 {
             if is_match {
-                let _ = write!(self.found.text, "{shown}:{number}: ");
+                let _ = write!(self.found.text, "{}:{number}: ", *self.shown);
                 push_shown(&mut self.found.text, line, &mut self.long_lines);
                 self.found.text.push('\n');
                 self.matches += 1;
@@ -314,6 +322,7 @@ impl<'a> Matches<'a> {
             return self.at_limit() || self.found.bytes() > TOOL_RESULT_MAX_BYTES;
         }
 
+        let shown = self.shown.as_str();
         let mut text = std::mem::take(&mut self.spare);
         text.clear();
         push_shown(&mut text, line, &mut self.long_lines);
@@ -366,7 +375,7 @@ enum Pattern {
     Literal(Box<Finder<'static>>),
     /// A match of the regex. Unless it `Never` spans lines, its `^` and `$` also match at the ends of
     /// a line within a text.
-    Regex(Regex, SpansLines),
+    Regex(Box<LineRegex>, SpansLines),
 }
 
 /// When a search of many lines at once finds a match if 1 of them matches alone. It may also find a
@@ -402,18 +411,30 @@ impl Pattern {
             true => (regex::escape(&args.pattern).into(), SpansLines::Always),
             false => (Cow::Borrowed(&*args.pattern), SpansLines::of(&args.pattern)),
         };
-        let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(ignore_case)
-            .multi_line(!matches!(spans, SpansLines::Never))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Pattern::Regex(regex, spans))
+        let builder = |pattern: &str| {
+            let mut builder = RegexBuilder::new(pattern);
+            builder
+                .case_insensitive(ignore_case)
+                .multi_line(!matches!(spans, SpansLines::Never));
+            builder
+        };
+        let wide = widened(&pattern).and_then(|wide| builder(&wide).build().ok());
+        let regex = LineRegex::new(wide, builder(&pattern)).map_err(|e| e.to_string())?;
+        Ok(Pattern::Regex(Box::new(regex), spans))
     }
 
     fn matches(&self, line: &[u8]) -> bool {
         match self {
             Pattern::Literal(finder) => finder.find(line).is_some(),
             Pattern::Regex(regex, _) => regex.is_match(line),
+        }
+    }
+
+    /// Whether 1 of `lines`, which `searches_at_once`, may match. Else none does.
+    fn may_match(&self, lines: &[u8]) -> bool {
+        match self {
+            Pattern::Regex(regex, _) => regex.may_match(lines),
+            Pattern::Literal(_) => self.matches(lines),
         }
     }
 
@@ -442,7 +463,7 @@ impl Pattern {
             }
             let end = block.end;
             let lines = &text[at..end];
-            if block.at_once && !self.matches(lines.strip_suffix(b"\n").unwrap_or(lines)) {
+            if block.at_once && !self.may_match(lines.strip_suffix(b"\n").unwrap_or(lines)) {
                 at = end;
             }
             while at < end {
@@ -456,6 +477,102 @@ impl Pattern {
         text.len()
     }
 }
+
+/// A regex that looks at text beyond ASCII only when it has to. To compile a `\w` or `\d` with all
+/// letters and digits of Unicode takes longer than to search a small project.
+struct LineRegex {
+    /// Matches where `exact` does, and maybe elsewhere in a text that is not ASCII.
+    wide: Regex,
+    /// Once it is there it does all the work.
+    exact: OnceCell<Regex>,
+    builder: RegexBuilder,
+}
+
+impl LineRegex {
+    fn new(wide: Option<Regex>, builder: RegexBuilder) -> Result<LineRegex, regex::Error> {
+        let (wide, exact) = match wide {
+            Some(wide) => (wide, OnceCell::new()),
+            None => {
+                let exact = builder.build()?;
+                (exact.clone(), exact.into())
+            }
+        };
+        Ok(LineRegex {
+            wide,
+            exact,
+            builder,
+        })
+    }
+
+    fn may_match(&self, text: &[u8]) -> bool {
+        self.exact.get().unwrap_or(&self.wide).is_match(text)
+    }
+
+    fn is_match(&self, line: &[u8]) -> bool {
+        if let Some(exact) = self.exact.get() {
+            return exact.is_match(line);
+        }
+        // In ASCII the classes are the same, so `exact` matches there too.
+        let found = self.wide.find(line);
+        found.is_some_and(|found| found.as_bytes().is_ascii() || self.exact().is_match(line))
+    }
+
+    fn exact(&self) -> &Regex {
+        self.exact.get_or_init(|| {
+            // It does not fail, since `widened` takes no pattern that may be too large.
+            self.builder.build().unwrap_or_else(|_| self.wide.clone())
+        })
+    }
+}
+
+/// `pattern` with a class of bytes in place of each `\w` and `\d`, which matches the same in ASCII and
+/// also every other character. `None` when it has no `\w` or `\d` outside brackets, and when the exact
+/// regex may be too large, which is an error that the model has to see.
+///
+/// Where the exact pattern matches, this one does too: each `\w` can match the same characters, and all
+/// else, `\b` too, looks at the same text. A class in brackets can be negated, so it stays.
+fn widened(pattern: &str) -> Option<String> {
+    if pattern.len() > WIDENED_MAX_BYTES || pattern.contains('{') {
+        return None;
+    }
+    let parsed = Parser::new().parse(pattern).ok()?;
+    let mut classes = Vec::new();
+    add_classes(&parsed, &mut classes);
+    let mut wide = String::new();
+    let mut at = 0;
+    for class in &classes {
+        wide += &pattern[at..class.span.start.offset];
+        wide += match class.kind {
+            ClassPerlKind::Digit => r"(?-iu:[0-9]|[\x80-\xFF]+)",
+            _ => r"(?-iu:[0-9A-Za-z_]|[\x80-\xFF]+)",
+        };
+        at = class.span.end.offset;
+    }
+    (at > 0).then(|| wide + &pattern[at..])
+}
+
+/// Adds each `\w` and `\d` outside brackets, in their order.
+fn add_classes<'a>(ast: &'a Ast, classes: &mut Vec<&'a ClassPerl>) {
+    match ast {
+        Ast::ClassPerl(class) if !class.negated && class.kind != ClassPerlKind::Space => {
+            classes.push(class);
+        }
+        Ast::Repetition(repetition) => add_classes(&repetition.ast, classes),
+        Ast::Group(group) => add_classes(&group.ast, classes),
+        Ast::Alternation(parts) => parts
+            .asts
+            .iter()
+            .for_each(|part| add_classes(part, classes)),
+        Ast::Concat(parts) => parts
+            .asts
+            .iter()
+            .for_each(|part| add_classes(part, classes)),
+        _ => {}
+    }
+}
+
+/// A pattern of this size, without a `{`, is far from the size that `regex` refuses.
+const WIDENED_MAX_BYTES: usize = 200;
 
 /// A longer text is searched as a regex, which refuses a huge one.
 const LITERAL_MAX_BYTES: usize = 1000;
@@ -535,7 +652,19 @@ struct Pieces<'a> {
     /// The bytes of the file in `buffer`, and how many of them `next` returned.
     filled: usize,
     returned: usize,
+    /// How many of them surely hold no NUL byte.
+    checked: usize,
+    /// How many lines of the file `buffer` held before.
+    lines_before: usize,
     state: Reading,
+}
+
+struct Piece<'a> {
+    text: &'a [u8],
+    /// How many bytes at its start surely hold no NUL byte.
+    checked: usize,
+    /// How many lines of the file come before it.
+    lines_before: usize,
 }
 
 #[derive(PartialEq)]
@@ -556,6 +685,8 @@ impl<'a> Pieces<'a> {
             cancel,
             filled: 0,
             returned: 0,
+            checked: 0,
+            lines_before: 0,
             state: Reading::Start,
         }
     }
@@ -564,11 +695,14 @@ impl<'a> Pieces<'a> {
     /// `GREP_LINE_MAX_BYTES` is cut to that and is the last one of its piece. `None` at the end of
     /// the file, on a read error, and when the first bytes hold a NUL byte. Fails on cancel,
     /// checked once per read.
-    fn next(&mut self) -> Result<Option<&[u8]>, String> {
-        self.buffer.copy_within(self.returned..self.filled, 0);
-        self.filled -= self.returned;
-        self.returned = 0;
-        while self.returned == 0 && self.state != Reading::End {
+    fn next(&mut self) -> Result<Option<Piece<'_>>, String> {
+        // With enough room the next bytes go behind the returned ones. In most files none come, and
+        // then nobody needs to know how many lines were returned.
+        let room = self.buffer.len() - self.filled;
+        if self.state == Reading::LongLine || room < READ_BYTES / 2 {
+            self.drop_returned();
+        }
+        while self.state != Reading::End {
             if self.cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
@@ -576,43 +710,71 @@ impl<'a> Pieces<'a> {
                 let size = (2 * self.filled).clamp(READ_BYTES, GREP_LINE_MAX_BYTES);
                 self.buffer.resize(size, 0);
             }
-            let start = self.filled;
-            let end = self.buffer.len().min(start + READ_BYTES);
+            let end = self.buffer.len().min(self.filled + READ_BYTES);
             // A read error ends the file without the line it is in.
-            let Ok(read) = self.file.read(&mut self.buffer[start..end]) else {
+            let Ok(read) = self.file.read(&mut self.buffer[self.filled..end]) else {
                 self.state = Reading::End;
                 break;
             };
-            let new = &self.buffer[start..start + read];
-            match self.state {
-                _ if read == 0 => {
-                    self.returned = self.filled;
-                    self.state = Reading::End;
+            if read == 0 {
+                self.state = Reading::End;
+                if self.returned == self.filled {
                     break;
                 }
+                self.drop_returned();
+                return Ok(Some(self.piece(self.filled)));
+            }
+            self.filled += read;
+            self.drop_returned();
+            let start = self.filled - read;
+            let new = &self.buffer[start..self.filled];
+            match self.state {
                 Reading::Start if memchr(0, new).is_some() => {
                     self.state = Reading::End;
                     break;
                 }
+                Reading::Start => self.checked = read,
                 Reading::LongLine => {
                     let Some(newline) = memchr(b'\n', new) else {
+                        self.filled = start;
                         continue;
                     };
-                    self.buffer.copy_within(newline + 1..read, 0);
-                    self.filled = read - newline - 1;
+                    let rest = start + newline + 1;
+                    self.buffer.copy_within(rest..self.filled, start);
+                    self.filled -= newline + 1;
                 }
-                _ => self.filled += read,
+                _ => {}
             }
             self.state = Reading::Lines;
-            let new = &self.buffer[start..self.filled];
-            if let Some(newline) = memrchr(b'\n', new) {
-                self.returned = start + newline + 1;
-            } else if self.filled == GREP_LINE_MAX_BYTES {
-                self.returned = self.filled;
+            if let Some(newline) = memrchr(b'\n', &self.buffer[start..self.filled]) {
+                return Ok(Some(self.piece(start + newline + 1)));
+            }
+            if self.filled == GREP_LINE_MAX_BYTES {
                 self.state = Reading::LongLine;
+                return Ok(Some(self.piece(self.filled)));
             }
         }
-        Ok((self.returned > 0).then(|| &self.buffer[..self.returned]))
+        Ok(None)
+    }
+
+    /// Returns the bytes up to `end`.
+    fn piece(&mut self, end: usize) -> Piece<'_> {
+        self.returned = end;
+        Piece {
+            text: &self.buffer[..end],
+            checked: self.checked.min(end),
+            lines_before: self.lines_before,
+        }
+    }
+
+    fn drop_returned(&mut self) {
+        if self.returned > 0 {
+            self.lines_before += count_lines(&self.buffer[..self.returned]);
+            self.buffer.copy_within(self.returned..self.filled, 0);
+            self.filled -= self.returned;
+            self.checked = self.checked.saturating_sub(self.returned);
+            self.returned = 0;
+        }
     }
 }
 
@@ -653,7 +815,7 @@ mod tests {
     use serde_json::json;
 
     use crate::tools::CancelSignal;
-    use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+    use crate::tools::test_support::{Numbers, Scratch, call, run_test, text, write_file};
 
     #[cfg(windows)]
     #[test]
@@ -765,6 +927,8 @@ mod tests {
             r"\W日",
             r"(foo|bar)[^z]*fn",
             r"\<foo\>",
+            r"\w\d*$",
+            r"foo\w",
             "",
             ".*",
         ];
@@ -792,7 +956,7 @@ mod tests {
                 for ending in ["\n", "\r\n"] {
                     let text = ["-", line, "-"].join(ending);
                     let text = text.as_bytes();
-                    let none = search.searches_at_once(text) && !search.matches(text);
+                    let none = search.searches_at_once(text) && !search.may_match(text);
                     assert!(!(none && matches), "{pattern:?} {line:?} {ending:?}");
                 }
             }
@@ -801,9 +965,173 @@ mod tests {
         for pattern in ["foo", "foo+", "^fn", r"\bfoo$"] {
             let (search, text) = (parse(pattern), b"a fn\nfo o\n-");
             assert!(
-                search.searches_at_once(text) && !search.matches(text),
+                search.searches_at_once(text) && !search.may_match(text),
                 "{pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn a_wider_class_finds_the_lines_of_the_exact_one() {
+        let pieces = [
+            r"\w",
+            r"\w",
+            r"\w+",
+            r"\w*",
+            r"\w??",
+            r"\d",
+            r"\d+",
+            r"\d?",
+            r"\W",
+            r"\D",
+            r"\S",
+            r"\s*",
+            r"[\w-]",
+            r"[^\w]",
+            r"[^\d\s]",
+            r"[]\w]",
+            r"[a&&\w]",
+            r"[[:alpha:]\d]",
+            r"\[\w\]",
+            r"\\w",
+            r"\b",
+            r"\B",
+            r"\<",
+            r"\>",
+            "^",
+            "$",
+            "a",
+            "b",
+            "_",
+            "1",
+            ".",
+            "é",
+            "日",
+            r"\.",
+            r"\pL",
+            r"(\w)",
+            r"(\w|-)",
+            r"(\d\w)+",
+            r"(?:\w\d)*",
+            r"(?i:\w)",
+            r"(?-u:\w)",
+            r"(?s:.)\w",
+            "|",
+            "ſ",
+            r"\w{2}",
+            r"(?x: \w # [\w \n )",
+        ];
+        let texts: [&[u8]; 28] = [
+            b"a",
+            b"b",
+            b"_",
+            b"1",
+            b"9",
+            b"-",
+            b".",
+            b" ",
+            b"[",
+            b"]",
+            b"\\",
+            b"w",
+            b"K",
+            "é".as_bytes(),
+            "日".as_bytes(),
+            "٣".as_bytes(),
+            "½".as_bytes(),
+            "—".as_bytes(),
+            "😀".as_bytes(),
+            "\u{301}".as_bytes(),
+            "ſ".as_bytes(),
+            "\u{212A}".as_bytes(),
+            "\u{A0}".as_bytes(),
+            b"\xFF",
+            b"\x80",
+            b"\xE6\x97",
+            b"\xC3",
+            b"\r",
+        ];
+        let mut numbers = Numbers(17);
+        let (mut widened, mut extra, mut found) = (0, 0, 0);
+        for _ in 0..1000 {
+            let pattern: String = (0..=numbers.below(5))
+                .map(|_| numbers.pick(&pieces))
+                .collect();
+            let ignore_case = numbers.below(3) == 0;
+            let exact = super::RegexBuilder::new(&pattern)
+                .case_insensitive(ignore_case)
+                .build();
+            let args = json!({ "pattern": pattern, "ignoreCase": ignore_case });
+            let search = super::Pattern::new(&serde_json::from_value(args).unwrap());
+            let (search, exact) = match (search, exact) {
+                (Ok(search), Ok(exact)) => (search, exact),
+                (search, exact) => {
+                    assert_eq!(
+                        search.err(),
+                        exact.err().map(|e| e.to_string()),
+                        "{pattern:?}"
+                    );
+                    continue;
+                }
+            };
+            let is_wide = |search: &super::Pattern| match search {
+                super::Pattern::Regex(regex, _) => regex.exact.get().is_none(),
+                super::Pattern::Literal(_) => false,
+            };
+            widened += usize::from(is_wide(&search));
+            let lines: Vec<Vec<u8>> = (0..12)
+                .map(|_| {
+                    (0..numbers.below(7))
+                        .flat_map(|_| texts[numbers.below(texts.len())])
+                        .copied()
+                        .collect()
+                })
+                .collect();
+            let text = lines.join(&b'\n');
+            let expected: Vec<bool> = lines
+                .iter()
+                .map(|line| exact.is_match(super::without_ending(line)))
+                .collect();
+            let (mut at, mut block, mut starts) = (0, super::Block::default(), Vec::new());
+            while at < text.len() {
+                at = search.next_line(&text, at, &mut block);
+                if at < text.len() {
+                    starts.push(at);
+                    at += super::line_at(&text, at).len();
+                }
+            }
+            let mut start = 0;
+            for (line, expected) in lines.iter().zip(expected) {
+                // The end of the text after its last newline is no line.
+                if start < text.len() {
+                    let line = String::from_utf8_lossy(line);
+                    assert_eq!(
+                        starts.contains(&start),
+                        expected,
+                        "{pattern:?} {ignore_case} {line:?}"
+                    );
+                    found += usize::from(expected);
+                }
+                start += line.len() + 1;
+            }
+            extra += usize::from(super::widened(&pattern).is_some() && !is_wide(&search));
+        }
+        println!("{widened} patterns widened, {extra} needed the exact one, {found} lines found");
+        assert!(
+            widened > 400 && extra > 50 && found > 1500,
+            "{widened} {extra} {found}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_that_is_widened_is_never_too_large() {
+        for piece in [
+            r"\W", r"\S", r"\PL", r"\pL", r"[^\w]", r"(\W+)*", r"(?i)\pL", r"\w", "[^k]",
+        ] {
+            let pattern = piece.repeat(super::WIDENED_MAX_BYTES / piece.len());
+            let mut regex = super::RegexBuilder::new(&pattern);
+            regex.case_insensitive(true).size_limit(5 << 20);
+            assert!(regex.build().is_ok(), "{piece}");
         }
     }
 
@@ -883,9 +1211,84 @@ mod tests {
         let (mut buffer, cancel) = (Vec::new(), CancelSignal::default());
         let mut pieces = super::Pieces::new(file, &mut buffer, &cancel);
         let line = pieces.next().unwrap().unwrap();
-        assert_eq!(line.len(), crate::limits::GREP_LINE_MAX_BYTES);
-        assert_eq!(pieces.next(), Ok(Some(b"next\n".as_slice())));
-        assert_eq!(pieces.next(), Ok(None));
+        assert_eq!(line.text.len(), crate::limits::GREP_LINE_MAX_BYTES);
+        let next = pieces.next().unwrap().unwrap();
+        assert_eq!((next.text, next.lines_before), (b"next\n".as_slice(), 1));
+        assert!(pieces.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_of_any_size_gives_what_its_lines_give() {
+        let scratch = Scratch::new();
+        let path = scratch.path("a.txt");
+        let mut numbers = Numbers(23);
+        let mut buffer = vec![0; super::READ_BYTES];
+        let mut found = 0;
+        for _ in 0..600 {
+            let sizes = [
+                0,
+                40,
+                4096,
+                32 << 10,
+                33 << 10,
+                64 << 10,
+                65 << 10,
+                200 << 10,
+            ];
+            let size = sizes[numbers.below(sizes.len())] + numbers.below(3);
+            let long = numbers.below(4) == 0;
+            let hits = 1 + size / 5;
+            let mut text = Vec::new();
+            while text.len() < size {
+                let length = match long && numbers.below(9) == 0 {
+                    true => numbers.below(50_000),
+                    false => numbers.below(60),
+                };
+                text.resize(text.len() + length, b'x');
+                if numbers.below(hits / 30 + 1) == 0 {
+                    text.extend(b"needle");
+                }
+                text.extend(numbers.pick(&["\n", "\n", "\n", "\r\n"]).as_bytes());
+            }
+            text.truncate(size);
+            if size > 0 && numbers.below(6) == 0 {
+                text[numbers.below(size)] = 0;
+            }
+            write_file(&path, &text);
+            let context = numbers.below(3);
+            let search = super::Search {
+                context,
+                ..search("needle")
+            };
+            let mut ours = super::Found::default();
+            let cancel = CancelSignal::default();
+            (search.file(&path, &|| "a.txt".into(), &mut buffer, &mut ours, &cancel)).unwrap();
+
+            let mut lines: Vec<&[u8]> = text.split(|byte| *byte == b'\n').collect();
+            lines.pop_if(|line| line.is_empty());
+            let mut expected = String::new();
+            for (at, line) in lines.iter().enumerate() {
+                if text.contains(&0) || memchr::memmem::find(line, b"needle").is_none() {
+                    continue;
+                }
+                let from = at.saturating_sub(context);
+                for (near, line) in lines[from..]
+                    .iter()
+                    .take(at - from + context + 1)
+                    .enumerate()
+                {
+                    let near = from + near;
+                    let mark = if near == at { ':' } else { '-' };
+                    expected += &format!("a.txt{mark}{}{mark} ", near + 1);
+                    super::push_shown(&mut expected, super::without_ending(line), &mut false);
+                    expected.push('\n');
+                }
+            }
+            assert!(expected.len() < crate::limits::TOOL_RESULT_MAX_BYTES);
+            assert_eq!(ours.text, expected, "{size} bytes, context {context}");
+            found += ours.matches;
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]
@@ -922,7 +1325,7 @@ mod tests {
         search("x")
             .file(
                 &path,
-                "a.txt",
+                &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
                 &CancelSignal::default(),
@@ -948,7 +1351,7 @@ mod tests {
         search
             .file(
                 &path,
-                "a.txt",
+                &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
                 &CancelSignal::default(),
@@ -967,7 +1370,13 @@ mod tests {
         let cancel = CancelSignal::default();
         cancel.cancel();
         let mut found = super::Found::default();
-        let result = search("x").file(&path, "a.txt", &mut Vec::new(), &mut found, &cancel);
+        let result = search("x").file(
+            &path,
+            &|| "a.txt".into(),
+            &mut Vec::new(),
+            &mut found,
+            &cancel,
+        );
         assert_eq!(result, Err("Operation aborted".into()));
     }
 
