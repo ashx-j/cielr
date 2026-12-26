@@ -14,8 +14,8 @@
 //!
 //! Behavior is lunR's `packages/coding-agent/src/core/tools/` at `4b03013b`, with the changes in
 //! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
-//! Every file tool checks its path against [`private`], and the walks of `grep`, `find` and
-//! `ls` leave private paths out.
+//! Every file tool checks its path against [`private`] and opens what it checked (`open`), and the
+//! walks of `grep`, `find` and `ls` leave private paths out.
 #![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
 
 pub mod background;
@@ -25,6 +25,7 @@ mod find;
 mod grep;
 mod input;
 mod ls;
+mod open;
 mod output;
 mod private;
 mod read;
@@ -140,9 +141,10 @@ impl CancelSignal {
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
 /// started. A background command keeps running. The tools that talk to the user run through
-/// [`user::run`] instead.
+/// [`user::run`] instead. `target` is `change`'s.
 pub async fn run(
     input: Input,
+    target: Option<PathBuf>,
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
@@ -165,7 +167,7 @@ pub async fn run(
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
             input @ (Input::Write(_) | Input::Edit(_)) => {
-                blocking(move || Ok(change(input, &ctx, &cancel))).await
+                blocking(move || Ok(change(input, target.as_deref(), &ctx, &cancel))).await
             }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
@@ -180,17 +182,35 @@ pub async fn run(
     result.unwrap_or_else(failure)
 }
 
-/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks.
-pub fn change(input: Input, ctx: &ToolContext, cancel: &CancelSignal) -> ToolOutput {
+/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks. It fails
+/// when the path leads to another file than `target`, the resolved path that was approved.
+pub fn change(
+    input: Input,
+    target: Option<&Path>,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
     let result = match input {
-        Input::Write(args) => write::run(args, ctx),
-        Input::Edit(args) => edit::run(args, ctx),
+        Input::Write(args) => write::run(args, target, ctx),
+        Input::Edit(args) => edit::run(args, target, ctx),
         _ => unreachable!("only a `write` or an `edit` changes a file"),
     };
     result.unwrap_or_else(failure)
+}
+
+/// The result of a write whose path led elsewhere once it was approved.
+pub const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
+/// Fails when a change of the file at the resolved path `real` was approved for another one.
+fn is_approved(real: &Path, target: Option<&Path>) -> Result<(), String> {
+    match target {
+        Some(target) if file_key(real) != file_key(target) => Err(MOVED.to_owned()),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
@@ -302,29 +322,6 @@ fn with_notices(mut text: String, notices: &[String]) -> String {
         text.push(']');
     }
     text
-}
-
-/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
-/// device such as `/dev/zero` could block a pool thread forever, and Windows
-/// throws away what is written to `nul`. A missing path passes, for the caller to report or
-/// create.
-fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {
-    let regular = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.is_file(),
-        Err(_) => !is_windows_device(path),
-    };
-    match regular {
-        true => Ok(()),
-        false => Err(format!("Not a regular file: {shown}")),
-    }
-}
-
-/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
-/// folder, which `absolute` turns into `\\.\nul`.
-fn is_windows_device(path: &Path) -> bool {
-    cfg!(windows)
-        && std::path::absolute(path)
-            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
 /// Runs file work on tokio's blocking pool, off the reactor.
@@ -462,6 +459,7 @@ pub(crate) mod test_support {
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         super::run(
             super::Input::parse(super::find(name), &arguments.to_string()),
+            None,
             "call_1",
             ctx,
             &CancelSignal::default(),

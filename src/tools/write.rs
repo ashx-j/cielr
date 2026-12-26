@@ -1,8 +1,12 @@
 //! `write`: a whole file, with missing parent folders created.
 
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
-use super::{FileDiff, Private, ToolContext, ToolOutput, refuse_special, resolve, text_output};
+use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, open, resolve, text_output};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -10,19 +14,18 @@ pub struct Args {
     pub content: String,
 }
 
-pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    let fail = |e: std::io::Error| format!("Could not write {}: {e}", args.path);
-    Private::of(ctx).check(&path, &args.path)?;
-    refuse_special(&path, &args.path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(fail)?;
-    }
-    let old_text = std::fs::read(&path).ok().map(|old| {
+    let fail = |e: io::Error| format!("Could not write {}: {e}", args.path);
+    let (real, old) = Private::of(ctx).open(&path, &args.path)?;
+    is_approved(&real, target)?;
+    let old_text = old.and_then(read).ok().map(|old| {
         String::from_utf8(old)
             .unwrap_or_else(|old| String::from_utf8_lossy(old.as_bytes()).into_owned())
     });
-    std::fs::write(&path, &args.content).map_err(fail)?;
+    open::rewrite(&path, &real)
+        .and_then(|mut file| file.write_all(args.content.as_bytes()))
+        .map_err(fail)?;
     let mut output = text_output(format!(
         "Successfully wrote {} bytes to {}",
         args.content.len(),
@@ -34,6 +37,13 @@ pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         new_text: args.content,
     });
     Ok(output)
+}
+
+/// All of `file`, which it closes.
+pub fn read(mut file: File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

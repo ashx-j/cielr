@@ -24,6 +24,8 @@ use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 pub(super) struct Granted {
     /// Where a `write` or `edit` lands.
     pub target: Option<Target>,
+    /// The call runs wherever its path leads, as in mode `full`.
+    pub anywhere: bool,
     /// The user or a review saw this very call, so what it writes needs no other review.
     pub approved: bool,
     /// An `allow_always` of the user covers the call.
@@ -36,6 +38,14 @@ pub(super) struct Granted {
     pub judged: Option<FileHash>,
     /// The result of an `edit` that does not fit its file, which must not run.
     pub unfit: Option<String>,
+}
+
+impl Granted {
+    /// The only file the call may change.
+    pub fn only(&self) -> Option<PathBuf> {
+        let target = self.target.as_ref().filter(|_| !self.anywhere);
+        target.map(|target| target.path.clone())
+    }
 }
 
 /// The `write` and `edit` calls that ran without an approval of that very call since the thread was

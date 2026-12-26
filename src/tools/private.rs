@@ -18,10 +18,11 @@
 //! cannot be confined this way. `cielr run --read-only` does not offer it.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use super::ToolContext;
+use super::{ToolContext, open};
 use crate::{identity, limits};
 
 /// Codex's variable that moves `~/.codex`.
@@ -70,6 +71,12 @@ impl Private {
         Private::new(private_paths(), allowed)
     }
 
+    /// Only `folder` is private.
+    #[cfg(test)]
+    pub fn only(folder: PathBuf) -> Private {
+        Private::new(vec![folder.into()], &[])
+    }
+
     /// Resolves `allowed` once, for every check of the call, as `paths` already are.
     fn new(paths: Vec<PrivatePath>, allowed: &[PathBuf]) -> Private {
         let names = paths
@@ -87,18 +94,35 @@ impl Private {
         }
     }
 
-    /// Fails when `path` is a private path or lies inside one, or leads nowhere. `shown` is the
-    /// path as the model wrote it.
-    pub fn check(&self, path: &Path, shown: &str) -> Result<(), String> {
-        let Some(path) = real(path) else {
-            return Err(UNREACHABLE.to_owned());
-        };
-        match self.holds(&path) {
+    /// Where `path` leads. Fails when that is a private path or lies inside one, or nowhere.
+    /// `shown` is the path as the model wrote it. A link can lead elsewhere right afterwards, so
+    /// open the result only with `open`'s functions.
+    pub fn check(&self, path: &Path, shown: &str) -> Result<PathBuf, String> {
+        let real = real(path).ok_or(UNREACHABLE)?;
+        self.permit(&real, shown)?;
+        Ok(real)
+    }
+
+    fn permit(&self, real: &Path, shown: &str) -> Result<(), String> {
+        match self.holds(real) {
             true => Err(format!(
                 "Access denied: {shown} is private data of cielR, a sign-in or a process"
             )),
             false => Ok(()),
         }
+    }
+
+    /// Opens the file `path` to read it, and gives the path where it is. Fails as `check` does, and
+    /// for what is no regular file. The inner error is why the file can't be opened.
+    pub fn open(&self, path: &Path, shown: &str) -> Result<(PathBuf, io::Result<File>), String> {
+        let direct = absolute(path).and_then(|path| open::direct(&path));
+        if let Some((real, file)) = direct.filter(|(real, _)| !too_long(real)) {
+            self.permit(&real, shown)?;
+            return Ok((real, Ok(file)));
+        }
+        let real = self.check(path, shown)?;
+        let file = regular(path, shown)?.and_then(|()| open::read(&real));
+        Ok((real, file))
     }
 
     /// Whether a walk leaves out `path`, and everything under it. Only an entry named like a
@@ -232,11 +256,38 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 /// the link's text can name another one. On Windows the result starts with `\\?\`, and
 /// `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
-    // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
-    let path = std::path::absolute(path)
+    follow(PathBuf::new(), &absolute(path)?)
+}
+
+/// `path` from the root on. `None` for one that `real` refuses by its text. On Windows this also
+/// applies `..` before any symlink, as Windows does when it opens a path.
+fn absolute(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path)
         .ok()
-        .filter(|path| !too_long(path) && !names_stream(path))?;
-    follow(PathBuf::new(), &path)
+        .filter(|path| !too_long(path) && !names_stream(path))
+}
+
+/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
+/// device such as `/dev/zero` could block a pool thread forever, and Windows
+/// throws away what is written to `nul`. The inner error is why the system can't look at the file,
+/// as when it is missing.
+fn regular(path: &Path, shown: &str) -> Result<io::Result<()>, String> {
+    let (is_regular, found) = match std::fs::metadata(path) {
+        Ok(found) => (found.is_file(), Ok(())),
+        Err(error) => (!is_windows_device(path), Err(error)),
+    };
+    match is_regular {
+        true => Ok(found),
+        false => Err(format!("Not a regular file: {shown}")),
+    }
+}
+
+/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
+/// folder, which `absolute` turns into `\\.\nul`.
+fn is_windows_device(path: &Path) -> bool {
+    cfg!(windows)
+        && std::path::absolute(path)
+            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
 fn too_long(path: &Path) -> bool {
