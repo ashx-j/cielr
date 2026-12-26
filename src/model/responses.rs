@@ -48,6 +48,7 @@ use crate::limits::{
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
+use crate::tasks;
 use crate::unread;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -372,7 +373,7 @@ impl Reading {
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let running = self.0.clone().lock_owned().await;
-        let done = tokio::task::spawn_blocking(move || {
+        let done = tasks::spawn_blocking(move || {
             let _running = running;
             work()
         });

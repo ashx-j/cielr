@@ -17,6 +17,7 @@ use super::link::Link;
 use super::{Client, Origin, Shared, Stop, Url};
 
 use crate::limits::{HTTP_AHEAD_ALONE, THREAD_STACK};
+use crate::tasks;
 
 /// A connection that a task opens for the next request to `origin`.
 pub(super) struct Opening {
@@ -90,7 +91,7 @@ impl Client {
             .ok()?;
         let origin = Origin::of(&url);
         let client = self.clone();
-        let task = task::spawn(async move {
+        let task = tasks::spawn(async move {
             let addresses = addresses.await.map_err(io::Error::other)?;
             client.link_to(&url, ready(addresses)).await
         });
@@ -114,7 +115,7 @@ impl Client {
         // A task of its own, because a handshake needs much of the stack and so do those who wait
         // for it.
         let new = async move {
-            let mut task = task::spawn(async move { client.link(&to).await });
+            let mut task = tasks::spawn(async move { client.link(&to).await });
             let _stop = Stop(task.abort_handle());
             let link = (&mut task).await;
             let link = link.unwrap_or_else(|stopped| Err(stopped.into()));
