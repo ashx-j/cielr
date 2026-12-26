@@ -46,11 +46,22 @@ pub enum ContentBlock<'a> {
         data: Cow<'a, str>,
         mime_type: Cow<'a, str>,
     },
-    /// In a prompt only. Reaches the model as its URI in text.
+    /// In a prompt only. Reaches the model as its path or URI in text.
     ResourceLink {
         uri: Cow<'a, str>,
         name: Cow<'a, str>,
     },
+    /// A file, a selection or another text that the user attached to a prompt.
+    Resource {
+        resource: Resource<'a>,
+    },
+}
+
+/// The content of a `Resource`. One of another kind than text has no `text`.
+#[derive(Serialize, Deserialize)]
+pub struct Resource<'a> {
+    pub uri: Cow<'a, str>,
+    pub text: Option<Cow<'a, str>>,
 }
 
 /// cielR's `_meta`, `{"cielr": {...}}`. `T` is what cielR puts there: `TurnMark` on a

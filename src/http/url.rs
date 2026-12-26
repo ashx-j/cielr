@@ -1,7 +1,7 @@
 //! The address of a request, for `http` and `https` only.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -105,6 +105,15 @@ impl fmt::Display for Url {
 /// Windows.
 pub fn file_url(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
+}
+
+/// The path a `file` address names, and the place in the file after its `#`. `None` for any other
+/// address, and for one of another computer.
+pub fn file_path(address: &str) -> Option<(PathBuf, Option<String>)> {
+    let url = url::Url::parse(address).ok()?;
+    let path = (url.scheme() == "file").then(|| url.to_file_path().ok())??;
+    let place = (url.fragment()).map(|place| percent_decode_str(place).decode_utf8_lossy().into());
+    Some((path, place))
 }
 
 pub fn default_port(https: bool) -> u16 {

@@ -521,6 +521,10 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
 
+/// The text of 1 file or selection that a client attached to a prompt. Past it the text is cut, and
+/// the prompt says so.
+pub const ATTACHED_TEXT_MAX_BYTES: usize = 64 * KIB;
+
 /// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;
 

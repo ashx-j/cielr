@@ -159,6 +159,7 @@ Ciel sends one `initialize` request that carries `protocolVersion: 2` together w
 | `sessionCapabilities.resume`, `.fork`, `.close` | set | |
 | `mcpCapabilities.http` | `true` | Ciel sends its HTTP MCP server. cielR advertises nothing else, because Ciel sends exactly 1 server list: ACP servers when `acp` is true, else HTTP servers, else a stdio bridge. |
 | `promptCapabilities.image` | `true` | |
+| `promptCapabilities.embeddedContext` | `false`, or `true` for another client | "ACP: a turn" says how a resource reaches the model. |
 | `authMethods` | empty | Sign-in happens in a terminal. |
 | `_meta.cielr.wireVersion` | the number in `reference/wire/VERSION` | An integer, the same as in the status document. It says which contract the running process follows. "Wire fixtures" says when it goes up. |
 
@@ -187,6 +188,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
+- `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
@@ -248,7 +250,7 @@ The models come from the route's status cache. On the routes other than `claude`
 
 ## ACP: a turn
 
-`session/prompt` content may hold text, images and resource links. A resource link reaches the model as its URI in text. A steering prompt may hold images too.
+`session/prompt` content may hold text, images, resource links and, from other clients than Ciel, resources. A resource link reaches the model as text: the path of a `file` address, with its `#` part, or the URI of any other. The text of a resource comes in a block `<attached_resource uri="...">`, cut to 64 KiB, and a resource without text is like a link. Neither counts as what the user typed. A steering prompt may hold images too.
 
 | Update | When |
 |---|---|

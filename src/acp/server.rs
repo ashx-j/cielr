@@ -550,7 +550,7 @@ fn initialize_answer() -> InitializeResponse {
             prompt_capabilities: PromptCapabilities {
                 image: true,
                 audio: false,
-                embedded_context: false,
+                embedded_context: !ciel,
             },
             mcp_capabilities: McpCapabilities {
                 http: true,

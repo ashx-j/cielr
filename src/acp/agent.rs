@@ -97,13 +97,14 @@ pub struct AgentCapabilities {
     pub session_capabilities: SessionCapabilities,
 }
 
-/// The prompt content cielR reads beyond text: images only.
+/// The prompt content cielR reads beyond text and links.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCapabilities {
     pub image: bool,
     pub audio: bool,
+    /// False for Ciel, which puts what the user attached into its text.
     pub embedded_context: bool,
 }
 
