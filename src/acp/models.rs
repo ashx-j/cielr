@@ -57,13 +57,7 @@ impl Models {
         let (state, message) = match status::refresh_serving(home, route, sources, chatgpt).await {
             Ok(cache) if !cache.models.is_empty() => return Ok(Models(cache.models)),
             Ok(cache) => (cache.state, cache.detail),
-            Err(message) => {
-                let cache = status::read_any_version(home, route, &ClaudeEnv::default());
-                match cache.filter(|cache| cache.state == State::SignedOut) {
-                    Some(cache) => (cache.state, cache.detail),
-                    None => (State::Uninitialized, message),
-                }
-            }
+            Err(message) => (State::Uninitialized, message),
         };
         Err(match state {
             State::SignedOut => Failure {
@@ -169,6 +163,9 @@ mod tests {
             );
 
             sign_in(&home, PLAN_USE);
+            // The cache still says that the route is signed out.
+            let unreachable = fetch(offline_sources()).await.unwrap_err();
+            assert_eq!(unreachable.class, ErrorClass::Internal);
             let server = FakeServer::start(vec![models_answer(vec![listed("gpt-6-luna")])]).await;
             fetch(sources(&server)).await.unwrap();
             assert_eq!(read(), (vec!["gpt-6-luna".to_owned()], false));
