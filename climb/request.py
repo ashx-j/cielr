@@ -21,9 +21,9 @@ def play(binary, turns, images, far, plays):
             s, first, _ = x.turn([[l.read()], [{"text": l.text(300)}]]); c0 = x.cpu()
             if perf:
                 import subprocess
-                p = subprocess.Popen(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "9000", "-g", "-o", perf, "-p", str(x.pid)]); time.sleep(1); w = {"call": "bash", "args": {"command": "true"}}
+                p = subprocess.Popen(["perf", "record", "-q", "-e", "cpu-clock", "-F", "9000", "-g", "-o", perf, "-p", str(x.pid)]); time.sleep(1); w = {"call": "bash", "args": {"command": "true"}}
                 small = {"call": "read", "args": {"path": "AGENTS.md"}}; [x.turn([[small] for _ in range(40)] + [[{"text": "ok"}]]) for _ in range(5)]
-                subprocess.run(["sudo", "kill", "-INT", str(p.pid)]); p.wait(); x.end(); return []
+                p.send_signal(2); p.wait(); x.end(); return []
             x.turn([[l.read()] for _ in range(11)] + [[{"text": l.text(300)}]]); c = x.cpu() - c0; x.end()
             l.model.think = 0
             rows = [json.loads(r) for r in trace.read_text().splitlines()]; hz = (rows[-1]["tsc"] - rows[0]["tsc"]) / (rows[-1]["mono"] - rows[0]["mono"])
