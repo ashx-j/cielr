@@ -67,8 +67,9 @@ LAST = {"dealloc", "drop_join_handle_slow"}
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 # The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then what
-# each tool adds, so a thread holds little of the tools that it does not call. Longer threads come last.
-SIMPLE = ["answered", *TOOLS, "returned", "everyday", "claude"]
+# each tool adds, so a thread holds little of the tools that it does not call. Longer threads come next,
+# and what only a WebSocket needs last.
+SIMPLE = ["answered", *TOOLS, "returned", "everyday", "claude", "websocket"]
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
@@ -276,7 +277,7 @@ def constant_groups(used, places, before):
     # Neighbours of a constant that fills whole pieces of 64 KiB gain nothing from it, and it pushes them apart.
     small = {name for _, size, name in places if size < PIECE}
     order = sorted(steady(dict.fromkeys(name for names in used.values() for name in names if name in small), before),
-                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "returned", "everyday", "claude"]])
+                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "returned", "everyday", "claude", "websocket"]])
     common = {name for play in [*STARTS, "answered"] for name in used[play]}
     return [COMMON, *(name for name in order if name in common), READ, *(name for name in order if name not in common)]
 
