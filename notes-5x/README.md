@@ -20,5 +20,6 @@ Known floors: the bodies (346 MB) cost at least 219 ms of CPU, 6,000 paced piece
 - `inventory.md`, `inventory-2.md`: what an open thread holds.
 - `live-plan.md`: the WebSocket mode that sends only new items.
 - `array-form.md`: why cielR still reads structs from JSON arrays too, by type and sender.
+- `final-against-main.md`: what the last level does differently from main and from S7, and why.
 - `climb-log.md`: every attempt so far, also the rejected ones.
 - `l3-findings.md`, `costs-l3.md`: older details of level 3.
