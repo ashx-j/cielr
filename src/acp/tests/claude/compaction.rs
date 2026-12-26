@@ -204,6 +204,7 @@ fn a_failed_compaction_is_reported_and_the_turn_goes_on() {
             say_full("Amber."),
             refuse(500, "api_error", "The summary broke.", &[]),
             say("3"),
+            refuse(500, "api_error", "The summary broke.", &[]),
             refuse(401, "authentication_error", "Expired.", &[]),
             refuse(401, "authentication_error", "Expired.", &[]),
         ];
@@ -218,10 +219,13 @@ fn a_failed_compaction_is_reported_and_the_turn_goes_on() {
         assert_eq!(text(&lines), "3");
         assert_eq!(count(&requests(&server)[3], "First prompt."), 1);
 
-        let lines = cielr.turn(4, &session, "/compact").await;
-        update(&lines, "failed");
-        let answer = lines.last().unwrap();
-        assert_eq!(answer["error"]["data"]["class"], "auth", "{answer}");
+        for (id, class, retryable) in [(4, "overloaded", true), (5, "auth", false)] {
+            let lines = cielr.turn(id, &session, "/compact").await;
+            update(&lines, "failed");
+            let data = &lines.last().unwrap()["error"]["data"];
+            assert_eq!(data["class"], class, "{data}");
+            assert_eq!(data["retryable"], retryable, "{data}");
+        }
         cielr.end().await;
     });
 }

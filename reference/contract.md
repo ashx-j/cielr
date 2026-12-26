@@ -442,7 +442,7 @@ A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<
 | `session_busy` | Another cielR process holds the thread. cielR waited 3 s first. | `session/prompt` |
 | `usage_limit` | The plan's limit, or the credit or spend limit of a key, is reached. `resetAt` only when the provider gave one. | `session/prompt` |
 | `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt` |
-| `rate_limit`, `overloaded` | The provider refused after cielR's own retries. | `session/prompt` |
+| `rate_limit`, `overloaded` | The provider refused after cielR's own retries, or on the Claude route after Claude Code's. An HTTP 500, 502, 503, 504 or 529 of the provider is `overloaded`. | `session/prompt` |
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
 | `claude_unavailable` | Claude Code is missing, too old, set up to send its requests elsewhere, did not start in time, or exited. `retryable` only for the last 2, and for a start that failed because the program was being replaced or the machine was out of memory or processes. | `session/prompt` |
 | `internal` | Anything else. | any |

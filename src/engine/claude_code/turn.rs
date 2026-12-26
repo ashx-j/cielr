@@ -1887,7 +1887,7 @@ fn failed(result: ResultLine, live: &Live) -> Failure {
     } else {
         match status {
             Some(429) => ErrorClass::RateLimit,
-            Some(503 | 529) => ErrorClass::Overloaded,
+            Some(500 | 502 | 503 | 504 | 529) => ErrorClass::Overloaded,
             _ => ErrorClass::Internal,
         }
     };

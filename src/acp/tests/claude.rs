@@ -1189,12 +1189,27 @@ fn failures_arrive_in_the_contracts_classes() {
         ("anthropic-ratelimit-unified-reset", "1893456000"),
     ];
     let too_long = "prompt is too long: 250000 tokens > 200000 maximum";
-    let cases: [(&str, bool, Value, &dyn Fn() -> Reply); 5] = [
+    let cases: [(&str, bool, Value, &dyn Fn() -> Reply); 10] = [
         ("rate_limit", true, Value::Null, &|| {
             refuse(429, "rate_limit_error", "Slow down.", &[])
         }),
         ("overloaded", true, Value::Null, &|| {
             refuse(529, "overloaded_error", "Overloaded", &[])
+        }),
+        ("overloaded", true, Value::Null, &|| {
+            refuse(500, "api_error", "Internal server error", &[])
+        }),
+        ("overloaded", true, Value::Null, &|| {
+            refuse(502, "api_error", "Bad gateway", &[])
+        }),
+        ("overloaded", true, Value::Null, &|| {
+            refuse(504, "timeout_error", "Timed out", &[])
+        }),
+        ("internal", false, Value::Null, &|| {
+            refuse(400, "invalid_request_error", "No such field.", &[])
+        }),
+        ("internal", false, Value::Null, &|| {
+            refuse(404, "not_found_error", "No such model.", &[])
         }),
         ("usage_limit", false, json!("2030-01-01T00:00:00Z"), &|| {
             refuse(429, "rate_limit_error", "Over the limit.", &limit)
