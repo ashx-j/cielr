@@ -70,7 +70,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
@@ -233,6 +233,8 @@ impl<C: Credentials> Native<C> {
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
                 want,
+                changes: 1,
+                changes_logged: 0,
                 logged,
                 latest,
                 rejections,
@@ -391,6 +393,10 @@ pub struct NativeThread<C> {
 struct State {
     /// The settings the next turn and request use.
     want: Settings,
+    /// How often `want` changed, or differed from the log when a turn read it.
+    changes: u64,
+    /// `changes` when `log_settings` last logged all of `want`.
+    changes_logged: u64,
     /// The settings the log says the thread uses. A turn appends what differs from `want`.
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
@@ -407,6 +413,12 @@ struct State {
 }
 
 impl State {
+    /// `want`, to change it.
+    fn want_mut(&mut self) -> &mut Settings {
+        self.changes += 1;
+        &mut self.want
+    }
+
     /// The settings of the running turn's requests. A model picked during the turn waits for
     /// the next one, and so does its thinking level, which this turn's model may not offer.
     fn turn_settings(&self) -> Settings {
@@ -508,13 +520,22 @@ impl Logged {
     }
 
     fn read(history: &History) -> Logged {
+        /// What it takes of a `PrefixBody`.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Prefix {
+            model: String,
+            effort: Option<String>,
+            #[serde(default)]
+            not_loaded: Vec<String>,
+        }
         let mut logged = Logged::default();
         for entry in history.entries() {
             match &entry.record {
                 Record::Prefix(body) => {
-                    if let Ok(prefix) = serde_json::from_str::<PrefixBody>(body.get()) {
-                        logged.model = Some(prefix.model.into_owned());
-                        logged.effort = prefix.effort.map(Cow::into_owned);
+                    if let Ok(prefix) = serde_json::from_str::<Prefix>(body.get()) {
+                        logged.model = Some(prefix.model);
+                        logged.effort = prefix.effort;
                         logged.not_loaded = prefix.not_loaded;
                     }
                 }
@@ -702,7 +723,10 @@ impl<C: Credentials> NativeThread<C> {
                 ))
             })
             .await?;
-        let mut state = self.state.borrow_mut();
+        let state = &mut *self.state.borrow_mut();
+        if !logged.clone().changes(&state.want).is_empty() {
+            state.changes += 1;
+        }
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
@@ -934,15 +958,15 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     fn set_model(&self, model: &str) {
-        self.state.borrow_mut().want.model = model.to_owned();
+        self.state.borrow_mut().want_mut().model = model.to_owned();
     }
 
     fn set_effort(&self, effort: Option<&str>) {
-        self.state.borrow_mut().want.effort = effort.map(sent_level).map(str::to_owned);
+        self.state.borrow_mut().want_mut().effort = effort.map(sent_level).map(str::to_owned);
     }
 
     fn set_mode(&self, mode: Mode) {
-        self.state.borrow_mut().want.mode = mode;
+        self.state.borrow_mut().want_mut().mode = mode;
     }
 
     fn resumed(&self) {
@@ -958,6 +982,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
+        let changes = {
+            let state = self.state.borrow();
+            if state.changes == state.changes_logged {
+                return Ok(());
+            }
+            state.changes
+        };
         // Without a prefix there is nothing to log. While no log operation runs, a look at the
         // history does not wait.
         if let Ok(_alone) = self.log_order.try_lock()
@@ -994,8 +1025,14 @@ impl<C: Credentials> Thread for NativeThread<C> {
             })
             .await?;
         let mut state = self.state.borrow_mut();
+        let Some(logged) = logged else {
+            return Ok(());
+        };
+        if !in_turn {
+            state.changes_logged = changes;
+        }
         // A turn that started meanwhile keeps the record of what it logged itself.
-        if let (Some(logged), None) = (logged, &state.turn) {
+        if state.turn.is_none() {
             state.logged = logged;
         }
         Ok(())
