@@ -189,7 +189,10 @@ fn rewrite<T: DeserializeOwned + Serialize>(json: &str) -> Check<Value> {
 
 /// `message` as cielR writes it.
 fn written(message: &impl Serialize) -> Check<Value> {
-    Ok(serde_json::from_slice(&json::to_vec(message, 0))?)
+    Ok(serde_json::from_slice(&json::to_vec(
+        message,
+        &json::Long::default(),
+    ))?)
 }
 
 /// What the lines so far left open: requests, sessions and turns. Reads the lines as JSON, so phase 2's

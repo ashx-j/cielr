@@ -1,7 +1,7 @@
 //! Images on their way to a provider: base64 in both directions, and the pieces of an image file.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -38,6 +38,27 @@ pub fn decode(text: String) -> Option<Vec<u8>> {
     bytes.truncate(written);
     bytes.shrink_to_fit();
     Some(bytes)
+}
+
+/// The length of the base64 of `len` bytes.
+pub const fn base64_len(len: usize) -> usize {
+    len.div_ceil(3) * 4
+}
+
+/// Writes `bytes` as base64, in pieces, so the whole text is never held twice.
+///
+/// Not inlined for the reason `decode` is not.
+#[inline(never)]
+pub fn write_base64(writer: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Result<()> {
+    const BYTES: usize = 6 * 1024;
+    let mut text = [0; base64_len(BYTES)];
+    for piece in bytes.chunks(BYTES) {
+        let len = BASE64
+            .encode_slice(piece, &mut text)
+            .expect("the text fits");
+        writer.write_all(&text[..len])?;
+    }
+    Ok(())
 }
 
 /// The part of `room` that takes the bytes of an image: at its end, where their base64, which

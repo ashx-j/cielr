@@ -112,7 +112,7 @@ impl Paths {
         self.file("jsonl")
     }
 
-    /// The thread's images. Log items name a file here by the name `LogWriter::write_blob`
+    /// The thread's images. Log items name a file here by the name `ImageStore::store`
     /// returned, which stays valid in a fork.
     pub fn blobs(&self) -> PathBuf {
         self.file("blobs")

@@ -85,7 +85,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
 use self::bodies::{
-    ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front,
+    ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
     interrupted_result, logged_offers, message_body, output_record, prefix_body, result_record,
     stored_offers, tools_offered,
 };
@@ -127,7 +127,8 @@ use crate::session::{self, Paths};
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
-    self, Background, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+    self, Background, CancelSignal, Content, Input, Lane, Scheduler, Tool, ToolContext, ToolId,
+    ToolOutput,
 };
 use crate::unread;
 
@@ -1300,10 +1301,17 @@ struct ResultOf {
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
     calls: Vec<ResultOf>,
-    outputs: RefCell<Vec<Option<ToolOutput>>>,
+    outputs: RefCell<Vec<Option<CallEnd>>>,
     appended: Cell<usize>,
     /// Read right after the last result was appended.
     sign_in: Cell<Option<Stored>>,
+}
+
+/// What a call gave.
+struct CallEnd {
+    output: ToolOutput,
+    /// The files of its images.
+    images: Vec<String>,
 }
 
 /// A call's place in its round.
@@ -1808,20 +1816,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Some(body) => body,
             None => (self.thread)
                 .with_log(move |log| {
-                    let writer = log.writer()?;
-                    let mut parts = Vec::with_capacity(prompt.parts.len());
-                    let mut images = Vec::new();
-                    for part in &prompt.parts {
-                        parts.push(match part {
-                            Part::Text(text) => PartBody::text(text),
-                            Part::Image { data, mime } => {
-                                let image = PartBody::image(writer, data, mime)
-                                    .inspect_err(|_| writer.remove_blobs(&images))?;
-                                images.extend(image.blob().map(str::to_owned));
-                                image
-                            }
-                        });
-                    }
+                    let images = prompt.parts.iter().filter_map(|part| match part {
+                        Part::Image { data, mime } => Some((data.as_slice(), extension(mime))),
+                        Part::Text(_) => None,
+                    });
+                    let names = log.writer()?.images().store(images)?;
+                    let mut names = names.iter();
+                    let parts = prompt.parts.iter().map(|part| match part {
+                        Part::Text(text) => PartBody::text(text),
+                        Part::Image { mime, .. } => {
+                            PartBody::image(names.next().expect("the image is stored"), mime)
+                        }
+                    });
+                    let parts: Vec<_> = parts.collect();
                     Ok::<_, io::Error>(message_body("user", &parts))
                 })
                 .await
@@ -1857,7 +1864,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if images.is_empty() {
             return;
         }
-        let remove = move |log: &mut Log| log.writer().map(|writer| writer.remove_blobs(&images));
+        let remove =
+            move |log: &mut Log| log.writer().map(|writer| writer.images().remove(&images));
         let _ = self.thread.with_log(remove).await;
     }
 
@@ -2257,11 +2265,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let (round, failed) = (&round, &failed);
                 let run = async move {
                     let place = Place { round, index };
-                    let (output, logged) = self.run_call(call, callee, place).await;
+                    let (end, logged) = self.run_call(call, callee, place).await;
                     let logged = match logged {
                         Some(logged) => logged,
                         None => {
-                            round.outputs.borrow_mut()[index] = Some(output);
+                            round.outputs.borrow_mut()[index] = Some(end);
                             // The scheduler ran this call alone, after every earlier one ended.
                             match lane {
                                 Lane::Alone => self.append_results(round).await,
@@ -2288,11 +2296,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// model's order, up to the first call still running.
     async fn append_results(&self, round: &Round) -> Result<(), Failure> {
         let start = round.appended.get();
-        let ended: Vec<(ResultOf, ToolOutput)> = round.outputs.borrow_mut()[start..]
+        let ended: Vec<(ResultOf, CallEnd)> = round.outputs.borrow_mut()[start..]
             .iter_mut()
             .map_while(Option::take)
             .zip(&round.calls[start..])
-            .map(|(output, call)| (call.clone(), output))
+            .map(|(end, call)| (call.clone(), end))
             .collect();
         if ended.is_empty() {
             return Ok(());
@@ -2304,11 +2312,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let sign_in = self
             .thread
             .with_log(move |log| {
-                let writer = log.writer()?;
                 let mut records = Vec::with_capacity(ended.len());
                 let mut told = Vec::new();
-                for (call, output) in ended {
-                    records.push(output_record(&call, &output, writer)?);
+                for (call, CallEnd { output, images }) in ended {
+                    records.push(output_record(&call, &output, &images));
                     match output.background {
                         Some(Background::Started { task_id }) => {
                             records.extend(commands.started(&task_id).map(Record::BackgroundStart));
@@ -2325,7 +2332,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 for command in told {
                     commands.told(&command);
                 }
-                Ok(sign_in.and_then(|read| read()))
+                Ok::<_, io::Error>(sign_in.and_then(|read| read()))
             })
             .await
             .map_err(log_failure)?;
@@ -2335,17 +2342,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Runs a call and reports its end. The second value is there when the log holds its result, or
-    /// failed to take it.
+    /// the disk failed to take it.
     async fn run_call(
         &self,
         call: Call,
         callee: &Callee,
         place: Place<'_>,
-    ) -> (ToolOutput, Option<Result<(), Failure>>) {
+    ) -> (CallEnd, Option<Result<(), Failure>>) {
         let call_id = &place.round.calls[place.index].call_id;
         (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
         let mut logged = None;
-        let output = match callee {
+        let mut output = match callee {
             Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(&call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
@@ -2371,18 +2378,53 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         if let Some(Background::Started { task_id }) = &output.background {
             self.emit(Event::BackgroundStarted { call_id, task_id });
-            return (output, None);
+            let images = Vec::new();
+            return (CallEnd { output, images }, None);
         }
         if let Some(Background::Told { .. }) = &output.background {
             // The command's final update comes before the result that tells of its end. A log
             // that takes no more lines fails the turn at that result.
             let _ = self.show_exits().await;
         }
-        self.emit(Event::ToolDone {
-            call_id,
-            output: &output,
+        // The first poll starts the disk's work, which goes on while the client's line is made.
+        let (stored, ()) = tokio::join!(biased; self.store_images(&output), async {
+            self.emit(Event::ToolDone {
+                call_id,
+                output: &output,
+            });
         });
-        (output, logged)
+        for content in &mut output.content {
+            if let Content::Image { data, .. } = content {
+                *data = Arc::default();
+            }
+        }
+        let images = stored.unwrap_or_else(|failure| {
+            logged = Some(Err(failure));
+            Vec::new()
+        });
+        (CallEnd { output, images }, logged)
+    }
+
+    /// Writes the images of `output` to the session's image folder and returns the names of their
+    /// files. Nothing else writes to the log meanwhile.
+    async fn store_images(&self, output: &ToolOutput) -> Result<Vec<String>, Failure> {
+        let images = output.content.iter().filter_map(|content| match content {
+            Content::Image { mime_type, data } => Some((data.clone(), *mime_type)),
+            Content::Text(_) => None,
+        });
+        let images: Vec<_> = images.collect();
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let log = self.thread.log.clone();
+        let order = self.thread.log_order.clone().lock_owned().await;
+        let store = move || {
+            let _order = order;
+            let store = lock(&log).writer()?.images().clone();
+            let images = images.iter();
+            store.store(images.map(|(data, mime)| (data.as_slice(), extension(mime))))
+        };
+        blocking(move || Ok(store())).await?.map_err(log_failure)
     }
 
     /// Runs a call of one of cielR's own tools. The second value is `run_call`'s.
