@@ -454,7 +454,7 @@ pub enum ToolCallContent<'a> {
 }
 
 impl SessionUpdate<'_> {
-    /// The length of the texts of its diffs.
+    /// The length of its images and the texts of its diffs.
     pub fn long_texts(&self) -> usize {
         let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
             return 0;
@@ -464,6 +464,9 @@ impl SessionUpdate<'_> {
                 ToolCallContent::Diff {
                     old_text, new_text, ..
                 } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
+                ToolCallContent::Content {
+                    content: ContentBlock::Image { data, .. },
+                } => data.len(),
                 ToolCallContent::Content { .. } => 0,
             })
             .sum()
