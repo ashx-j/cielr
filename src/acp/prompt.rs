@@ -514,6 +514,38 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_file_reaches_the_model_as_the_path_the_system_opens() {
+        let scratch = Scratch::new();
+        let catalog = catalog(&scratch);
+        #[cfg(unix)]
+        let system = [
+            ("file:///home/a%20b/%C3%BC.rs", "/home/a b/ü.rs"),
+            ("file:///home/a b/ü.rs", "/home/a b/ü.rs"),
+            ("file:///home/50%25%23%3F.rs", "/home/50%#?.rs"),
+            ("file:///home/%2541.rs#L1", "/home/%41.rs#L1"),
+            ("file:///C:/a%20b.rs", "/C:/a b.rs"),
+        ];
+        #[cfg(windows)]
+        let system = [
+            ("file:///C:/a%20b/%C3%BC.rs", r"C:\a b\ü.rs"),
+            ("file:///C:/a b/ü.rs", r"C:\a b\ü.rs"),
+            ("file:///C:/50%25%23.rs", r"C:\50%#.rs"),
+            ("file:///C:/%2541.rs#L1", r"C:\%41.rs#L1"),
+            ("file:///c%3A/a%20b.rs", r"c:\a b.rs"),
+        ];
+        // No text can hold the first name, and the second would end the line.
+        let kept = ["file:///C:/%FF.rs", "file:///C:/a%0Ab.rs"].map(|uri| (uri, uri));
+        for (uri, expected) in system.into_iter().chain(kept) {
+            let link = ContentBlock::ResourceLink {
+                uri: Cow::Borrowed(uri),
+                name: Cow::Borrowed("a"),
+            };
+            let built = build(1, vec![link], None, Latest::new(), &catalog).unwrap();
+            assert_eq!(texts(built), [expected], "{uri}");
+        }
+    }
+
+    #[test]
     fn a_prompt_of_an_attachment_alone_is_the_users() {
         let scratch = Scratch::new();
         let catalog = catalog(&scratch);
