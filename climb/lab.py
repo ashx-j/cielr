@@ -1,7 +1,7 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
 Usage: lab.py <binary> <scenario> [--real] [--far [MS]] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
-Scenarios: start, turn, long, stream, fleet, recorded. Prints CPU, memory and times. Not the exam and not the judge.
+Scenarios: start, turn, long, stream, fleet, recorded, search. Prints CPU, memory and times. Not the exam and not the judge.
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
 a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
@@ -11,6 +11,7 @@ costs nothing next to one on the same machine. In ab.py it is `start+real+far` o
 `recorded` replays how the real provider sent 3 answers on 2026-12-25 (climb/reads): each network read comes at its time, with its bytes
 and its number of events. It takes 50 s: a turn with the 3 as tool calls, then 3 turns with them as text. Every idea about streamed
 answers shows its gain here, because the provider sends bursts of 1 to 10 reads about every 320 ms, and not 1 piece every 5 ms.
+`search` plays ls, find and grep in a project with git's files (search.py). The other scenarios search only a plain folder.
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
 shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
@@ -418,6 +419,7 @@ def main():
             x = l.start(); x.new(); l.model.piece = 0.005; c0 = x.cpu(); x.turn([[{"text": l.text(6000)}]]); n = len(x.ups); out = {"cpu": x.cpu() - c0, "updates": n, "us_per_piece": (x.cpu() - c0) * 1e3 / n}
             c0 = x.cpu(); w = l.write(); x.turn([[w], [{"text": "ok"}]]); k = len(cut(json.dumps(w["args"]))); out["args_us_per_piece"] = (x.cpu() - c0) * 1e3 / k; x.end()
         elif a.scenario == "recorded": out = recorded(l)
+        elif a.scenario == "search": import search; out = search.search(l, (HERE / "reads/node.gitignore").read_text())
         elif a.scenario == "fleet":
             xs = []
             for _ in range(5): x = l.start(); x.new(); x.turn([[l.read()], [l.bash()], *l.tools(), [{"text": l.text(300)}]]); x.turn(small(l)); xs.append(x)

@@ -96,6 +96,9 @@ release's, also not by a little.
   what comes back after it, exit, the network, the disk and leftovers. Repair each "worse" first, and add up what is "a bit" more.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
+- An idea about `ls`, `find` or `grep` shows in the scene `search`, a project with a `.git`, GitHub's `.gitignore` for Node, nested ones and
+  a `~/.gitconfig`. The others search a plain folder, where none of that costs anything. `python3 climb/samesearch.py <old> <new> <folder>...`
+  then compares what both binaries answer to random searches in real folders.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--real] [--far] [--pace] [--seed n]` also runs on a laptop, once.
   `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
   needs a build with symbols and frame pointers and never goes into a pull request.
