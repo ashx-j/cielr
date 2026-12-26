@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -159,7 +159,14 @@ impl Store {
     /// Reads `auth.json` without the lock. A missing file is an empty store.
     pub fn read(&self) -> io::Result<AuthFile> {
         let path = self.path();
-        let bytes = match fs::read(&path) {
+        // A new sign-in is a new file, so this one keeps its length and needs no read that finds its end.
+        let read = |file: File| {
+            let length = file.metadata()?.len();
+            let mut bytes = Vec::with_capacity(length as usize);
+            file.take(length).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = match File::open(&path).and_then(read) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(AuthFile::default()),
             Err(error) => return Err(error),
