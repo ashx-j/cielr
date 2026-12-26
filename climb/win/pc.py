@@ -70,7 +70,9 @@ winlab.Model = Model
 
 class Lab(winlab.Lab):
     folder = None
-    def env(self): return super().env() | {"CIELR_TEST_RESPONSES_URL": f"https://localhost:{self.model.port}/v1/responses"}
+    def env(self):
+        """Without CIELR_BASH_PATH, so cielR finds Git's bash as on any PC."""
+        return {k: v for k, v in super().env().items() if k != "CIELR_BASH_PATH"} | {"CIELR_TEST_RESPONSES_URL": f"https://localhost:{self.model.port}/v1/responses"}
     def start(self, args=("acp", "--route", "chatgpt")): x = Acp(self, [str(self.bin), *args], self.env()); RUNNING.append(x); return x
     def close(self): stop(self); self.model.sock.close(); self.model.sock6.close(); winlab.clear(self.dir)
 
