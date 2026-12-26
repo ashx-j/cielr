@@ -86,6 +86,8 @@ release's, also not by a little.
 - `ab`'s last line, "in the exam's mix", ranks ideas: total CPU with the exam's shares (`long` 55%, `turn+pace` 35%), and start, turn and resume above what a bare client
   needs. The smallest of the 4 is the headline. Never tune for it. It needs `start turn turn+pace long fleet`, and most pieces of the paced turn are tool arguments, not text.
   It reads too high. For d17b39ec and 05237c08: CPU 1.20 and 1.20 (exam 1.16, 1.13), start 1.21, 1.22 (1.15, 1.10), turn 1.21, 1.26 (1.18, 1.18), resume 1.42, 1.38 (1.16, 1.20).
+- Show every idea about streamed answers also in the scene `recorded`, which replays the packets of the real provider. It sends bursts of 1 to 10
+  reads about every 320 ms with about 5 events in each read, while `+pace` sends 1 event every 5 ms. A nap that saved 14% there would save almost nothing here.
 - Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
   climb/differ.py on 3 runners with 25 random seeds each. It prints every difference with its seed and case. To see one again, give
   the seeds and the case after it: `... 25 'steer,mcp*'`, or run `python3 climb/differ.py <main> <new> --only steer --seed 20` once.
@@ -94,6 +96,9 @@ release's, also not by a little.
   what comes back after it, exit, the network, the disk and leftovers. Repair each "worse" first, and add up what is "a bit" more.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
+- An idea about `ls`, `find` or `grep` shows in the scene `search`, a project with a `.git`, GitHub's `.gitignore` for Node, nested ones and
+  a `~/.gitconfig`. The others search a plain folder, where none of that costs anything. `python3 climb/samesearch.py <old> <new> <folder>...`
+  then compares what both binaries answer to random searches in real folders.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--real] [--far] [--pace] [--seed n]` also runs on a laptop, once.
   `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
   needs a build with symbols and frame pointers and never goes into a pull request.
