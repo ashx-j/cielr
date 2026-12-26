@@ -443,6 +443,7 @@ fn a_fork_into_a_missing_folder_fails_its_prompt_and_works_once_the_folder_is_th
         let lines = forked.turn(2, &fork, "Second prompt.").await;
         let error = &lines.last().unwrap()["error"]["data"];
         assert_eq!(error["class"], "claude_unavailable", "{error}");
+        assert_eq!(error["retryable"], false, "{error}");
         fs::create_dir(&gone).unwrap();
         forked.turn(3, &fork, "Third prompt.").await;
         assert_last_holds(&server, &[("First prompt.", 1), ("Second prompt.", 0)]);

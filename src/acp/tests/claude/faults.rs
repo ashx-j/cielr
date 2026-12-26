@@ -220,9 +220,57 @@ fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
             let lines = cielr.turn(1, &session, "Hello.").await;
             let error = &lines.last().unwrap()["error"];
             assert_eq!(error["data"]["class"], class, "{error}");
+            assert_eq!(error["data"]["retryable"], false, "{error}");
             let message = error["message"].as_str().unwrap();
             assert!(message.contains(named), "{message}");
             assert!(!message.contains("logout"), "{message}");
+            cielr.acp.end().await;
+        }
+    });
+}
+
+/// A client that sends a prompt again by itself would never stop while the user has to act.
+#[cfg(unix)]
+#[test]
+fn only_a_claude_code_that_can_work_again_by_itself_is_worth_a_retry() {
+    let about = |version: &str, provider: &str| {
+        let account = json!({"apiProvider": provider, "subscriptionType": "Claude Max"});
+        json!({"claude_code_version": version, "account": account, "effective": {}})
+    };
+    run(LIMIT, async {
+        for (case, retryable) in [
+            ("missing", false),
+            ("not a program", false),
+            ("too old", false),
+            ("another provider", false),
+            ("exits at its start", false),
+            ("exits in a turn", true),
+        ] {
+            let scratch = Scratch::new();
+            let program = match case {
+                "missing" => scratch.dir.join("nowhere/claude"),
+                "not a program" => {
+                    scratch.write("claude.txt", "");
+                    scratch.dir.join("claude.txt")
+                }
+                "too old" => scripted_as(&scratch, &about("2.1.200", "firstParty"), ""),
+                "another provider" => scripted_as(&scratch, &about("2.1.322", "bedrock"), ""),
+                "exits at its start" => {
+                    let program = scripted(&scratch, "");
+                    let script = fs::read_to_string(&program).unwrap();
+                    let broken = script.replace("import sys, json", "import nothing");
+                    fs::write(&program, broken).unwrap();
+                    program
+                }
+                _ => scripted(&scratch, "        sys.exit(1)"),
+            };
+            let server = FakeServer::start(vec![]).await;
+            let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            let lines = cielr.turn(1, &session, "Hello.").await;
+            let data = &lines.last().unwrap()["error"]["data"];
+            assert_eq!(data["class"], "claude_unavailable", "{case}: {data}");
+            assert_eq!(data["retryable"], retryable, "{case}: {data}");
             cielr.acp.end().await;
         }
     });
@@ -709,6 +757,7 @@ fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
             let lines = cielr.turn(1, &session, "Hello.").await;
             let answer = lines.last().unwrap();
             assert_eq!(answer["error"]["data"]["class"], "internal", "{name}");
+            assert_eq!(answer["error"]["data"]["retryable"], false, "{name}");
             assert_eq!(kept(answer), echoed, "{name}");
             if name == "an unreadable tool call" {
                 assert_eq!(answer["error"]["message"], "error r1");

@@ -204,6 +204,7 @@ fn a_failed_compaction_is_reported_and_the_turn_goes_on() {
             say_full("Amber."),
             refuse(500, "api_error", "The summary broke.", &[]),
             say("3"),
+            refuse(500, "api_error", "The summary broke.", &[]),
             refuse(401, "authentication_error", "Expired.", &[]),
             refuse(401, "authentication_error", "Expired.", &[]),
         ];
@@ -218,10 +219,13 @@ fn a_failed_compaction_is_reported_and_the_turn_goes_on() {
         assert_eq!(text(&lines), "3");
         assert_eq!(count(&requests(&server)[3], "First prompt."), 1);
 
-        let lines = cielr.turn(4, &session, "/compact").await;
-        update(&lines, "failed");
-        let answer = lines.last().unwrap();
-        assert_eq!(answer["error"]["data"]["class"], "auth", "{answer}");
+        for (id, class, retryable) in [(4, "overloaded", true), (5, "auth", false)] {
+            let lines = cielr.turn(id, &session, "/compact").await;
+            update(&lines, "failed");
+            let data = &lines.last().unwrap()["error"]["data"];
+            assert_eq!(data["class"], class, "{data}");
+            assert_eq!(data["retryable"], retryable, "{data}");
+        }
         cielr.end().await;
     });
 }
@@ -696,7 +700,9 @@ fn a_context_that_fills_after_each_compaction_ends_the_turn_with_advice_for_ciel
         cielr.turn(1, &session, "First prompt.").await;
         cielr.turn(2, &session, "Second prompt.").await;
         let lines = cielr.turn(3, &session, "Third prompt.").await;
-        let message = lines.last().unwrap()["error"]["message"].as_str().unwrap();
+        let error = &lines.last().unwrap()["error"];
+        assert_eq!(error["data"]["class"], "context_overflow", "{error}");
+        let message = error["message"].as_str().unwrap();
         assert!(message.ends_with("or go on in a new thread."), "{message}");
         assert!(!message.contains("/clear"), "{message}");
         cielr.end().await;
