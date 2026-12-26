@@ -12,8 +12,10 @@ use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
 use crate::session::record::Asked;
 
-/// What the model reads after a form the user declined, cancelled or never saw.
-pub const NOT_ANSWERED: &str = "The user did not answer.";
+/// What the model reads after a form the user declined or cancelled.
+const NOT_ANSWERED: &str = "The user did not answer.";
+
+const NOT_ASKED: &str = "The user did not see the questions, because they cannot be shown here. Ask in your answer instead, and end it there.";
 
 const TODOS_UPDATED: &str = "Todo list updated.";
 
@@ -132,6 +134,9 @@ pub async fn run(
         match input {
             Input::AskUser(AskArgs { questions }) => {
                 check(questions)?;
+                if !sink.shows_questions() {
+                    return Err(NOT_ASKED.into());
+                }
                 let reply = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,

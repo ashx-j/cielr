@@ -410,6 +410,11 @@ pub trait Sink {
         None
     }
 
+    /// Whether a user can see what `ask` asks.
+    fn shows_questions(&self) -> bool {
+        false
+    }
+
     /// Whether it wants `Event::ToolOutput`.
     fn shows_output(&self) -> bool {
         false

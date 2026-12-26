@@ -2412,6 +2412,10 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
+    fn shows_questions(&self) -> bool {
+        true
+    }
+
     async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<user::Reply> {
         if self.cancel {
             self.thread.interrupt();
