@@ -818,14 +818,17 @@ fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read
         run(LIMIT, async {
             // More than a pipe holds, so its lines wait for the client.
             let text = "a".repeat(100_000);
-            let write =
-                |path| json!([{"name": "write", "arguments": {"path": path, "content": text}}]);
-            let server = FakeServer::start(vec![
-                calls_reply(0, write("read")),
-                text_reply("Done."),
-                calls_reply(1, write("unread")),
-                text_reply("Done."),
-            ])
+            let mut requests = 0;
+            // The first request of each turn gets a call that writes `<turn>.txt`.
+            let server = FakeServer::answering(move |_| {
+                requests += 1;
+                if requests % 2 == 0 {
+                    return text_reply("Done.");
+                }
+                let path = format!("{}.txt", requests / 2 + 1);
+                let input = json!({"path": path, "content": text});
+                calls_reply(requests, json!([{"name": "write", "arguments": input}]))
+            })
             .await;
             let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
             command.env(TEST_RESPONSES_URL_ENV, server.url());
@@ -835,18 +838,38 @@ fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read
             let session = acp.new_session(&scratch).await;
             acp.set_option(3, &session, "mode", "full").await;
 
-            acp.send(&[prompt_request(4, &session, "Write it.")]).await;
-            let path = scratch.work().join("read");
-            while fs::metadata(&path).map_or(0, |file| file.len()) < 100_000 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            // On a slow machine cielR may stop to wait before the test looks. Such a turn says
+            // nothing, so another one is played.
+            let mut turn = 0;
+            loop {
+                turn += 1;
+                assert!(turn <= 20, "every look came too late");
+                let id = 10 + turn;
+                acp.send(&[prompt_request(id, &session, "Write it.")]).await;
+                let path = scratch.work().join(format!("{turn}.txt"));
+                let mut unwritten = Instant::now();
+                loop {
+                    let now = Instant::now();
+                    if fs::metadata(&path).is_ok_and(|file| file.len() == 100_000) {
+                        break;
+                    }
+                    unwritten = now;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(TOLD_WAIT / 3).await;
+                let requests = server.seen().len() as u64;
+                let in_time = unwritten.elapsed() < TOLD_WAIT;
+                let first = requests == 2 * turn - 1;
+                assert!(first || !in_time, "the provider heard of it first");
+                acp.lines_until(|line| line["id"] == id).await;
+                assert_eq!(server.seen().len() as u64, 2 * turn);
+                if in_time {
+                    break;
+                }
             }
-            tokio::time::sleep(TOLD_WAIT / 3).await;
-            assert_eq!(server.seen().len(), 1, "the provider heard of it first");
-            acp.lines_until(|line| line["id"] == 4).await;
-            assert_eq!(server.seen().len(), 2);
 
             acp.send(&[prompt_request(5, &session, "Write it.")]).await;
-            while server.seen().len() < 4 {
+            while (server.seen().len() as u64) < 2 * turn + 2 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             acp.lines_until(|line| line["id"] == 5).await;
@@ -1752,6 +1775,14 @@ fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
 
 #[test]
 fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
+    // cielR stops to wait at some time. On a slow machine the folder may change only after that,
+    // which says nothing, so the test is played again.
+    let told = (0..5).any(|_| changed_while_a_write_waits());
+    assert!(told, "every change came too late");
+}
+
+/// `false` when the write ran before the folder changed, because its wait was over.
+fn changed_while_a_write_waits() -> bool {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let (user, folder) = (scratch.dir.join("user"), scratch.work().join("d"));
@@ -1768,9 +1799,14 @@ fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
             text_reply("Stopped."),
         ];
         let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        let before = Instant::now();
         acp.send(&[prompt_request(3, &session, "Go.")]).await;
         wait_for_requests(&server, 1).await;
         tokio::time::sleep(UNREAD_WAIT / 4).await;
+        if folder.join("f.txt").exists() {
+            assert!(before.elapsed() >= UNREAD_WAIT, "the write did not wait");
+            return false;
+        }
         fs::remove_dir(&folder).unwrap();
         fs::rename(&link, &folder).unwrap();
         let asked = acp.next_where(asks_permission).await;
@@ -1780,7 +1816,8 @@ fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
         acp.next_where(|line| line["id"] == 3).await;
         acp.end().await;
         assert!(!user.join("f.txt").exists());
-    });
+        true
+    })
 }
 
 #[test]
