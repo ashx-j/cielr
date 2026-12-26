@@ -208,20 +208,31 @@ fn a_tool_call_names_its_tool_and_line_and_no_unknown_window_is_shown_but_to_cie
 }
 
 #[test]
-fn an_error_for_a_notification_gets_no_answer() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let server = FakeServer::start(Vec::new()).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        acp.client = "toad";
-        acp.initialize().await;
-        let error = json!({"code": -32602, "message": "Not a SessionUpdate."});
-        acp.send(&[
-            json!({"jsonrpc": "2.0", "id": null, "error": error}),
-            json!({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}),
-        ])
-        .await;
-        assert_eq!(acp.next().await["id"], 1);
-        acp.end().await;
-    });
+fn an_error_for_a_notification_gets_no_answer_but_from_ciel() {
+    for (client, answered) in [("toad", false), ("t3-code", true)] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(Vec::new()).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = client;
+            acp.initialize().await;
+            let error = json!({"code": -32602, "message": "Not a SessionUpdate."});
+            acp.send(&[
+                json!({"jsonrpc": "2.0", "id": null, "error": error}),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "session/close",
+                    "params": {"sessionId": new_id()}}),
+            ])
+            .await;
+            if answered {
+                let message = "The line has no method and no id.";
+                assert_eq!(
+                    acp.next().await,
+                    json!({"jsonrpc": "2.0", "id": null,
+                        "error": {"code": -32600, "message": message}})
+                );
+            }
+            assert_eq!(acp.next().await["id"], 1);
+            acp.end().await;
+        });
+    }
 }
