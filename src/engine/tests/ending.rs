@@ -64,6 +64,38 @@ fn a_prompt_is_not_kept_when_the_sync_of_its_only_answer_fails() {
     });
 }
 
+/// The client may hear of the failure right after, and then the power goes.
+#[test]
+fn a_turn_that_fails_after_its_first_text_is_on_the_disk_when_it_ends() {
+    let failed = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"busy"}}}"#;
+    let text = delta("ok");
+    for replies in [
+        vec![Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, &text])),
+            Chunk::Cut,
+        ])],
+        vec![Reply::sse(&[CREATED, &text, failed])],
+        vec![
+            answer(&[call("call_1", "ls", json!({}))]),
+            Reply::sse(&[CREATED, &text, failed]),
+        ],
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(replies).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let (result, seen) = turn(&thread, "hi").await;
+            assert!(result.is_err());
+            assert!(seen.contains(&Seen::Text("ok".to_owned())), "{seen:?}");
+            assert_eq!(thread.unsynced(), 0);
+            let lines = since_first_prompt(&scratch, thread.id());
+            assert_eq!(lines[0]["user"]["content"][0]["text"], "hi", "{lines:?}");
+            assert!(lines.last().unwrap().get("turn_end").is_some(), "{lines:?}");
+        });
+    }
+}
+
 #[test]
 fn an_interrupt_while_the_last_answer_is_logged_ends_the_turn_cancelled() {
     let scratch = Scratch::new();

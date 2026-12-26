@@ -45,10 +45,9 @@ pub mod native;
 mod tests;
 
 use std::cell::RefCell;
-use std::future::poll_fn;
 use std::mem;
 use std::path::Path;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -64,7 +63,7 @@ use crate::session;
 use crate::session::record::{Asked, Header, HeldBlock, Subject};
 use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
+use crate::tools::{Input, MOVED, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -470,11 +469,6 @@ pub enum Event<'a> {
     TextLost {
         bytes: usize,
     },
-    /// The same on the native routes, where the turn itself asks again. The next text starts a new
-    /// paragraph for the client.
-    AnswerLost {
-        bytes: usize,
-    },
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
     /// session log and the model's answer to the request it went in began. On route `claude`,
@@ -664,18 +658,6 @@ async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>,
         None => Err(UNREACHABLE.to_owned()),
         target => Ok(target),
     }
-}
-
-/// What `step` gives, and whether it had to wait for it.
-async fn with_wait<T>(step: impl Future<Output = T>) -> (T, bool) {
-    let mut step = pin!(step);
-    let mut waited = false;
-    let given = poll_fn(|cx| {
-        let polled = step.as_mut().poll(cx);
-        waited |= polled.is_pending();
-        polled
-    });
-    (given.await, waited)
 }
 
 /// Inlined, so that a large step is made on the heap and no stack frame holds it. A process keeps

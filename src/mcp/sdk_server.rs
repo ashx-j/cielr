@@ -11,7 +11,6 @@
 
 use std::borrow::Cow;
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
@@ -20,7 +19,6 @@ use super::toolbox::{Offers, SEARCH};
 use super::user::FIND_TOOLS;
 use super::warn;
 use crate::identity;
-use crate::image::BASE64;
 use crate::limits::{CLAUDE_TOOL_RESULT_MAX_CHARS, MCP_TOOL_NAME_MAX_BYTES};
 use crate::model::schema;
 use crate::tools::{Content, Tool, ToolOutput};
@@ -106,7 +104,7 @@ impl Reply {
             },
             #[serde(rename_all = "camelCase")]
             Image {
-                data: String,
+                data: &'a str,
                 mime_type: &'a str,
             },
         }
@@ -118,10 +116,7 @@ impl Reply {
         }
         let content = output.content.iter().map(|content| match content {
             Content::Text(text) => Block::Text { text },
-            Content::Image { mime_type, data } => Block::Image {
-                data: BASE64.encode(&**data),
-                mime_type,
-            },
+            Content::Image { mime_type, data } => Block::Image { data, mime_type },
         });
         let result = CallResult {
             content: content.collect(),

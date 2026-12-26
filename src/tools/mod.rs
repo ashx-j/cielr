@@ -45,6 +45,7 @@ use serde_json::Number;
 use tokio::sync::watch;
 
 use crate::engine::on_heap;
+use crate::image::Image;
 use crate::tasks;
 
 pub use read::{has_image_end, image_type};
@@ -68,7 +69,7 @@ pub enum Content {
     /// disk at the same time.
     Image {
         mime_type: &'static str,
-        data: Arc<Vec<u8>>,
+        data: Arc<Image>,
     },
 }
 
@@ -145,8 +146,18 @@ impl CancelSignal {
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
 /// started. A background command keeps running. The tools that talk to the user run through
-/// [`user::run`] instead. `may` is `change`'s.
+/// [`user::run`] instead.
 pub async fn run(
+    input: Input,
+    call_id: &str,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
+    run_within(input, MayChange::Anything, call_id, ctx, cancel).await
+}
+
+/// The same for a call that may change only what `may` says.
+pub async fn run_within(
     input: Input,
     may: MayChange,
     call_id: &str,
@@ -485,7 +496,6 @@ pub(crate) mod test_support {
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         super::run(
             super::Input::parse(super::find(name), &arguments.to_string()),
-            super::MayChange::Anything,
             "call_1",
             ctx,
             &CancelSignal::default(),

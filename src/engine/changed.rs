@@ -24,8 +24,6 @@ use crate::tools::{self, Input, MayChange, Private, ToolContext, ToolOutput, fai
 pub(super) struct Granted {
     /// Where a `write` or `edit` lands.
     pub target: Option<Target>,
-    /// The call runs wherever its path leads, as in mode `full`.
-    pub anywhere: bool,
     /// The user or a review saw this very call, so what it writes needs no other review.
     pub approved: bool,
     /// An `allow_always` of the user covers the call.
@@ -43,7 +41,6 @@ pub(super) struct Granted {
 impl Granted {
     pub fn may_change(&self) -> MayChange {
         match &self.target {
-            _ if self.anywhere => MayChange::Anything,
             Some(target) => MayChange::Only(target.path.clone()),
             None => MayChange::Nothing,
         }
@@ -96,9 +93,20 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
 
-    /// Runs `run`, a call that `is_write` or not. The log says beforehand that a file will hold
-    /// changes no review saw, and afterwards that an approved `write` replaced them.
+    /// Runs `run`, a call with `input`. The log says beforehand that a file will hold changes no
+    /// review saw, and afterwards that an approved `write` replaced them.
     async fn run_changing(
+        &self,
+        input: &Input,
+        granted: Granted,
+        run: impl Future<Output = ToolOutput>,
+    ) -> ToolOutput {
+        let is_write = matches!(input, Input::Write(_));
+        self.run_change(is_write, granted, run).await
+    }
+
+    /// The same without the input, which `run` may own.
+    async fn run_change(
         &self,
         is_write: bool,
         granted: Granted,
@@ -369,13 +377,6 @@ mod tests {
         );
         let other = scratch.path("other/a.txt");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "before");
-
-        let of_all = Granted {
-            anywhere: true,
-            ..of_1_file
-        };
-        assert!(run(&of_all).iter().all(|output| !output.is_error));
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "after");
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn read_image(
             Content::Text(format!("Read image file [{mime_type}]")),
             Content::Image {
                 mime_type,
-                data: Arc::new(bytes),
+                data: Arc::new(bytes.into()),
             },
         ],
         ..ToolOutput::default()
@@ -455,7 +455,7 @@ mod tests {
                 out.content[1],
                 Content::Image {
                     mime_type: "image/png",
-                    data: Arc::new(b"\x89PNG\r\n\x1a\nIEND".to_vec())
+                    data: Arc::new(b"\x89PNG\r\n\x1a\nIEND".to_vec().into())
                 }
             );
         });

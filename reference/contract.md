@@ -270,8 +270,6 @@ What this means for a client:
 
 **A failed wake turn.** The marker of a wake turn that failed says why, next to `turnEnd`: `"error": {"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`, with the values of "ACP: errors". Such a turn always sends its marker, also when it failed before any other update. A wake turn that ended well or was cancelled has no `error`, and neither has a prompt's turn, whose answer holds the failure. When a prompt joined the wake turn, the marker has the `error` and the prompt gets its error answer too. In every wake turn the last `usage_update` waits until the turn is over, because the turn can still fail while cielR writes its log.
 
-**A broken answer.** This is about the native routes. When the connection breaks in the middle of an answer, or the provider reports a failure of its own inside it, the turn goes on and cielR asks the model again. The client has the text and thinking of the broken answer already, and the new answer follows as more chunks. When the client was shown a text, cielR sends a paragraph break (`\n\n`) before the next one. Nothing else marks the break. On routes `chatgpt` and `openai` the prompt is written to the log at the break. On route `anthropic` it is written once a later answer ends or the turn does, because the model can still refuse it. The model's history holds only the new answer, `usage` leaves the broken one out, and none of its calls ran or reached the client. The prompt fails after 3 more tries in a row that broke off, and after 1 on a key.
-
 **The prompt's turn.** Every answer to `session/prompt` names the turn the prompt started or joined, with the id that turn's updates carry: `"turnId": "<id>"` in `_meta.cielr` next to `kept` on a result, and next to `kept` in the error's `data`. A turn that sends no update and that no answer named has no id on the wire. Ciel tells its prompt's turn from a wake turn by this id.
 
 - A prompt that arrives while no turn runs starts a turn, and its answer names it.
@@ -522,10 +520,10 @@ A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<
 A failed prompt keeps the thread. The next prompt is a normal turn.
 
 - **`auth`.** Show the message, because it says what helps. Most often that is `cielr login <route>`. For a key from a variable it is the variable, and for a thread of another ChatGPT account it is `cielr login chatgpt --use <n>`.
-- **`rate_limit` and `overloaded`.** On the native routes cielR also asks again when such a failure comes inside an answer, as after a broken connection ("A broken answer"). The turn ends after the last of those tries.
+- **`rate_limit` and `overloaded`.** cielR retries only until the model's answer began. After that the first failure ends the turn.
 - **`context_overflow`.** On the Claude route the prompt stays kept ("Kept prompts").
 - **A lost connection** is class `internal` with `retryable` true.
-- **A provider that says nothing.** On the native routes cielR waits 120 s for the start of an answer and 300 s for each later event, and then asks again, up to 3 times on the ChatGPT route and once on the key routes. So a turn can send no update for 20 minutes or more and still be fine.
+- **A provider that says nothing.** cielR waits 120 s for the start of an answer, up to 4 times on the ChatGPT route and 2 times on the key routes. So a turn can send no update for 8 minutes or more and still be fine.
 - A request for a session that is not open has class `internal`, and a prompt's error then has no `kept`.
 
 These failures are about the request itself. They have a code of JSON-RPC and no `data`:

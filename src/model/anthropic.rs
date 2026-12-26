@@ -828,8 +828,9 @@ impl WireUsage {
 
 /// What an event of the stream was.
 pub(super) enum Heard {
-    /// The answer goes on.
+    /// Nothing the model wrote.
     Nothing,
+    Output,
     Finished(Finished),
     /// The provider reported a failure, which the event's data describes.
     Failed,
@@ -852,19 +853,19 @@ impl Message {
             }
             "content_block_start" => {
                 if let Some(block) = event.content_block {
-                    on_event(StreamEvent::Item);
+                    on_event(StreamEvent::ItemAdded(block));
                     let open = Open {
                         block: serde_json::from_str(block.get())?,
                         deltas: Vec::new(),
                     };
                     self.open.insert(event.index, open);
                 }
-                Ok(Heard::Nothing)
+                Ok(Heard::Output)
             }
             "content_block_delta" => {
                 let (Some(open), Some(delta)) = (self.open.get_mut(&event.index), event.delta)
                 else {
-                    return Ok(Heard::Nothing);
+                    return Ok(Heard::Output);
                 };
                 if let Some(text) = delta.text {
                     on_event(StreamEvent::TextDelta(&text));
@@ -880,20 +881,21 @@ impl Message {
                 if let Some(json) = delta.partial_json {
                     open.add("input", &json);
                 }
-                Ok(Heard::Nothing)
+                Ok(Heard::Output)
             }
             "content_block_stop" => {
                 let Some(open) = self.open.remove(&event.index) else {
-                    return Ok(Heard::Nothing);
+                    return Ok(Heard::Output);
                 };
                 if open.deltas.iter().any(|(field, _)| *field == "thinking") {
                     on_event(StreamEvent::ReasoningDelta("\n\n"));
                 }
                 if let Some(item) = open.finish() {
                     items.push(item);
-                    on_event(StreamEvent::Item);
+                    let item = items.last().expect("just pushed");
+                    on_event(StreamEvent::ItemDone(item));
                 }
-                Ok(Heard::Nothing)
+                Ok(Heard::Output)
             }
             "message_delta" => {
                 self.usage.update(event.usage.unwrap_or_default());
@@ -1136,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_breaks_off_before_it_showed_anything_is_paid_for_once_more() {
+    fn an_answer_that_breaks_off_once_it_began_is_not_asked_for_again() {
         let start = |index: u32, block: Value| {
             json!({"type": "content_block_start", "index": index, "content_block": block})
                 .to_string()
@@ -1168,8 +1170,9 @@ mod tests {
         let whole = || Reply::blocks(&[json!({"type": "text", "text": "Hi."})], "end_turn");
         run(LIMIT, async {
             for (replies, answered, streamed, requests) in [
-                (vec![cut(&silent), whole()], true, "Hi.", 2),
-                (vec![cut(&silent), cut(&silent), whole()], false, "", 2),
+                (vec![cut(&silent[..1]), whole()], true, "Hi.", 2),
+                (vec![cut(&silent[..2]), whole()], false, "", 1),
+                (vec![cut(&silent), whole()], false, "", 1),
                 (
                     vec![cut(&[&silent[..2], &[thought]].concat()), whole()],
                     false,
