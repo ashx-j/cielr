@@ -29,7 +29,7 @@ use super::{blocking, sdk_server, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
 use crate::prompt::repeats::hash;
-use crate::tools::user::{Choice, Question, Reply};
+use crate::tools::user::{Choice, Given, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 
 /// The one tool of the namespace `toolbox::SEARCH`.
@@ -185,9 +185,13 @@ impl UserServer {
     }
 
     /// Makes sure the user approved the server, with `ask` when they have not been asked. False
-    /// when they closed the form without an answer, or when someone else answered, so the caller
-    /// asks nothing more now.
-    pub async fn allow(&self, ask: &impl AsyncFn(&Question) -> Option<Reply>) -> bool {
+    /// when they closed the form without an answer that it offered, or when someone else answered, so
+    /// the caller asks nothing more now. Only with `for_good` they may approve it for the later sessions too.
+    pub async fn allow(
+        &self,
+        for_good: bool,
+        ask: &impl AsyncFn(&Question) -> Option<Reply>,
+    ) -> bool {
         let Some(question) = &self.question else {
             return true;
         };
@@ -205,28 +209,34 @@ impl UserServer {
             label: label.to_owned(),
             value: value.to_owned(),
         };
+        let mut options = vec![
+            choice("Always use it in this project", ALWAYS),
+            choice("Use it in this session", ONCE),
+            choice("Do not use it", "no"),
+        ];
+        if !for_good {
+            options.remove(0);
+        }
         let question = Question {
             question: question.clone(),
             header: format!("MCP server {}", self.namespace),
-            options: vec![
-                choice("Always use it in this project", ALWAYS),
-                choice("Use it in this session", ONCE),
-                choice("Do not use it", "no"),
-            ],
+            options,
             multi_select: false,
             allow_other: false,
         };
         let Some(reply) = ask(&question).await else {
             return false;
         };
-        let answer = reply.answers.first().and_then(|values| values.first());
-        let allowed = match answer.map(String::as_str) {
+        let chosen = match reply.answers.first().map(Vec::as_slice) {
             // In a delegated thread another agent may answer.
-            _ if reply.by_other => return false,
-            Some(ALWAYS | ONCE) if !reply.by_user => Allowed::No(
+            Some([Given::Chosen(value)]) if !reply.by_other => value.as_str(),
+            _ => return false,
+        };
+        let allowed = match chosen {
+            ALWAYS | ONCE if !reply.by_user => Allowed::No(
                 "cielR was not told that the user gave the approval. They can add the server to the mcp.json in cielR's own folder instead",
             ),
-            Some(ALWAYS) => {
+            ALWAYS if for_good => {
                 let (folders, key) = (self.folders.clone(), self.key.clone());
                 let name = self.namespace.clone();
                 let kept =
@@ -236,7 +246,7 @@ impl UserServer {
                 }
                 Allowed::Yes
             }
-            Some(ONCE) => Allowed::Yes,
+            ONCE => Allowed::Yes,
             _ => Allowed::No("the user does not want it"),
         };
         self.allowed.set(allowed);

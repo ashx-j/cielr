@@ -152,7 +152,7 @@ pub struct ConfigOptionsResponse {
 
 /// One option of "ACP: config options", in activation answers, `session/set_config_option`
 /// answers and `config_option_update`.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
@@ -168,7 +168,7 @@ pub struct ConfigOption {
 }
 
 /// The category of the 3 options every route has.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigCategory {
@@ -178,7 +178,7 @@ pub enum ConfigCategory {
 }
 
 /// Every option is a select.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigKind {
@@ -186,7 +186,7 @@ pub enum ConfigKind {
 }
 
 /// One choice of a select option.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct ConfigValue {
     pub value: String,
@@ -244,7 +244,7 @@ pub struct Usage {
     pub thought_tokens: u64,
 }
 
-/// `data` of a `-32000` error, inside `RpcError::Failed`, and `error` of a `TurnMark`.
+/// `data` of `RpcError::Failed` and `RpcError::Coded`, and `error` of a `TurnMark`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +263,12 @@ pub struct ErrorData {
     /// ISO 8601. Only when the provider gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
+    /// `reset_at` under ACP's name. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    /// The session of the request, when it is not there or not open. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// The error classes of "ACP: errors". Model clients fail with them too (`model::ModelError`).
@@ -376,6 +382,9 @@ pub struct ToolCall<'a> {
     pub locations: Vec<ToolCallLocation<'a>>,
     #[cfg_attr(test, serde(deserialize_with = "raw_json"))]
     pub raw_input: RawJson<'a>,
+    /// Only in a permission request, and not for Ciel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<ToolCallContent<'a>>,
 }
 
 /// A tool call's `kind`, by tool as the contract's table gives it.

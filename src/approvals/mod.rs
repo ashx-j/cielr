@@ -64,7 +64,7 @@ use crate::prompt::instructions::without_verbatim_prefix;
 use crate::session::record::{
     Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
-use crate::tools::user::{Choice, Question, Reply, takes_typed};
+use crate::tools::user::{Choice, Given, Question, Reply};
 use crate::tools::{self, Input, Tool, ToolId, same_path};
 
 mod access;
@@ -476,24 +476,30 @@ pub fn clipped(text: &str, max: usize) -> Option<String> {
 /// The `Asked` record of the answers to `questions` in `reply`, none for a question left blank.
 /// `None` when every question was.
 pub fn answered(questions: &[Question], reply: &Reply) -> Option<Asked> {
-    let typing = takes_typed(questions);
     let kept = |text: &str| clip(text.trim(), REVIEW_USER_MESSAGE_MAX_CHARS).into_owned();
     let answers: Vec<Answered> = (questions.iter().zip(&reply.answers))
-        .filter(|(_, values)| !values.is_empty())
-        .map(|(question, values)| Answered {
+        .filter(|(_, given)| !given.is_empty())
+        .map(|(question, given)| Answered {
             question: kept(&format!("{}: {}", question.header, question.question)),
-            answers: (values.iter())
-                .map(|value| {
-                    let fits: Vec<&Choice> = (question.options.iter())
-                        .filter(|option| option.value.trim() == value.trim())
-                        .collect();
-                    let same = fits
-                        .iter()
-                        .any(|option| option.label.trim() == value.trim());
-                    let typed = fits.is_empty() || (typing && !question.multi_select && !same);
+            answers: (given.iter())
+                .map(|given| {
+                    let text = given.text().trim();
+                    let fits: Vec<&Choice> = match given {
+                        Given::Typed(_) => Vec::new(),
+                        Given::Chosen(_) | Given::ChosenOrTyped(_) => (question.options.iter())
+                            .filter(|option| option.value.trim() == text)
+                            .collect(),
+                    };
+                    let typed = match given {
+                        Given::Typed(_) => true,
+                        Given::Chosen(_) => false,
+                        // Text that is also the label names the option either way.
+                        Given::ChosenOrTyped(_) => {
+                            !(fits.iter()).any(|option| option.label.trim() == text)
+                        }
+                    };
                     Answer {
-                        typed: typed
-                            .then(|| clip(value.trim(), ASKED_TYPED_MAX_CHARS).into_owned()),
+                        typed: typed.then(|| clip(text, ASKED_TYPED_MAX_CHARS).into_owned()),
                         options: fits.iter().map(|option| kept(&option.label)).collect(),
                     }
                 })

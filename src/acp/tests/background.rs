@@ -959,8 +959,6 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
             thread: engine.create(thread).await.unwrap(),
             catalog: Arc::new(Catalog::read(&scratch.work(), &homes)),
             models: Models(Vec::new()),
-            compaction: false,
-            notices: false,
         }));
         let wake = async {
             let prompt = prompt_request(3, session.id(), "Start it.");
