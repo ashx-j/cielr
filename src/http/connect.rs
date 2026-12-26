@@ -1,5 +1,6 @@
 //! From an address to an open link: the name lookup, the TCP connection, the proxy and TLS.
 
+use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -160,6 +161,18 @@ async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+/// The proxy wants a name and password, or others than it got.
+#[derive(Debug)]
+pub struct NoProxySignIn;
+
+impl fmt::Display for NoProxySignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("tunnel error: proxy authorization required")
+    }
+}
+
+impl std::error::Error for NoProxySignIn {}
+
 /// Asks the proxy at the end of `link` for a connection to the server of `url`.
 async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Result<()> {
     let refused = |why: &str| Err(io::Error::other(format!("tunnel error: {why}")));
@@ -186,7 +199,7 @@ async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Re
         match head::parse(&answer[..filled]) {
             Ok(None) => {}
             Ok(Some(head)) if head.status == 200 => return Ok(()),
-            Ok(Some(head)) if head.status == 407 => return refused("proxy authorization required"),
+            Ok(Some(head)) if head.status == 407 => return Err(io::Error::other(NoProxySignIn)),
             Ok(Some(_)) | Err(_) => return refused("unsuccessful"),
         }
     }
