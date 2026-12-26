@@ -151,9 +151,7 @@ fn first_present(
 /// BOM and trailing whitespace. A path that is not a file, or that `guard` refuses, is an error
 /// other than `NotFound`.
 fn read(path: &Path, guard: &Guard) -> io::Result<InstructionFile> {
-    if guard.refuses(path) {
-        return Err(io::Error::other("refused"));
-    }
+    guard.check(path)?;
     let (text, cut) = read_start(path, INSTRUCTION_FILE_MAX_BYTES)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();
     Ok(InstructionFile {

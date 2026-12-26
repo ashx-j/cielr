@@ -221,6 +221,7 @@ pub fn skills(guard: &Guard) -> Skills {
         guard.cwd.join(".claude").join("skills"),
         guard.cwd.join(".agents").join("skills"),
     ]);
+    roots.retain(|root| guard.check_links(root).is_ok());
     let read = |folder: &Path| read_skill(folder, guard);
     let (mut list, more) = collect(&roots, SKILLS_MAX, read, |skill| &skill.name);
     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -238,6 +239,7 @@ fn commands(guard: &Guard) -> Vec<Command> {
         guard.cwd.join(".cielr").join("commands"),
         guard.cwd.join(".claude").join("commands"),
     ]);
+    roots.retain(|root| guard.check_links(root).is_ok());
     let read = |file: &Path| read_command(file, guard);
     let (mut list, _) = collect(&roots, COMMANDS_MAX, read, |command| &command.name);
     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -376,9 +378,7 @@ fn loaded_body(path: &Path, guard: &Guard) -> Option<String> {
 
 /// The start of `path`, as `read_start` gives it, unless `guard` refuses it.
 fn read_allowed(path: &Path, limit: usize, guard: &Guard) -> Option<(String, bool)> {
-    if guard.refuses(path) {
-        return None;
-    }
+    guard.check(path).ok()?;
     read_start(path, limit).ok()
 }
 

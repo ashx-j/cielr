@@ -525,6 +525,32 @@ pub(crate) mod test_support {
         path.to_str().unwrap().replace('\\', r"\\")
     }
 
+    /// Makes `link` lead to `target`. `false` when Windows does not let this user make links.
+    #[cfg(windows)]
+    pub fn make_link(target: &Path, link: &Path) -> bool {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let made = match link.parent().unwrap().join(target).is_dir() {
+            true => symlink_dir(target, link),
+            false => symlink_file(target, link),
+        };
+        match made {
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                println!("skipped, since this user may not make links");
+                false
+            }
+            made => made.is_ok() || panic!("{made:?}"),
+        }
+    }
+
+    /// `path`, which is on a drive, by the drive's network share on this PC.
+    #[cfg(windows)]
+    pub fn over_network(path: &Path) -> PathBuf {
+        let (drive, rest) = path.to_str().unwrap().split_at(2);
+        format!(r"\\localhost\{}${rest}", &drive[..1]).into()
+    }
+
     /// Makes `link` lead to the folder `target`. On Windows a junction, which any user may make.
     pub fn link_folder(target: &Path, link: &Path) {
         #[cfg(unix)]
