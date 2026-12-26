@@ -278,17 +278,36 @@ fn a_sign_in_saved_during_a_refresh_waits_for_it_and_loses_nothing() {
     );
 }
 
+/// Asks for a token and is dropped when the refresh has reached OpenAI, as when Ciel cancels the
+/// prompt. The answer comes only after that.
+async fn drop_caller_during_refresh(chatgpt: &ChatGpt, fake: &FakeOAuth) {
+    fake.hold_tokens(true);
+    let thread = chatgpt.credentials(1);
+    let asked = async {
+        while fake.token_forms().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        token = thread.token() => panic!("a token before the answer: {token:?}"),
+        () = asked => {}
+    }
+    fake.hold_tokens(false);
+}
+
 #[test]
 fn a_refresh_whose_caller_is_dropped_still_saves_the_new_tokens() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "old", now() + 10)], 1);
-    fake.set_token_delay(Duration::from_millis(300));
     run(LIMIT, async {
-        let thread = chatgpt(&home, &fake).credentials(1);
-        // Dropped during the request, as when Ciel cancels the prompt.
-        let cut = tokio::time::timeout(Duration::from_millis(100), thread.token()).await;
-        assert!(cut.is_err());
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop_caller_during_refresh(&chatgpt(&home, &fake), &fake).await;
+        let is_old = || {
+            let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
+            tokens.access_token.expose() == "old"
+        };
+        while is_old() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     });
     let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
     assert_eq!(tokens.access_token.expose(), "access-1");
@@ -299,12 +318,9 @@ fn a_refresh_whose_caller_is_dropped_still_saves_the_new_tokens() {
 fn finish_refreshes_waits_for_a_refresh_whose_caller_is_dropped() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "old", now() + 10)], 1);
-    fake.set_token_delay(Duration::from_millis(300));
     run(LIMIT, async {
         let chatgpt = chatgpt(&home, &fake);
-        let thread = chatgpt.credentials(1);
-        let cut = tokio::time::timeout(Duration::from_millis(100), thread.token()).await;
-        assert!(cut.is_err());
+        drop_caller_during_refresh(&chatgpt, &fake).await;
         chatgpt.finish_refreshes().await;
     });
     let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
