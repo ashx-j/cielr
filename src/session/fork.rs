@@ -113,8 +113,13 @@ pub fn finish<B: Body>(
     };
     let paths = history.paths().clone();
     drop(history);
-    let _ = prune::delete(home, paths.id());
+    undo(home, paths.id());
     Err(unwritten(&paths, error))
+}
+
+/// Deletes the files of a fork that failed. Nothing may have its log open.
+pub fn undo(home: &Path, id: &str) {
+    let _ = prune::delete(home, id);
 }
 
 /// Whether a thread that `history` was forked from was compacted after the last turn they share.

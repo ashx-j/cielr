@@ -365,6 +365,7 @@ impl<C: Credentials> Engine for Native<C> {
                 },
                 None => settings,
             })
+            .inspect_err(|_| fork::undo(&home, &id))
         })
         .await?;
         Ok(self.open(opened))
