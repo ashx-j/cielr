@@ -71,19 +71,45 @@ pub fn rewrite(path: &Path, real: &Path) -> io::Result<(File, Option<Made>)> {
         Ok((file, is_new.then_some(Made { folder, name })))
     };
     let opened = Folder::at(folder, Purpose::Reach).and_then(open_in);
-    let Err(error) = opened else {
-        return opened;
-    };
-    for (missing, parent) in path.ancestors().skip(1).enumerate() {
-        match parent.symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+    match opened {
+        Err(_) if !missing_folders(path)?.is_empty() => make_folder(folder).and_then(open_in),
+        opened => opened,
+    }
+}
+
+/// Opens the file at the resolved path `real` to change it, and makes nothing.
+pub fn change(real: &Path) -> io::Result<File> {
+    let (folder, name) = split(real)?;
+    Folder::at(folder, Purpose::Reach)?.write(name)
+}
+
+/// Makes the folders that `path` leads through on its way to the resolved path `real`, as in
+/// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one outside of the folder that
+/// `real` is in, since a link may have led there.
+pub fn make_way(path: &Path, real: &Path) -> io::Result<()> {
+    let around = real.ancestors().skip(1).find(|folder| folder.is_dir());
+    for folder in missing_folders(path)?.into_iter().rev() {
+        let folder = super::real(folder)
+            .filter(|folder| around.is_some_and(|around| folder.starts_with(around)))
+            .ok_or(ErrorKind::NotFound)?;
+        make_folder(&folder)?;
+    }
+    Ok(())
+}
+
+/// The folders that `create_dir_all` would make for the file `path`, the innermost first. Fails as
+/// it does.
+fn missing_folders(path: &Path) -> io::Result<Vec<&Path>> {
+    let mut missing = Vec::new();
+    for folder in path.ancestors().skip(1) {
+        match folder.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => missing.push(folder),
             Err(error) => return Err(error),
-            Ok(_) if !parent.is_dir() => return Err(os::exists_already()),
-            Ok(_) if missing == 0 => return Err(error),
+            Ok(_) if !folder.is_dir() => return Err(os::exists_already()),
             Ok(_) => break,
         }
     }
-    make_folder(folder).and_then(open_in)
+    Ok(missing)
 }
 
 fn split(real: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -242,17 +268,22 @@ mod os {
             self.open(name, O_RDONLY)
         }
 
+        /// Opens the file `name` in this folder, which may be no link, to write it.
+        pub fn write(&self, name: &OsStr) -> io::Result<File> {
+            self.open(name, O_WRONLY)
+        }
+
         /// Opens the file `name` in this folder, which may be no link, to write it. Makes it if it is
         /// missing, and says whether it did.
         pub fn rewrite(&self, name: &OsStr) -> io::Result<(File, bool)> {
-            match self.open(name, O_WRONLY) {
+            match self.write(name) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 opened => return Ok((opened?, false)),
             }
             match self.open(name, O_WRONLY | O_CREAT | O_EXCL) {
                 // Something else may have made it meanwhile.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Ok((self.open(name, O_WRONLY)?, false))
+                    Ok((self.write(name)?, false))
                 }
                 made => Ok((made?, true)),
             }
@@ -477,6 +508,12 @@ mod os {
             opened.map(|(file, _)| file)
         }
 
+        /// Opens the file `name` in this folder, which may be no link, to write it.
+        pub fn write(&self, name: &OsStr) -> io::Result<File> {
+            let opened = self.open(name, GENERIC_WRITE, FILE_OPEN, FILE_NON_DIRECTORY_FILE);
+            opened.map(|(file, _)| file)
+        }
+
         /// Opens the file `name` in this folder, which may be no link, to write it. Makes it if it is
         /// missing, and says whether it did.
         pub fn rewrite(&self, name: &OsStr) -> io::Result<(File, bool)> {
@@ -662,7 +699,12 @@ mod tests {
     use crate::tools::{CancelSignal, Input, Private, change, find, real};
 
     /// Puts `b` in the place of `a` and back, without a pause, while `calls` runs again and again.
-    fn while_swapped(a: &Path, b: &Path, mut calls: impl FnMut(usize)) {
+    fn while_swapped(a: &Path, b: &Path, calls: impl FnMut(usize)) {
+        while_moved(|| swap(a, b), calls);
+    }
+
+    /// Runs `swap`, which says whether it did something, and `calls` again and again.
+    fn while_moved(swap: impl Fn() -> bool + Sync, mut calls: impl FnMut(usize)) {
         // Both sides look at the clock, so a call that fails the test leaves no thread behind.
         let time = if cfg!(windows) { 5000 } else { 1500 };
         let end = Instant::now() + Duration::from_millis(time);
@@ -670,7 +712,7 @@ mod tests {
             let swapping = scope.spawn(|| {
                 let mut swaps = 0;
                 while Instant::now() < end {
-                    swaps += usize::from(swap(a, b));
+                    swaps += usize::from(swap());
                 }
                 swaps
             });
@@ -774,6 +816,7 @@ mod tests {
         while_swapped(&folder, &link, |call| {
             let writes = [
                 "a.txt".to_owned(),
+                format!("way{call}/../a.txt"),
                 format!("new{call}.txt"),
                 format!("new{call}/a/b.txt"),
             ];
@@ -783,7 +826,7 @@ mod tests {
             for (tool, name, mut arguments) in writes.into_iter().chain([edit]) {
                 arguments["path"] = folder.join(&name).to_str().into();
                 let input = Input::parse(find(tool), &arguments.to_string());
-                let target = real_folder.join(name);
+                let target = real_folder.join(name.rsplit("../").next().unwrap());
                 let output = change(input, Some(&target), &ctx, &CancelSignal::default());
                 match output.is_error {
                     true => failed += 1,
@@ -856,6 +899,58 @@ mod tests {
     #[test]
     fn a_link_swapped_in_leads_no_undone_write_elsewhere() {
         failed_writes_are_undone_where_they_were_approved();
+    }
+
+    /// A folder that is away for moments. An `edit` that read its file before has nowhere to write.
+    #[test]
+    fn an_edit_makes_nothing_when_its_folder_is_moved_away() {
+        let scratch = Scratch::new();
+        let ctx = scratch.context();
+        let folder = scratch.path("project/folder");
+        let aside = scratch.path("aside");
+        fs::create_dir_all(&folder).unwrap();
+        write_file(&folder.join("a.txt"), "x");
+        let made_again = std::sync::atomic::AtomicUsize::new(0);
+        let move_away = || {
+            // Windows refuses while the file is open.
+            if fs::rename(&folder, &aside).is_err() {
+                return false;
+            }
+            for _ in 0..50 {
+                std::thread::yield_now();
+            }
+            if folder.exists() {
+                made_again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = fs::remove_dir_all(&folder);
+            }
+            while fs::rename(&aside, &folder).is_err() {
+                let _ = fs::remove_dir_all(&folder);
+            }
+            true
+        };
+        let (mut changed, mut failed) = (0, 0);
+        while_moved(move_away, |_| {
+            let edits = json!([{"oldText": "x", "newText": "x"}]);
+            let arguments = json!({"path": folder.join("a.txt").to_str(), "edits": edits});
+            let input = Input::parse(find("edit"), &arguments.to_string());
+            match change(input, None, &ctx, &CancelSignal::default()).is_error {
+                true => failed += 1,
+                false => changed += 1,
+            }
+        });
+        assert!(failed > 0, "{changed} changed, {failed} failed");
+        assert_eq!(made_again.into_inner(), 0);
+    }
+
+    #[test]
+    fn a_file_or_folder_that_is_gone_is_not_made_to_change_it() {
+        let scratch = Scratch::new();
+        let folder = scratch.0.canonicalize().unwrap();
+        for name in ["a.txt", "folder/a.txt"] {
+            let gone = super::change(&folder.join(name)).unwrap_err();
+            assert_eq!(gone.kind(), ErrorKind::NotFound, "{name}");
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     /// As in a container that knows no `openat2`.
@@ -937,17 +1032,66 @@ mod tests {
             let theirs = write_with_std(&scratches[1].0.join(&path));
             assert_eq!(ours, theirs.map_err(|error| error.to_string()), "{name}");
         }
-        let holds = |scratch: &Scratch| {
-            let mut paths: Vec<_> = (ignore::WalkBuilder::new(&scratch.0).hidden(false).build())
-                .map(|entry| {
-                    let path = entry.unwrap().into_path();
-                    let text = fs::read_to_string(&path).ok();
-                    (path.strip_prefix(&scratch.0).unwrap().to_owned(), text)
-                })
-                .collect();
-            paths.sort();
-            paths
-        };
         assert_eq!(holds(&scratches[0]), holds(&scratches[1]));
+    }
+
+    /// Every path in `scratch` with its text.
+    fn holds(scratch: &Scratch) -> Vec<(PathBuf, Option<String>)> {
+        let mut paths: Vec<_> = (ignore::WalkBuilder::new(&scratch.0).hidden(false).build())
+            .map(|entry| {
+                let path = entry.unwrap().into_path();
+                let text = fs::read_to_string(&path).ok();
+                (path.strip_prefix(&scratch.0).unwrap().to_owned(), text)
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// The system walks each part of a path, so `file/../other` is no way to `other` on Linux, and
+    /// `missing/../other` is one once `missing` was made. Windows drops both parts first.
+    #[test]
+    fn a_write_through_a_folder_and_back_does_what_std_does() {
+        let scratches = [Scratch::new(), Scratch::new()];
+        for scratch in &scratches {
+            fs::create_dir_all(scratch.path("folder/inner")).unwrap();
+            for name in ["file", "other", "folder/other"] {
+                write_file(&scratch.path(name), "before");
+            }
+            link_folder(&scratch.path("folder/inner"), &scratch.path("link"));
+        }
+        let ctx = scratches[0].context();
+        for name in [
+            "file/../other",
+            "file/../new",
+            "missing/../other",
+            "missing2/../new2",
+            "a/b/../../other",
+            "a2/../b2/new",
+            "folder/../other",
+            "link/../other",
+            "link/../new",
+            "link/missing/../../new3",
+            "file/a/../../other",
+        ] {
+            let arguments = json!({"path": name, "content": name});
+            let input = Input::parse(find("write"), &arguments.to_string());
+            let output = change(input, None, &ctx, &CancelSignal::default());
+            let ours = match output.is_error {
+                true => {
+                    let text = crate::tools::test_support::text(&output).to_owned();
+                    let start = format!("Could not write {name}: ");
+                    Err(text.strip_prefix(&start).unwrap_or(&text).to_owned())
+                }
+                false => Ok(output.diff.unwrap().old_text),
+            };
+            let path = scratches[1].0.join(name);
+            let theirs = fs::create_dir_all(path.parent().unwrap()).and_then(|()| {
+                let old = fs::read_to_string(&path).ok();
+                fs::write(&path, name).map(|()| old)
+            });
+            assert_eq!(ours, theirs.map_err(|error| error.to_string()), "{name}");
+            assert_eq!(holds(&scratches[0]), holds(&scratches[1]), "{name}");
+        }
     }
 }

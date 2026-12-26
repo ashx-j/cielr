@@ -18,8 +18,8 @@ use std::path::Path;
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
-use super::write::{read, replace};
-use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, resolve, text_output};
+use super::write::{fill, read};
+use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, open, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -82,9 +82,10 @@ pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolO
     let (bom, old_text) = split_bom(&raw);
     let new_text = apply(old_text, &args.edits, &args.path)?;
     let old = Some(raw.as_bytes());
+    let file = open::change(&real).map_err(|error| fail(&error))?;
     let written = match bom {
-        "" => replace(&path, &real, old, new_text.as_bytes()),
-        _ => replace(&path, &real, old, format!("{bom}{new_text}").as_bytes()),
+        "" => fill(file, None, old, new_text.as_bytes()),
+        _ => fill(file, None, old, format!("{bom}{new_text}").as_bytes()),
     };
     written.map_err(|error| fail(&error))?;
     let bom = bom.len();

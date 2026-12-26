@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,12 @@ pub fn replace(path: &Path, real: &Path, old: Option<&[u8]>, new: &[u8]) -> Resu
 
 /// Makes `new` the content of `file`. It writes over the old bytes, so a disk that is full takes
 /// nothing away, and undoes what it did when it fails.
-fn fill(mut file: File, made: Option<&Made>, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
+pub fn fill(
+    mut file: File,
+    made: Option<&Made>,
+    old: Option<&[u8]>,
+    new: &[u8],
+) -> Result<(), String> {
     // Something else may have made the file longer since it was read.
     let written = (file.write_all(new)).and_then(|()| file.set_len(new.len() as u64));
     let Err(error) = written else {
@@ -55,11 +60,46 @@ pub(super) fn undo(
     Ok("The file holds its old text")
 }
 
+/// Where `path` leads and what the file there holds, `None` when it is missing or can't be read.
+/// Makes the folders that `path` leads through and back. `target` is `change`'s.
+fn before(
+    path: &Path,
+    shown: &str,
+    target: Option<&Path>,
+    ctx: &ToolContext,
+) -> Result<(PathBuf, Option<Vec<u8>>), String> {
+    let fail = |error: io::Error| format!("Could not write {shown}: {error}");
+    let private = Private::of(ctx);
+    let (real, mut old) = private.open(path, shown)?;
+    is_approved(&real, target)?;
+    if old.is_err() && path.components().any(|part| part == Component::ParentDir) {
+        open::make_way(path, &real).map_err(fail)?;
+        // Only now the system finds a file behind `missing/..`.
+        let (now, again) = private.open(path, shown)?;
+        is_approved(&now, Some(&real))?;
+        old = again;
+    }
+    if old.is_err() && names_folder(path) {
+        // The system refuses it, and makes nothing.
+        let mut options = File::options();
+        let refused = options.write(true).create(true).truncate(false).open(path);
+        refused.map_err(fail)?;
+    }
+    Ok((real, old.and_then(read).ok()))
+}
+
+/// Whether `path` can only be a folder, as `~/a.txt/`. `real` gives the file for it.
+fn names_folder(path: &Path) -> bool {
+    let path = path.as_os_str().as_encoded_bytes();
+    match cfg!(windows) {
+        true => path.ends_with(b"/") || path.ends_with(br"\"),
+        false => path.ends_with(b"/") || path.ends_with(b"/."),
+    }
+}
+
 pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    let (real, old) = Private::of(ctx).open(&path, &args.path)?;
-    is_approved(&real, target)?;
-    let old = old.and_then(read).ok();
+    let (real, old) = before(&path, &args.path, target, ctx)?;
     replace(&path, &real, old.as_deref(), args.content.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", args.path))?;
     let old_text = old.map(|old| {
@@ -94,7 +134,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::fill;
-    use super::{open, replace, undo};
+    use super::{before, open, replace, undo};
     use crate::tools::real;
     use crate::tools::test_support::{Scratch, call, run_test, text};
 
@@ -155,6 +195,20 @@ mod tests {
         std::fs::write(&path, "another").unwrap();
         undo(file, made.as_ref(), None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"another");
+    }
+
+    #[test]
+    fn a_file_named_as_a_folder_is_not_written() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path("a.txt"), "before").unwrap();
+        for name in ["a.txt/", "new/"] {
+            // `Scratch::path` may drop the slash.
+            let path = format!("{}/{name}", scratch.0.display());
+            let refused = before(path.as_ref(), name, None, &scratch.context()).unwrap_err();
+            let theirs = std::fs::write(&path, "").unwrap_err();
+            assert_eq!(refused, format!("Could not write {name}: {theirs}"));
+        }
+        assert!(!scratch.path("new").exists());
     }
 
     #[test]
