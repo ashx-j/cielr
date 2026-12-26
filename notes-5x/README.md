@@ -15,6 +15,7 @@ Known floors: the bodies (346 MB) cost at least 219 ms of CPU, 6,000 paced piece
 
 - `costs-mix.md`: where level 3's CPU goes in the exam's mix.
 - `tool-table.md`: what 1 call of each tool costs in 3 real folders, and in which step.
+- `windows.md`: the same on a real Windows PC, with starts, memory, the disk and the virus scanner.
 - `inventory.md`, `inventory-2.md`: what an open thread holds.
 - `live-plan.md`: the WebSocket mode that sends only new items.
 - `climb-log.md`: every attempt so far, also the rejected ones.
