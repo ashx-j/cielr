@@ -19,8 +19,7 @@ use std::cell::{LazyCell, OnceCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
-use std::io::{self, Read};
-use std::path::Path;
+use std::io::Read;
 
 use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
@@ -33,7 +32,7 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, count, relative, resolve, text_output,
+    CancelSignal, Private, ToolContext, ToolOutput, count, open, relative, resolve, text_output,
     with_notices, with_slashes,
 };
 use crate::limits::{
@@ -72,7 +71,7 @@ pub struct Args {
 pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let root = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    private.check(root, args.path.as_deref().unwrap_or("."))?;
+    let real = private.check(root, args.path.as_deref().unwrap_or("."))?;
     let metadata =
         std::fs::metadata(root).map_err(|_| format!("Path not found: {}", root.display()))?;
     let is_dir = metadata.is_dir();
@@ -103,9 +102,12 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     if metadata.is_file() {
         let name = root.file_name().unwrap_or_default();
         let shown = || name.to_string_lossy().into_owned();
-        search.file(root, &shown, &mut buffer, &mut found, cancel)?;
+        if let Ok(file) = open::read(&real) {
+            search.file(file, &shown, &mut buffer, &mut found, cancel)?;
+        }
     } else if is_dir {
-        for entry in Walk::all(root, private, globs) {
+        let mut walk = Walk::all(root, &real, private, globs);
+        while let Some(entry) = walk.next() {
             if cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
@@ -113,7 +115,10 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
                 continue;
             }
             let shown = || relative(root, &entry.path);
-            search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
+            let Ok(file) = walk.open_file(&entry) else {
+                continue;
+            };
+            search.file(file, &shown, &mut buffer, &mut found, cancel)?;
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
             }
@@ -170,49 +175,19 @@ impl Found {
     }
 }
 
-/// `File::open`. The `open` of musl makes a second system call, for Linux before 2.6.23.
-#[cfg(target_os = "linux")]
-fn open(path: &Path) -> io::Result<File> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
-    loop {
-        // SAFETY: `path` ends with a NUL and outlives the call.
-        let descriptor = unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), flags) };
-        if descriptor >= 0 {
-            // SAFETY: the call above opened it, and nothing else has it.
-            return Ok(unsafe { File::from_raw_fd(descriptor) });
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
 impl Search {
     /// Adds the matches of one file to `found`, up to the match limit or until `found` and the
-    /// blocks waiting for context pass `TOOL_RESULT_MAX_BYTES`. A file that cannot be read or
-    /// holds a NUL byte adds nothing. Every file of a search is read into the same `buffer`.
+    /// blocks waiting for context pass `TOOL_RESULT_MAX_BYTES`. A file that holds a NUL byte adds
+    /// nothing. Every file of a search is read into the same `buffer`.
     /// Fails only on cancel.
     fn file(
         &self,
-        path: &Path,
+        file: File,
         shown: &dyn Fn() -> String,
         buffer: &mut Vec<u8>,
         found: &mut Found,
         cancel: &CancelSignal,
     ) -> Result<(), String> {
-        let Ok(file) = open(path) else {
-            return Ok(());
-        };
         let mut pieces = Pieces::new(file, buffer, cancel);
         let mut matches = Matches::new(self, shown, found);
         while let Some(piece) = pieces.next()? {
@@ -810,6 +785,7 @@ fn is_long(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::time::Duration;
 
     use serde_json::json;
@@ -1262,7 +1238,8 @@ mod tests {
             };
             let mut ours = super::Found::default();
             let cancel = CancelSignal::default();
-            (search.file(&path, &|| "a.txt".into(), &mut buffer, &mut ours, &cancel)).unwrap();
+            let file = File::open(&path).unwrap();
+            (search.file(file, &|| "a.txt".into(), &mut buffer, &mut ours, &cancel)).unwrap();
 
             let mut lines: Vec<&[u8]> = text.split(|byte| *byte == b'\n').collect();
             lines.pop_if(|line| line.is_empty());
@@ -1324,7 +1301,7 @@ mod tests {
         let mut found = super::Found::default();
         search("x")
             .file(
-                &path,
+                File::open(&path).unwrap(),
                 &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
@@ -1350,7 +1327,7 @@ mod tests {
         };
         search
             .file(
-                &path,
+                File::open(&path).unwrap(),
                 &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
@@ -1371,7 +1348,7 @@ mod tests {
         cancel.cancel();
         let mut found = super::Found::default();
         let result = search("x").file(
-            &path,
+            File::open(&path).unwrap(),
             &|| "a.txt".into(),
             &mut Vec::new(),
             &mut found,

@@ -17,8 +17,8 @@ use std::fmt::Display;
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
-use super::write::{Old, replace};
-use super::{FileDiff, Private, ToolContext, ToolOutput, refuse_special, resolve, text_output};
+use super::write::{fill, read};
+use super::{FileDiff, MayChange, Private, ToolContext, ToolOutput, open, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -65,7 +65,7 @@ fn edits_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<R
     }
 }
 
-pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, may: &MayChange, ctx: &ToolContext) -> Result<ToolOutput, String> {
     if args.edits.is_empty() {
         return Err(
             "Edit tool input is invalid. edits must contain at least one replacement.".into(),
@@ -73,17 +73,18 @@ pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
     }
     let path = resolve(&ctx.cwd, &args.path);
     let fail = |e: &dyn Display| format!("Could not edit file: {}. {e}.", args.path);
-    Private::of(ctx).check(&path, &args.path)?;
-    refuse_special(&path, &args.path)?;
-    let bytes = std::fs::read(&path).map_err(|error| fail(&error))?;
+    let (real, file) = Private::of(ctx).open(&path, &args.path)?;
+    may.permit(&real)?;
+    let bytes = file.and_then(read).map_err(|error| fail(&error))?;
     let mut raw = String::from_utf8(bytes)
         .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
     let (bom, old_text) = split_bom(&raw);
     let new_text = apply(old_text, &args.edits, &args.path)?;
-    let old = Old::Bytes(raw.as_bytes());
+    let old = Some(raw.as_bytes());
+    let file = open::change(&real).map_err(|error| fail(&error))?;
     let written = match bom {
-        "" => replace(&path, &old, new_text.as_bytes()),
-        _ => replace(&path, &old, format!("{bom}{new_text}").as_bytes()),
+        "" => fill(file, None, old, new_text.as_bytes()),
+        _ => fill(file, None, old, format!("{bom}{new_text}").as_bytes()),
     };
     written.map_err(|error| fail(&error))?;
     let bom = bom.len();
