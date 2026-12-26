@@ -19,6 +19,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::open::{self, Kind, Purpose};
+use crate::limits::WALK_OPEN_FOLDERS;
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -59,7 +60,8 @@ pub struct Entry {
 }
 
 struct Folder {
-    opened: open::Folder,
+    /// `None` once `WALK_OPEN_FOLDERS` others are open further in (`Walk::innermost`).
+    opened: Option<open::Folder>,
     path: PathBuf,
     /// The entries still to visit, the next one last.
     entries: Vec<(OsString, Kind)>,
@@ -119,9 +121,29 @@ impl Walk {
     }
 
     /// Opens the file `entry`, the last one that the walk gave.
-    pub fn open_file(&self, entry: &Entry) -> io::Result<File> {
-        let folder = self.open.last().ok_or(io::ErrorKind::NotFound)?;
-        folder.opened.read(&entry.name)
+    pub fn open_file(&mut self, entry: &Entry) -> io::Result<File> {
+        self.innermost()?.read(&entry.name)
+    }
+
+    /// The folder being read. A deep walk closed it, and opens it again with those around it. It goes
+    /// from name to name, since the whole path can be longer than the system takes.
+    fn innermost(&mut self) -> io::Result<&open::Folder> {
+        let last = self.open.len().checked_sub(1);
+        let last = last.ok_or(io::ErrorKind::NotFound)?;
+        if self.open[last].opened.is_none() {
+            let mut folder = open::Folder::at(&self.real_root, Purpose::List)?;
+            for at in 1..=last {
+                let name = self.open[at].path.file_name();
+                let inner = folder.folder(name.ok_or(io::ErrorKind::NotFound)?)?;
+                let around = std::mem::replace(&mut folder, inner);
+                if at + WALK_OPEN_FOLDERS > last + 1 {
+                    self.open[at - 1].opened = Some(around);
+                }
+            }
+            self.open[last].opened = Some(folder);
+        }
+        let opened = self.open[last].opened.as_ref();
+        opened.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     fn open(&mut self, opened: open::Folder, path: PathBuf) -> io::Result<()> {
@@ -136,8 +158,11 @@ impl Walk {
         let in_repository = is_repository || self.in_repository();
         let depth = self.open.len() + 1;
         self.add_rules(Rules::read(&path, depth, is_repository, in_repository, has));
+        if let Some(outer) = self.open.len().checked_sub(WALK_OPEN_FOLDERS - 1) {
+            self.open[outer].opened = None;
+        }
         self.open.push(Folder {
-            opened,
+            opened: Some(opened),
             path,
             entries,
         });
@@ -225,8 +250,7 @@ impl Iterator for Walk {
 
     fn next(&mut self) -> Option<Entry> {
         if let Some((name, path)) = self.enter.take()
-            && let Some(around) = self.open.last()
-            && let Ok(folder) = around.opened.folder(&name)
+            && let Ok(folder) = self.innermost().and_then(|around| around.folder(&name))
         {
             let _ = self.open(folder, path);
         }
@@ -321,6 +345,37 @@ mod tests {
     use super::*;
     use crate::tools::real;
     use crate::tools::test_support::{Scratch, write_file};
+
+    #[test]
+    fn a_deep_walk_misses_nothing_and_keeps_few_folders_open() {
+        let scratch = Scratch::new();
+        let depth = 3 * WALK_OPEN_FOLDERS;
+        let mut folder = scratch.path("deep");
+        for level in 0..depth {
+            fs::create_dir_all(folder.join("z")).unwrap();
+            for name in ["a.txt", "m.txt", "z/b.txt"] {
+                write_file(&folder.join(name), &level.to_string());
+            }
+            folder.push("d");
+        }
+        let root = scratch.path("deep");
+        let real_root = real(&root).unwrap();
+        let private = Private::only(scratch.path("private"));
+        let mut walk = Walk::all(&root, &real_root, private, Override::empty());
+        let mut texts = Vec::new();
+        while let Some(entry) = walk.next() {
+            if entry.kind.is_file() {
+                let text = io::read_to_string(walk.open_file(&entry).unwrap()).unwrap();
+                texts.push((text.parse::<usize>().unwrap(), entry.name));
+            }
+            let open = walk.open.iter().filter(|folder| folder.opened.is_some());
+            assert!(open.count() <= WALK_OPEN_FOLDERS);
+        }
+        texts.sort();
+        let names = ["a.txt", "b.txt", "m.txt"];
+        let all = (0..depth).flat_map(|level| names.map(|name| (level, name.into())));
+        assert!(texts.into_iter().eq(all));
+    }
 
     /// Numbers that are the same in every run.
     struct Numbers(u64);

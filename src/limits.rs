@@ -221,6 +221,10 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
+/// How many folders a walk keeps open, the innermost ones. A process may have 1,024 files open, and
+/// several walks run at once.
+pub const WALK_OPEN_FOLDERS: usize = 32;
+
 /// How much of a folder's listing Windows gives at once, about 150 names.
 #[cfg(windows)]
 pub const FOLDER_LISTING_BYTES: usize = 16 * KIB;
