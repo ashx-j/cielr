@@ -37,7 +37,7 @@ pub(super) fn names(record: &Record) -> Vec<String> {
 
 /// The image files a record of the history names, in order.
 pub(super) fn images_of(entry: &Entry) -> &[String] {
-    entry.record.item().map_or(&[], |item| &item.images)
+    entry.record.item().map_or(&[], |item| item.image_files())
 }
 
 pub(super) fn history_has_images(history: &History) -> bool {
