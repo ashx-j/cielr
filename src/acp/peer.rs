@@ -59,6 +59,7 @@ impl Peer {
     pub fn fail(&self, id: Option<RequestId>, error: RpcError) {
         let error = match error {
             RpcError::Failed(mut data) if !self.client.get().ciel => {
+                data.details = Some(data.message.clone());
                 data.resets_at.clone_from(&data.reset_at);
                 RpcError::Coded(data)
             }
