@@ -208,7 +208,7 @@ def refuse(code):
 
     program = Program(4, ctypes.addressof(buffer))
 
-    def install():
+    def install(kept=buffer):
         zero = ctypes.c_ulong(0)
         assert libc.prctl(38, ctypes.c_ulong(1), zero, zero, zero) == 0
         assert libc.prctl(22, ctypes.c_ulong(2), ctypes.byref(program)) == 0
@@ -378,13 +378,13 @@ class Cielr:
     def finish(self, what, limit):
         """Waits for the exit of cielR, and for all that it ever started to be gone."""
         started = time.monotonic()
-        try:
-            code = self.child.wait(limit)
-        except subprocess.TimeoutExpired:
-            raise Wrong(f"cielR still runs {limit} s after {what}") from None
+        while (code := self.child.poll()) is None:
+            if time.monotonic() - started > limit:
+                raise Wrong(f"cielR still runs {limit} s after {what}")
+            time.sleep(0.001)
         self.times[f"exit after {what}"] = time.monotonic() - started
         left = lambda: [pid for pid in self.ever if not gone(pid)]
-        end = started + 5
+        end = started + 2
         while left() and time.monotonic() < end:
             time.sleep(0.005)
         self.times[f"all gone after {what}"] = time.monotonic() - started
@@ -495,6 +495,16 @@ def claude_dies(number, start):
     return play
 
 
+def claude_dies_idle(c):
+    c.turn("zero")
+    [claude] = c.claude()
+    os.kill(claude, signal.SIGKILL)
+    until(lambda: claude not in stats(), 5, "the reaping of an idle Claude Code")
+    c.tidy("Claude Code died")
+    c.turn("two", "TOOL")
+    c.end()
+
+
 KILL, TERM = signal.SIGKILL, signal.SIGTERM
 SITUATIONS = {
     "1 turns, then close, then end of stdin": turns_and_close,
@@ -512,6 +522,7 @@ SITUATIONS = {
     "5a Claude Code is killed in an answer": claude_dies(KILL, "hang"),
     "5b Claude Code is killed in bash": claude_dies(KILL, "sleep"),
     "5c Claude Code ends at a SIGTERM in an answer": claude_dies(TERM, "hang"),
+    "5d Claude Code is killed between 2 turns": claude_dies_idle,
 }
 
 
