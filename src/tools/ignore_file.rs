@@ -266,6 +266,10 @@ fn user_excludes_path() -> Option<PathBuf> {
         Some(system),
     ];
     let names_it = |config: PathBuf| {
+        // What comes out of a pipe can be read once, and the crate has to read it.
+        if fs::metadata(&config).is_ok_and(|config| !config.is_file()) {
+            return true;
+        }
         let text = fs::read(config).unwrap_or_default();
         let name = b"excludesfile";
         (text.windows(name.len())).any(|part| part.eq_ignore_ascii_case(name))
