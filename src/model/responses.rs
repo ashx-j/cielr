@@ -18,9 +18,11 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -39,8 +41,8 @@ use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswer
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS,
-    RETRY_AFTER_MAX,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
+    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1047,9 +1049,39 @@ struct Stream {
     request_id: Option<String>,
     /// The answer so far on route `anthropic`, whose events are of another kind.
     message: Option<anthropic::Message>,
+    /// The text or the thinking of events that came together. It goes on in 1 piece, before an event
+    /// of any other kind, before cielR waits and before the attempt fails.
+    piece: Option<(PieceKind, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PieceKind {
+    Text,
+    Thinking,
 }
 
 impl Stream {
+    fn hold(&mut self, kind: PieceKind, delta: &str, on_event: &mut impl FnMut(StreamEvent<'_>)) {
+        self.output = true;
+        if self.piece.as_ref().is_some_and(|(held, _)| *held != kind) {
+            self.pass_piece(on_event);
+        }
+        let (_, piece) = self.piece.get_or_insert_with(|| (kind, String::new()));
+        piece.push_str(delta);
+        if piece.len() >= MODEL_PIECE_BYTES {
+            self.pass_piece(on_event);
+        }
+    }
+
+    fn pass_piece(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>)) {
+        if let Some((kind, piece)) = self.piece.take() {
+            on_event(match kind {
+                PieceKind::Text => StreamEvent::TextDelta(&piece),
+                PieceKind::Thinking => StreamEvent::ReasoningDelta(&piece),
+            });
+        }
+    }
+
     /// Handles one event's data. Returns the finished response at a terminal event.
     fn handle(
         &mut self,
@@ -1072,12 +1104,20 @@ impl Stream {
         let event: WireEvent<'_> =
             serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
         let delta = event.delta.as_deref().unwrap_or("");
-        match &*event.kind {
-            "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
-            "response.refusal.delta" => self.emit(on_event, StreamEvent::RefusalDelta(delta)),
+        let kind = match &*event.kind {
+            "response.output_text.delta" => Some(PieceKind::Text),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.emit(on_event, StreamEvent::ReasoningDelta(delta));
+                Some(PieceKind::Thinking)
             }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.hold(kind, delta, on_event);
+            return Ok(None);
+        }
+        self.pass_piece(on_event);
+        match &*event.kind {
+            "response.refusal.delta" => self.emit(on_event, StreamEvent::RefusalDelta(delta)),
             "response.reasoning_summary_part.done" => {
                 self.emit(on_event, StreamEvent::ReasoningDelta("\n\n"));
             }
@@ -1743,6 +1783,7 @@ impl<C: Credentials> Client<C> {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
         };
+        stream.pass_piece(on_event);
         let again = match failure.next {
             Next::Retry(_) | Next::Resend => true,
             Next::Refresh => self.credentials.renews(),
@@ -1783,7 +1824,18 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
+            let next = async {
+                let mut next = pin!(response.chunk());
+                poll_fn(|cx| {
+                    let next = next.as_mut().poll(cx);
+                    if next.is_pending() {
+                        stream.pass_piece(on_event);
+                    }
+                    next
+                })
+                .await
+            };
+            let chunk = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -3327,6 +3379,82 @@ mod tests {
                 [Some("Bearer token-1"), Some("Bearer token-1")]
             );
         });
+    }
+
+    #[test]
+    fn text_and_thinking_that_came_together_are_1_piece_each_and_keep_their_place() {
+        let thought = |text: &str| {
+            format!(
+                r#"{{"type":"response.reasoning_summary_text.delta","output_index":1,"delta":"{text}"}}"#
+            )
+        };
+        let call = r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{}"}}"#;
+        let part_done = r#"{"type":"response.reasoning_summary_part.done","output_index":1}"#;
+        let long = "x".repeat(MODEL_PIECE_BYTES);
+        let first = [
+            &*delta("a"),
+            &delta("b"),
+            &thought("c"),
+            &thought("d"),
+            part_done,
+            &thought("e"),
+            &delta("f"),
+            call,
+            &thought("g"),
+        ];
+        let second = [
+            &*thought(&long),
+            &thought("h"),
+            &delta(&long),
+            &delta("i"),
+            &delta("j"),
+        ];
+        let long_thought = format!("({long})");
+        let expected = [
+            "ab",
+            "(cd)",
+            "(\n\n)",
+            "(e)",
+            "f",
+            "[call]",
+            "(g)",
+            &long_thought,
+            "(h)",
+            &long,
+            "ij",
+        ];
+        // The stream goes on in silence, breaks off, or says something malformed.
+        for end in [Part::Hang, Part::Cut, Part::Bytes(sse_body(&["{"]))] {
+            run(LIMIT, async {
+                let parts = vec![
+                    Part::Bytes(sse_body(&first)),
+                    Part::Delay(Duration::from_millis(100)),
+                    Part::Bytes(sse_body(&second)),
+                    end,
+                    Part::Hang,
+                ];
+                let server = FakeServer::start(vec![Reply::Sse(parts)]).await;
+                let timing = Timing {
+                    between_events: Duration::from_millis(300),
+                    ..fast()
+                };
+                let client = client(server.url(), timing);
+                let (prefix, mut heard) = (prefix(), Vec::new());
+                let request = Request {
+                    prefix: &prefix,
+                    items: &[user("hi")],
+                };
+                let result = client.send(&request, |event| {
+                    heard.push(match event {
+                        StreamEvent::TextDelta(text) => text.to_owned(),
+                        StreamEvent::ReasoningDelta(text) => format!("({text})"),
+                        _ => "[call]".to_owned(),
+                    });
+                });
+                assert!(result.await.is_err());
+                assert_eq!(heard, expected);
+            });
+        }
     }
 
     #[test]
