@@ -1,0 +1,62 @@
+name: cpu-small lab
+on: { push: { branches: ["climb/cpu-small-lab"] } }
+permissions: { contents: read, actions: read }
+env: { CARGO_TERM_COLOR: never }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, max-parallel: 6, matrix: { include: [{label: url, ref: 646b37ca811fcee6bfa70ed248f34516df24afbb},{label: listed, ref: aebde8d671610ac7c7bdf4d8caadccd457a5496c}] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: lab }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: "${{ matrix.ref }}", path: cand }
+      - name: Install zig
+        working-directory: cand
+        run: |
+          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' .github/workflows/ci.yml)"
+          curl -fsSL --retry 5 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          rustup toolchain install
+      - working-directory: cand
+        run: |
+          T=x86_64-unknown-linux-musl; mkdir ../out
+          cargo build --release --locked --target $T && cp target/$T/release/cielr ../out/cielr
+          cargo rustc --bin cielr --release --locked --target $T -- -C strip=none && cp target/$T/release/cielr ../out/symbols
+          python3 ../lab/climb/small/calls.py ../out/symbols | tee ../out/calls.txt
+          ls -l ../out
+      - if: matrix.label == 'base' || matrix.label == 'rust'
+        working-directory: cand
+        run: |
+          T=x86_64-pc-windows-gnu
+          cargo rustc --bin cielr --release --locked --target $T -- --emit=link,asm=$PWD/win.s
+          python3 ../lab/climb/small/asmcalls.py win.s | tee -a ../out/calls.txt
+      - if: matrix.label == 'rust'
+        working-directory: cand
+        run: |
+          cp -r ../lab/climb/small/micro ../lab/climb/small/onepass . 
+          (cd micro && cargo run -q --release --target x86_64-unknown-linux-musl -- ../src/engine/native.rs ../src/http/mod.rs ../src/session/record.rs) | tee ../out/micro.txt
+          (cd onepass && cargo run -q --release --target x86_64-unknown-linux-musl -- ../src/engine/native.rs) | tee ../out/onepass.txt
+          grep -m1 'model name' /proc/cpuinfo; grep -om1 sha_ni /proc/cpuinfo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "small-${{ matrix.label }}", path: out, retention-days: 7 }
+  count:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { path: dl }
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -qq valgrind > /dev/null
+          mkdir bins; for d in dl/small-*; do cp $d/symbols bins/${d#dl/small-}; done; chmod +x bins/*
+          python3 climb/small/count.py bins 5 turn turn+pace | tee counts.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: counts, path: "*.txt", retention-days: 7 }
