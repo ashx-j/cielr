@@ -38,8 +38,8 @@ const PROCESS_FILES: [&str; 3] = ["environ", "mem", "cmdline"];
 pub struct Private {
     /// The private paths, resolved.
     denied: Vec<PathBuf>,
-    /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved. A
-    /// walk resolves only an entry with one of these names.
+    /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved, each
+    /// once as `folded`. A walk resolves only an entry with one of these names.
     names: Vec<OsString>,
     /// The files and folders inside private paths that stay readable, resolved.
     allowed: Vec<PathBuf>,
@@ -79,13 +79,15 @@ impl Private {
 
     /// Resolves `allowed` once, for every check of the call, as `paths` already are.
     fn new(paths: Vec<PrivatePath>, allowed: &[PathBuf]) -> Private {
-        let names = paths
+        let mut names: Vec<OsString> = paths
             .iter()
             .flat_map(|path| [&path.configured, &path.real])
             .filter_map(|path| path.file_name())
             .chain(PROCESS_FILES.map(OsStr::new))
-            .map(OsStr::to_owned)
+            .map(folded)
             .collect();
+        names.sort_unstable();
+        names.dedup();
         Private {
             names,
             denied: paths.into_iter().map(|path| path.real).collect(),
@@ -132,7 +134,7 @@ impl Private {
         let Some(name) = path.file_name() else {
             return false;
         };
-        self.names.iter().any(|private| same_name(private, name)) && self.denies(path)
+        self.names.iter().any(|private| is_named(name, private)) && self.denies(path)
     }
 
     /// Whether `path` is a private path or lies inside one, outside the allowed folders, or
@@ -434,12 +436,37 @@ pub fn file_key(real: &Path) -> PathBuf {
     }
 }
 
-/// Whether 2 file names name the same file, as the OS matches names.
-fn same_name(a: &OsStr, b: &OsStr) -> bool {
+/// `name` as `is_named` takes it.
+fn folded(name: &OsStr) -> OsString {
     match cfg!(windows) {
-        true => same_path(Path::new(a), Path::new(b)),
-        false => a == b,
+        true => folded_chars(&name.to_string_lossy())
+            .collect::<String>()
+            .into(),
+        false => name.to_owned(),
     }
+}
+
+/// Whether a file with the name `name` may be the one with the name that `folded` is of, as the OS
+/// matches names.
+fn is_named(name: &OsStr, folded: &OsStr) -> bool {
+    match cfg!(windows) {
+        true => folded_chars(&name.to_string_lossy()).eq(folded.to_string_lossy().chars()),
+        false => name == folded,
+    }
+}
+
+/// The characters of 1 of `windows_parts`. 2 names with equal parts have equal characters, also
+/// with a sigma, whose small letter depends on its place in a word.
+fn folded_chars(name: &str) -> impl Iterator<Item = char> {
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
+    let lower = name
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .flat_map(char::to_lowercase);
+    lower.map(|letter| match letter {
+        'ς' => 'σ',
+        letter => letter,
+    })
 }
 
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots
@@ -689,6 +716,36 @@ mod tests {
         ] {
             assert!(!parts(path).starts_with(&home), "{path}");
         }
+    }
+
+    #[test]
+    fn a_name_is_private_in_every_spelling_windows_takes() {
+        let folded = |name| folded_chars(name).collect::<String>();
+        let names = [
+            ".cielr",
+            ".CIELR",
+            ".Cielr. .",
+            ".cielr::$DATA",
+            ".cielr2",
+            "cielr",
+            "auth.json",
+            "AUTH.JSON ",
+            "ΑΣ",
+            "ας",
+            "ασ",
+            "İ",
+            "i̇",
+            "",
+            ".",
+        ];
+        for a in names {
+            for b in names {
+                let same = windows_parts(Path::new(a)) == windows_parts(Path::new(b));
+                assert!(!same || folded(a) == folded(b), "{a} {b}");
+            }
+        }
+        assert_ne!(folded(".cielr"), folded(".cielr2"));
+        assert_ne!(folded(".cielr"), folded("cielr"));
     }
 
     #[test]
