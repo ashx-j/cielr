@@ -696,7 +696,9 @@ fn a_context_that_fills_after_each_compaction_ends_the_turn_with_advice_for_ciel
         cielr.turn(1, &session, "First prompt.").await;
         cielr.turn(2, &session, "Second prompt.").await;
         let lines = cielr.turn(3, &session, "Third prompt.").await;
-        let message = lines.last().unwrap()["error"]["message"].as_str().unwrap();
+        let error = &lines.last().unwrap()["error"];
+        assert_eq!(error["data"]["class"], "context_overflow", "{error}");
+        let message = error["message"].as_str().unwrap();
         assert!(message.ends_with("or go on in a new thread."), "{message}");
         assert!(!message.contains("/clear"), "{message}");
         cielr.end().await;

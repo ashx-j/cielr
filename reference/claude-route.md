@@ -286,7 +286,7 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
    - The summary drops Ciel's instruction blocks. cielR forgets which blocks the thread holds, except those in messages Claude Code kept, so the next prompt brings them again. A prompt goes with all of its blocks when the context is within 50,000 tokens of the limit, and when it is sent while a tool runs, whose output may fill the context. Two cases stay without: a prompt that the provider refuses as too long, which Claude Code then compacts for and sends again as it was, and the rest of a turn whose own prompt the summary replaced. The next prompt brings the blocks again.
    - The lines to go back to (rule 4) are then those among the kept messages, and at the end the last kept message or, without one, the summary. After a kill before the transcript holds the compaction, a kept line brings back the old history, in which nothing is missing.
    - A turn's usage includes its compactions. `result.modelUsage` counts them, and `result.usage` does not. After a graceful exit, a plain `--resume` goes on from the session's earlier totals, which the transcript holds. cielR logs them at that exit and subtracts them. A fork counts from 0.
-   - After 3 compactions in a row that leave too little room, Claude Code ends the turn with the `terminal_reason` `rapid_refill_breaker`. Its text, which changes between versions, recommends `/clear`, which does nothing in cielR, so cielR gives its own.
+   - After 3 compactions in a row that leave too little room, Claude Code ends the turn with the `terminal_reason` `rapid_refill_breaker`. Its text, which changes between versions, recommends `/clear`, which does nothing in cielR, so cielR gives its own. The class is `context_overflow`.
    - `/compact` fails when the session lacks messages of the log (rule 4), because only a prompt can bring them.
 10. **Start once and stay warm within the budget**, as "When the process runs" says.
 11. **Wake on a background exit.** When a background command ends by itself and no turn is running, write a user frame with the exit notice, starting Claude Code first if it is stopped. That is the one case where cielR starts a turn. Its updates go to Ciel with no prompt open. The commands are cielR's children, so an idle stop or a crash of Claude Code leaves them running.
@@ -322,7 +322,7 @@ Claude Code's auto mode has a safety check that runs at Anthropic. The model req
 
 - The `PreToolUse` hook lets every call of cielR's tools through. Claude Code then sends the `tools/call` at once, in every mode.
 - cielR holds each call until the answer has ended anyway, because the contract wants the usage first. The check's result is there by then, and it is the verdict of the review.
-- For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed.
+- For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed. In `ask` it waits for the user when they rejected the same fetch before, and in `full` and `plan` for nobody.
 - An allow rule for cielR's tools (`--allowedTools mcp__cielr`) would do without the hook, but Claude Code sends its rules to the check, which could take one for the user's approval.
 
 - Each result has a `type`: `evaluated`, `skipped` or `unavailable`. Only `evaluated` has an outcome, so cielR takes nothing else for an approval. An approval also never replaces an earlier result of the same call.

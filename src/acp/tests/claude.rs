@@ -867,6 +867,31 @@ fn a_cancel_before_claude_code_took_the_prompt_up_ends_the_turn() {
     });
 }
 
+#[test]
+fn a_cancel_while_another_process_holds_the_thread_is_no_busy_error() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![say("Yes.")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let lock = scratch.home().join(format!("sessions/{session}.lock"));
+        let holder = fs::File::create(lock).unwrap();
+        holder.lock().unwrap();
+        let prompt = prompt_request(1, &session, "Never mind.");
+        cielr.acp.send(&[prompt]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cielr.acp.send(&[cancel(&session)]).await;
+        let answer = cielr.acp.next_where(answers(1)).await;
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+        assert!(!kept(&answer));
+        drop(holder);
+        let lines = cielr.turn(2, &session, "Hello.").await;
+        assert_eq!(text(&lines), "Yes.");
+        assert_eq!(count(&requests(&server)[0], "Never mind."), 0);
+        cielr.end().await;
+    });
+}
+
 fn stop_reason(lines: &[Value]) -> &str {
     let answer = lines.last().unwrap();
     (answer["result"]["stopReason"].as_str()).unwrap_or_else(|| panic!("{answer}"))
