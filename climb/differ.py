@@ -1770,6 +1770,7 @@ def normal(trace, w):
             line = UUID.sub(number, line)
             if task: line = task.sub(lambda m: ids.setdefault(m[0], f"<task {len(ids) + 1}>"), line)
             line = re.sub(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z|\b1[789]\d{8}(?:\d{3})?\b", moment, line)
+            line = re.sub(r"\(\d+ seconds ago\)", "(<how long> ago)", line)  # since a certificate expired
             if '"recovery":{' in line: line = re.sub(r"\b[0-9a-f]{64}\b", lambda m: hashes.get(m[0], m[0]), line)
             if name == "cielR's folder": line = re.sub(r'"order":(\d+)', order, line)
             if '"review":{' in line: line = re.sub(r'"ms":\d+', '"ms":<ms>', line)  # how long the review took
