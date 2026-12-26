@@ -63,6 +63,8 @@ use crate::limits;
 use crate::model::responses::{self, Timing, http_client};
 use crate::model::{Api, ModelError};
 use crate::prompt::instructions::Homes;
+#[cfg(unix)]
+use crate::signals::Signals;
 use crate::status::Route;
 use crate::tools::Content;
 use print::PrintHome;
@@ -438,19 +440,11 @@ async fn turn_until<T: Thread>(
 /// before the turn starts still interrupts it.
 #[cfg(unix)]
 fn stop_signal() -> io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut signals = Signals::handle(&[libc::SIGTERM, libc::SIGINT])?;
     Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
+        signals.next().await;
         tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
+            signals.next().await;
             exit_at_second_signal();
         });
     })

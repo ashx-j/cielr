@@ -3,9 +3,12 @@
 use std::borrow::Cow;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use memchr::memmem;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use serde_json::value::RawValue;
+
+use crate::limits::MCP_SECRETS_ONE_BY_ONE;
 
 /// Shorter values, such as `1` or `true`, are no secrets, and hiding them would garble a message.
 const MIN_BYTES: usize = 8;
@@ -89,10 +92,44 @@ const HIDDEN: &str = "[hidden]";
 pub struct Secrets {
     /// Every header, argument, variable and URL of the entry, whole and in parts, for errors and
     /// warnings.
-    all: AhoCorasick,
+    all: Vec<String>,
     /// Those that are credentials, for a tool's result and definition. The others, such as the
     /// folder of a file server or the address of an issue tracker, are what its results are about.
-    credentials: AhoCorasick,
+    credentials: Finder,
+}
+
+/// An automaton takes 5 KiB or more for as long as its server runs, and most results hold no secret.
+enum Finder {
+    /// Each is searched by itself, which takes longer the more there are.
+    Few(Vec<String>),
+    Many(AhoCorasick),
+}
+
+impl Finder {
+    fn new(secrets: Vec<String>) -> Finder {
+        let secrets = long_enough(secrets);
+        if secrets.len() > MCP_SECRETS_ONE_BY_ONE {
+            return Finder::Many(automaton(&secrets));
+        }
+        Finder::Few(secrets)
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Finder::Few(secrets) => (secrets.iter())
+                .any(|secret| memmem::find(text.as_bytes(), secret.as_bytes()).is_some()),
+            Finder::Many(automaton) => automaton.is_match(text),
+        }
+    }
+
+    /// `text` itself when it holds no secret.
+    fn hide<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        match self {
+            _ if !self.is_match(text) => Cow::Borrowed(text),
+            Finder::Few(secrets) => Cow::Owned(without(&automaton(secrets), text)),
+            Finder::Many(automaton) => Cow::Owned(without(automaton, text)),
+        }
+    }
 }
 
 impl Secrets {
@@ -105,19 +142,19 @@ impl Secrets {
         }
         all.extend_from_slice(&credentials);
         Secrets {
-            all: finder(all),
-            credentials: finder(credentials),
+            all: long_enough(all),
+            credentials: Finder::new(credentials),
         }
     }
 
     /// `text` without any value of the entry.
     pub fn hide(&self, text: &str) -> String {
-        without(&self.all, text).into_owned()
+        without(&automaton(&self.all), text)
     }
 
     /// `text` without the credentials of the entry.
     pub fn hide_credentials(&self, text: String) -> String {
-        match without(&self.credentials, &text) {
+        match self.credentials.hide(&text) {
             Cow::Borrowed(_) => text,
             Cow::Owned(hidden) => hidden,
         }
@@ -190,15 +227,13 @@ impl Secrets {
             }
             let token = &text[start..at];
             let hidden = match serde_json::from_str::<String>(token) {
-                Ok(string) => match without(&self.credentials, &string) {
+                Ok(string) => match self.credentials.hide(&string) {
                     Cow::Borrowed(_) => continue,
                     Cow::Owned(hidden) => hidden,
                 },
                 // A string with half of a surrogate pair, such as an emoji cut in 2.
                 Err(_) if is_string && self.credentials.is_match(token) => HIDDEN.to_owned(),
-                Err(_) if !is_string && without(&self.credentials, token) == HIDDEN => {
-                    HIDDEN.to_owned()
-                }
+                Err(_) if !is_string && self.credentials.hide(token) == HIDDEN => HIDDEN.to_owned(),
                 Err(_) => continue,
             };
             clean.push_str(&text[copied..start]);
@@ -213,27 +248,29 @@ impl Secrets {
     }
 }
 
+fn long_enough(mut secrets: Vec<String>) -> Vec<String> {
+    secrets.retain(|secret| secret.len() >= MIN_BYTES);
+    secrets.sort_unstable();
+    secrets.dedup();
+    secrets
+}
+
 /// Prefers the longest match, so no part of a secret stays behind. The kind the crate would choose
 /// takes 6 times the memory, and is no faster at the usual text, which has no secret.
-fn finder(mut secrets: Vec<String>) -> AhoCorasick {
-    secrets.retain(|secret| secret.len() >= MIN_BYTES);
+fn automaton(secrets: &[String]) -> AhoCorasick {
     (AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest))
         .kind(Some(AhoCorasickKind::ContiguousNFA))
         .build(secrets)
         .expect("an entry is far smaller than the 2 GiB a finder can hold")
 }
 
-/// `text` itself when it holds none of `secrets`.
-fn without<'t>(secrets: &AhoCorasick, text: &'t str) -> Cow<'t, str> {
-    if !secrets.is_match(text) {
-        return Cow::Borrowed(text);
-    }
+fn without(secrets: &AhoCorasick, text: &str) -> String {
     let mut hidden = String::with_capacity(text.len());
     secrets.replace_all_with(text, &mut hidden, |_, _, hidden| {
         hidden.push_str(HIDDEN);
         true
     });
-    Cow::Owned(hidden)
+    hidden
 }
 
 fn whole_and_parts(value: &str) -> impl Iterator<Item = &str> {
@@ -475,6 +512,46 @@ mod tests {
         ] {
             assert_eq!(secrets.hide_credentials_in(raw(json)).get(), clean);
         }
+    }
+
+    /// Secrets of few letters contain each other, overlap in the text and are cut off by its ends.
+    #[test]
+    fn any_number_of_secrets_is_hidden_as_one_automaton_of_them_all_would() {
+        const PARTS: [&str; 6] = ["a", "ab", "ba", "é", "\"", "abababab"];
+        let mut state = 7_u64;
+        let mut below = |limit: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        let (mut few, mut many, mut hits) = (0, 0, 0);
+        for _ in 0..3000 {
+            let mut text = |least: usize, more: usize| {
+                let parts = least + below(more);
+                (0..parts).map(|_| PARTS[below(6)]).collect::<String>()
+            };
+            let count = text(0, 40).len() / 3;
+            let mut secrets: Vec<_> = (0..count).map(|_| text(4, 12)).collect();
+            secrets.push(String::new());
+            let whole = automaton(&long_enough(secrets.clone()));
+            let finder = Finder::new(secrets.clone());
+            match finder {
+                Finder::Few(_) => few += 1,
+                Finder::Many(_) => many += 1,
+            }
+            for _ in 0..5 {
+                let mut said = text(0, 30);
+                let some = &secrets[said.len() % secrets.len()];
+                let cut = some.floor_char_boundary(some.len() / 2);
+                said = [&some[cut..], &said, some, &said, some, &some[..cut]].concat();
+                assert_eq!(finder.is_match(&said), whole.is_match(&said));
+                assert_eq!(finder.hide(&said), without(&whole, &said), "{secrets:?}");
+                hits += usize::from(whole.is_match(&said));
+            }
+        }
+        assert!(
+            few > 500 && many > 500 && hits > 5000,
+            "{few} {many} {hits}"
+        );
     }
 
     #[test]
