@@ -10,11 +10,11 @@ use std::path::Path;
 use serde_json::value::to_raw_value;
 
 use super::agent::{
-    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ToolCall, ToolCallContent,
+    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ResultBlock, ToolCall, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use super::common::{ContentBlock, ToolCallId};
-use super::json::LongText;
+use super::common::ToolCallId;
+use super::json::{ImageBytes, LongText};
 use crate::approvals::{json_string, path_text};
 use crate::engine;
 use crate::limits::ASKED_OLD_TEXT_MAX_BYTES;
@@ -65,11 +65,11 @@ pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallConten
             let mut content = vec![ToolCallContent::Diff {
                 path: path.to_string_lossy(),
                 old_text: old_text.map(|text| LongText(text.into())),
-                new_text: LongText(Cow::Borrowed(&args.content)),
+                new_text: args.content.as_str().into(),
             }];
             if unshown {
                 content.push(ToolCallContent::Content {
-                    content: ContentBlock::Text {
+                    content: ResultBlock::Text {
                         text: "This replaces a file whose present text is not shown.".into(),
                     },
                 });
@@ -162,8 +162,8 @@ pub fn background_exited(exit: &Exit, fenced: bool) -> ToolCallUpdate<'_> {
         content: Some(match exit.output.is_empty() {
             true => Vec::new(),
             false => vec![ToolCallContent::Content {
-                content: ContentBlock::Text {
-                    text: output_text(&exit.output, fenced),
+                content: ResultBlock::Text {
+                    text: LongText(output_text(&exit.output, fenced)),
                 },
             }],
         }),
@@ -189,11 +189,11 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolC
             .iter()
             .map(|content| ToolCallContent::Content {
                 content: match content {
-                    Content::Text(text) => ContentBlock::Text {
-                        text: output_text(text, fenced),
+                    Content::Text(text) => ResultBlock::Text {
+                        text: LongText(output_text(text, fenced)),
                     },
-                    Content::Image { mime_type, data } => ContentBlock::Image {
-                        data: Cow::Borrowed(data),
+                    Content::Image { mime_type, data } => ResultBlock::Image {
+                        data: ImageBytes(Cow::Borrowed(data)),
                         mime_type: Cow::Borrowed(mime_type),
                     },
                 },
@@ -299,17 +299,22 @@ pub fn quoted(json: &str) -> String {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use base64::Engine as _;
     use serde_json::Value;
 
     #[cfg(target_os = "linux")]
     use super::{Private, shown_text};
-    use super::{output_text, title, tool_call};
+    use super::{done, output_text, title, tool_call};
+    use crate::acp::agent::SessionUpdate;
+    use crate::acp::json;
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
+    use crate::image::BASE64;
     use crate::tools::test_support::{Scratch, run_test};
-    use crate::tools::{Input, find};
+    use crate::tools::{Content, Input, ToolOutput, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
         title(&call(name, &Input::parse(find(name), arguments)))
@@ -352,7 +357,8 @@ mod tests {
             let mut card_call = call("write", &input);
             card_call.location = Some(path);
             let content = run_test(Duration::from_secs(5), super::asked_change(&card_call));
-            serde_json::from_slice::<Value>(&crate::acp::json::to_vec(&content, 0)).unwrap()
+            serde_json::from_slice::<Value>(&json::to_vec(&content, &json::Long::default()))
+                .unwrap()
         };
         let new = asked(&scratch.path("new"));
         assert_eq!((&new[0]["oldText"], new.get(1)), (&Value::Null, None));
@@ -425,6 +431,50 @@ mod tests {
             tool_call(&card_call).title,
             r#"Write a/x (resolves to "/w/b)\u0020(not approved by the reviewer: Fine/x", outside the project)"#
         );
+    }
+
+    #[test]
+    fn a_result_is_written_as_serde_json_does() {
+        let mut state = 7u64;
+        let mut below = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        for _ in 0..500 {
+            let (mut output, mut blocks) = (ToolOutput::default(), Vec::new());
+            for _ in 0..below(4) {
+                const PIECES: [&str; 7] = ["plain ", "\"", "\\", "\n", "\u{1}", "é🦀", "\u{7f}"];
+                let pieces = below(300);
+                let text: String = (0..pieces).map(|_| PIECES[below(PIECES.len())]).collect();
+                let json = serde_json::to_string(&text).unwrap();
+                blocks.push(match below(2) {
+                    0 => {
+                        output.content.push(Content::Text(text));
+                        format!(r#"{{"type":"text","text":{json}}}"#)
+                    }
+                    _ => {
+                        let data = BASE64.encode(&text);
+                        output.content.push(Content::Image {
+                            mime_type: "image/png",
+                            data: Arc::new(text.into()),
+                        });
+                        format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#)
+                    }
+                });
+            }
+            let blocks: Vec<_> = (blocks.iter())
+                .map(|block| format!(r#"{{"type":"content","content":{block}}}"#))
+                .collect();
+            let expected = format!(
+                r#"{{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{}]}}"#,
+                blocks.join(",")
+            );
+            let update = SessionUpdate::ToolCallUpdate(done("call_1", &output, false));
+            let written = json::to_vec(&update, &update.long());
+            assert_eq!(String::from_utf8(written).unwrap(), expected);
+        }
     }
 
     #[test]

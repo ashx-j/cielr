@@ -1525,6 +1525,18 @@ fn a_fork_links_the_source_images_and_numbers_new_ones_after_them() {
 }
 
 #[test]
+fn images_that_cannot_all_be_stored_leave_no_file() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (history, writer) = session(&home, "s1", vec![user("one")]);
+        let images = [(b"a".as_slice(), "png"), (b"b", "no/type")];
+        assert!(writer.images().store(images.into_iter()).is_err());
+        let blobs = history.paths().blobs();
+        assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
+    });
+}
+
+#[test]
 fn a_fork_links_only_the_images_its_history_names() {
     within(LIMIT, || {
         let home = TempHome::new();

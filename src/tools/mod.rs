@@ -60,10 +60,11 @@ pub use private::{Private, UNREACHABLE, file_key, leads_out, open_unwaiting, rea
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
     Text(String),
-    /// An image, base64 encoded. At most `limits::IMAGE_MAX_BYTES` before encoding.
+    /// An image, at most `limits::IMAGE_MAX_BYTES`. Shared, since it goes to the client and to the
+    /// disk at the same time.
     Image {
         mime_type: &'static str,
-        data: String,
+        data: Arc<Vec<u8>>,
     },
 }
 

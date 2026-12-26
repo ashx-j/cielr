@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, ToolCallId, TurnId};
-use super::json::LongText;
+use super::json::{ImageBytes, Long, LongText};
 
 /// JSON cielR passes on untouched, such as a tool call's `rawInput`, which is the model's own
 /// input. Borrowed when cielR writes it.
@@ -452,7 +452,7 @@ pub struct ToolCallUpdate<'a> {
 )]
 pub enum ToolCallContent<'a> {
     Content {
-        content: ContentBlock<'a>,
+        content: ResultBlock<'a>,
     },
     /// The file's full old and new text. `old_text` is null for a new file.
     Diff {
@@ -462,23 +462,46 @@ pub enum ToolCallContent<'a> {
     },
 }
 
+/// A `ContentBlock` of a tool's result.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ResultBlock<'a> {
+    Text {
+        text: LongText<'a>,
+    },
+    Image {
+        data: ImageBytes<'a>,
+        mime_type: Cow<'a, str>,
+    },
+}
+
 impl SessionUpdate<'_> {
-    /// The length of its images and the texts of its diffs.
-    pub fn long_texts(&self) -> usize {
+    /// The texts and images of a tool's result.
+    pub fn long(&self) -> Long<'_> {
+        let mut long = Long::default();
         let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
-            return 0;
+            return long;
         };
-        (content.iter().flatten())
-            .map(|content| match content {
+        for content in content.iter().flatten() {
+            match content {
                 ToolCallContent::Diff {
                     old_text, new_text, ..
-                } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
-                ToolCallContent::Content {
-                    content: ContentBlock::Image { data, .. },
-                } => data.len(),
-                ToolCallContent::Content { .. } => 0,
-            })
-            .sum()
+                } => {
+                    long.texts += old_text.as_ref().map_or(0, |text| text.0.len());
+                    long.texts += new_text.0.len();
+                }
+                ToolCallContent::Content { content } => match content {
+                    ResultBlock::Text { text } => long.texts += text.0.len(),
+                    ResultBlock::Image { data, .. } => long.images.push(&data.0),
+                },
+            }
+        }
+        long
     }
 }
 
@@ -487,8 +510,8 @@ impl<'a> ToolCallContent<'a> {
     pub fn diff(path: &'a Path, old_text: Option<&'a str>, new_text: &'a str) -> Self {
         Self::Diff {
             path: path.to_string_lossy(),
-            old_text: old_text.map(|text| LongText(text.into())),
-            new_text: LongText(new_text.into()),
+            old_text: old_text.map(LongText::from),
+            new_text: new_text.into(),
         }
     }
 }
