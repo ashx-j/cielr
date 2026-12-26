@@ -28,6 +28,9 @@ use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
 use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
+/// The name Ciel gives itself in `initialize`.
+const CIEL_CLIENT: &str = "t3-code";
+
 /// A request from the client, read by its method with `parse`.
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
@@ -104,18 +107,60 @@ impl ClientNotification {
 #[serde(rename_all = "camelCase")]
 pub struct InitializeRequest {
     #[serde(default)]
-    pub client_capabilities: ClientCapabilities,
+    client_capabilities: ClientCapabilities,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    client_info: Option<ClientInfo>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct ClientInfo {
+    #[serde(default)]
+    name: String,
+}
+
+/// Who cielR talks to, by its `initialize`. Before that, a client that offers nothing.
+#[derive(Clone, Copy, Default)]
+pub struct Client {
+    /// Ciel. It decides only what "What only Ciel gets" in the contract lists. Everything else
+    /// goes by what the client offers.
+    pub ciel: bool,
+    /// cielR may ask questions with `elicitation/create`.
+    pub forms: bool,
+    /// cielR may send `compaction_update`.
+    pub compactions: bool,
+    /// cielR may send a `notice`.
+    pub notices: bool,
+    /// cielR may send a `plan_update`, which Ciel takes without offering it.
+    pub plans: bool,
+}
+
+impl InitializeRequest {
+    pub fn client(&self) -> Client {
+        let offered = &self.client_capabilities;
+        let session = offered.session.as_ref();
+        let ciel = (self.client_info.as_ref()).is_some_and(|info| info.name == CIEL_CLIENT);
+        Client {
+            ciel,
+            forms: (offered.elicitation.as_ref()).is_some_and(|e| e.form.is_some()),
+            compactions: session.is_some_and(|s| s.compaction.is_some()),
+            notices: session.is_some_and(|s| s.notices.is_some()),
+            plans: ciel || offered.plan.is_some(),
+        }
+    }
 }
 
 /// The client capabilities cielR acts on. A capability is offered when its object is present.
 #[derive(Deserialize, Default)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
-pub struct ClientCapabilities {
+struct ClientCapabilities {
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     session: Option<ClientSessionCapabilities>,
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     elicitation: Option<ElicitationCapabilities>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    plan: Option<Empty>,
 }
 
 /// `clientCapabilities.session`.
@@ -136,25 +181,6 @@ struct ClientSessionCapabilities {
 struct ElicitationCapabilities {
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     form: Option<Empty>,
-}
-
-impl ClientCapabilities {
-    /// Whether cielR may send `compaction_update`.
-    pub fn compaction(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.compaction.is_some())
-    }
-
-    /// Whether cielR may send a `notice`.
-    pub fn notices(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.notices.is_some())
-    }
-
-    /// Whether cielR may ask questions with `elicitation/create`.
-    pub fn forms(&self) -> bool {
-        self.elicitation.as_ref().is_some_and(|e| e.form.is_some())
-    }
 }
 
 /// `session/new`.

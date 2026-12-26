@@ -8,10 +8,21 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use super::agent::ErrorData;
+use super::agent::{ErrorClass, ErrorData};
 
-/// Code of every failed request, with `ErrorData` saying why.
+/// Code of every failed request to Ciel, with `ErrorData` saying why. ACP and every other client take
+/// it for a missing sign-in.
 pub const REQUEST_FAILED: i32 = -32000;
+
+/// ACP's code for a session that is not there. `data.sessionId` names it.
+const NOT_FOUND: i32 = -32002;
+
+/// The codes of ACP's drafts for a reached limit, with `data.resetsAt`, and for a provider that takes
+/// no more requests now.
+const QUOTA_EXCEEDED: i32 = -32003;
+const OVERLOADED: i32 = -32004;
+
+const INTERNAL_ERROR: i32 = -32603;
 
 /// Code for a value a config option does not offer, and for params cielR cannot read.
 pub const INVALID_PARAMS: i32 = -32602;
@@ -156,7 +167,9 @@ pub struct ErrorResponse {
 /// written. `Failed`'s message is `data.message`.
 pub enum RpcError {
     /// `-32000`, for every failure of "ACP: errors".
-    Failed(ErrorData),
+    Failed(Box<ErrorData>),
+    /// `Failed` to a client other than Ciel, with the code ACP has for it.
+    Coded(Box<ErrorData>),
     /// `-32602`: a value a config option does not offer, a background command that does not run,
     /// or params cielR cannot read.
     InvalidParams(String),
@@ -168,10 +181,27 @@ pub enum RpcError {
     ParseError(String),
 }
 
+impl ErrorData {
+    fn code(&self) -> i32 {
+        match self.class {
+            _ if self.session_id.is_some() => NOT_FOUND,
+            ErrorClass::SessionMissing => NOT_FOUND,
+            ErrorClass::Auth => REQUEST_FAILED,
+            ErrorClass::UsageLimit => QUOTA_EXCEEDED,
+            ErrorClass::RateLimit | ErrorClass::Overloaded => OVERLOADED,
+            ErrorClass::SessionBusy
+            | ErrorClass::ContextOverflow
+            | ErrorClass::ClaudeUnavailable
+            | ErrorClass::Internal => INTERNAL_ERROR,
+        }
+    }
+}
+
 impl RpcError {
     fn parts(&self) -> (i32, &str, Option<&ErrorData>) {
         match self {
             Self::Failed(data) => (REQUEST_FAILED, &data.message, Some(data)),
+            Self::Coded(data) => (data.code(), &data.message, Some(data)),
             Self::InvalidParams(message) => (INVALID_PARAMS, message, None),
             Self::MethodNotFound(message) => (METHOD_NOT_FOUND, message, None),
             Self::InvalidRequest(message) => (INVALID_REQUEST, message, None),
@@ -205,7 +235,7 @@ impl<'de> Deserialize<'de> for RpcError {
         struct Wire {
             code: i32,
             message: String,
-            data: Option<ErrorData>,
+            data: Option<Box<ErrorData>>,
         }
 
         let Wire {
@@ -215,6 +245,9 @@ impl<'de> Deserialize<'de> for RpcError {
         } = Wire::deserialize(deserializer)?;
         match (code, data) {
             (REQUEST_FAILED, Some(data)) if data.message == message => Ok(Self::Failed(data)),
+            (_, Some(data)) if data.message == message && data.code() == code => {
+                Ok(Self::Coded(data))
+            }
             (REQUEST_FAILED, Some(_)) => Err(D::Error::custom("message differs from data.message")),
             (REQUEST_FAILED, None) => Err(D::Error::custom("-32000 without data")),
             (_, Some(_)) => Err(D::Error::custom(format!("{code} with data"))),

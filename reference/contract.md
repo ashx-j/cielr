@@ -70,7 +70,7 @@ Every command except `--version`, `login`, `logout` and `sessions` takes `--rout
 | `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. On the Claude route it is Claude Code's own, `claude auth login`. On a key route it asks for the key without showing it, or reads it from stdin when that is no terminal, and saves it unless the provider refuses it. A restricted OpenAI key needs the permission `api.model.read`. Without it the key is saved, but the route has no model list, so `acp` starts no thread unless an earlier list is in the cache. A key as an argument is a usage error. On the ChatGPT route, `--add` signs in 1 more account, `--list` prints the saved accounts with their numbers, `--use <n>` makes one the account of new threads, and `--sign-out` signs out. |
 | `cielr logout <route>` | Deletes the route's saved key. On the ChatGPT route it is `cielr login chatgpt --sign-out`. On the Claude route it is `claude auth logout`, which signs out every program on the machine that uses this Claude Code. |
 
-**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
+**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. On the other routes a `cielr acp` process refreshes it when a thread opens and the list of models is missing, older than 1 day, or from another cielR version ("ACP: config options"). Nothing else.
 
 Status document:
 
@@ -163,7 +163,7 @@ Each line is 1 JSON-RPC message, in both directions.
 
 ## ACP: initialize
 
-Ciel sends one `initialize` request that carries `protocolVersion: 2` together with the version 1 fields, and tells the generation from the shape of the answer (`packages/effect-acp/src/client.ts:693, 1101`). cielR answers in the version 1 shape with `protocolVersion: 1`, whatever version was asked for.
+Ciel sends one `initialize` request that carries `protocolVersion: 2` together with the version 1 fields, and tells the generation from the shape of the answer (`packages/effect-acp/src/client.ts:693, 1101`). cielR answers in the version 1 shape with `protocolVersion: 1`, whatever version was asked for. A request before it fails with `-32600`, and so does a second `initialize`, which could change who the client is while threads are open.
 
 | Capability | Value | Effect in Ciel |
 |---|---|---|
@@ -182,13 +182,38 @@ From `mcpServers`, cielR uses HTTP servers and ignores any other kind with a war
 
 cielR sends `compaction_update` only when the client's capabilities include `session.compaction`, a `notice` only with `session.notices`, and asks questions only when they include `elicitation.form`. Ciel advertises all 3 (`packages/provider-acp/src/server/AcpSessionRuntime.ts:1887-1900`, `adapter.ts:3059`).
 
+A client that cannot show something gets it as a paragraph of the answer, an `agent_message_chunk`: a proposed plan without the capability `plan`, a notice without `session.notices`, starting with `[cielR]`, and 1 line at the end of a `/compact` without `session.compaction`.
+
 Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). It does not implement `session/load`, `session/set_model` or `session/set_mode`.
+
+## ACP: other clients
+
+cielR works with any ACP client. What a client offers in `initialize` decides what cielR sends it. The other sections describe Ciel, and say where another client gets something else.
+
+**What only Ciel gets.** cielR knows Ciel by `clientInfo.name`, which is `t3-code`. The name decides these things and nothing else. A new entry needs the owner's approval.
+
+- The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
+- A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
+- Every failed request has the code `-32000` ("ACP: errors").
+- A proposed plan comes as `plan_update` although the client does not advertise `plan` ("ACP: plans and todos").
+- A question with choices that allows free text has one field and the form's mark `cognition.ai/allowOther` ("ACP: questions").
+- The text of a tool's output comes as it is, not as a code block ("ACP: a turn").
+- An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
+- The form about a project's MCP server offers "Always use it in this project" ("Tools").
+- The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
+- A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
 
 `session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names. A model picked during a turn counts for a fork once that turn ended. A fork of a thread without a finished turn is empty and has the route's default model and effort. A thread that never started a turn has no settings to restore, so set them again after its `session/resume`.
 
-A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
+A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, which is a list of models that changed, and only to other clients than Ciel.
+
+The models come from the route's status cache. On the routes other than `claude`, which has a list of its own:
+
+- A list that another cielR version saved in the same format and with the same fields is used, although `status` reports `uninitialized` for it.
+- When that list is from another version or older than 1 day, cielR refreshes it in the background. The open threads take the new list as soon as it is there, and only other clients than Ciel hear of it.
+- `session/new` without any list waits for a refresh, at most 10 s. When the route is signed out, it fails with class `auth`. When the provider gives no list for another reason, it fails with class `internal`.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
@@ -303,6 +328,7 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 - On the native routes a `write` or `edit` starts once the client left at most 256 KiB of cielR's lines unread, or after 1 s. A cancel ends the wait. These 2 waits only delay a turn. Nothing limits how much a client can leave unread, and cielR holds it in memory.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
 - A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut and cielR could make the file. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- For another client than Ciel, the text of a tool's output in `content` is a code block, whose fence is longer than each run of backticks in the output, because such a client shows it as markdown.
 - A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 - A `bash` call can be `failed` with `exitCode` 0: its shell ended well, and a cancel came while cielR still read the output of a process it left running.
 - **A `diff` is for showing a change, not for undoing it.** An `edit` leaves a byte order mark out of both texts. A `write` over a file that is not UTF-8 shows its old text with replacement characters. `oldText` is also `null` for an old file that cielR could not read.
@@ -342,6 +368,8 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `ask` | cielR sends `session/request_permission` before every `bash`, `bash_stop`, `write` and `edit` call and before every call to a user MCP server, with the tool call's `kind` and `locations` and the options `allow_once`, `allow_always` and `reject_once`. The read-only tools, web search, web fetches, `mcp.find_tools`, and Ciel's own MCP tools do not ask. So the model can open any web address without a question, in `plan` as well. A rejected call reaches the model as a failed tool result. |
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve, one the user rejected before ("Rejected calls"), and one that always goes to the user. |
 | `plan` | `write`, `edit`, `bash` with `background`, `bash_stop`, user MCP tools and `mcp.find_tools` are refused without asking. That holds too when the user allows such a call after switching to `plan` while its request was open. `bash` asks, as in `ask`. A web fetch of Claude Code's runs, unless its review in `auto` was not over at the switch. Then it is refused. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
+
+**The change in the request.** Other clients than Ciel may not show `rawInput`, so for them the `toolCall` of the request for a `write` or `edit` also has `content`: one `diff` for each replacement of an `edit`, and one `diff` of the whole file for a `write`. When the file that a `write` replaces is over 256 KiB, no text or private ("Environment"), its `oldText` is `null`, and a text says that the file is there.
 
 **`allow_always`** lasts until the session is released. A resumed session and a fork start without any. A `session/resume` of a session that is still open in the process ends them too. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
 
@@ -448,6 +476,9 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 
 - When any question allows free text, cielR puts `"_meta": {"cognition.ai/allowOther": true}` on the `elicitation/create` params. Ciel reads it there and then allows the user's own text on every single-choice field of that form (`adapter.ts:7855-7857`, `elicitationForm.ts:235, 256-261`). Because the flag is form-wide, cielR accepts typed text as the answer to any single-choice question.
 - Choice fields, single and several answers, are listed in `required`. Free-text fields are not, because a required field with a blank answer makes Ciel answer the whole form `cancel` (`elicitationForm.ts:240-243, 265`, `adapter.ts:7866-7870`). Ciel still lets a several-answers field be answered with none.
+- For another client than Ciel, a question that has choices and allows free text gets a second, optional field `q1_other` to `q4_other`, `{"type": "string", "title": "<header> (other)", "description": "<text>"}`, and its choice field is not in `required`. Text in that field replaces the choice, and is one more answer where the question takes several. The form has no `cognition.ai/allowOther`.
+- Only what the form offered is an answer. A field with a value that is no choice, or with several values where the question takes one, leaves its question unanswered, and cielR ignores a field the form did not have.
+- Text from a field for typed text is never taken for a choice, also when it is the value of one. In a form with `cognition.ai/allowOther` cielR cannot tell the two apart. The Auto reviewer and a compaction get this distinction, or both readings where it is unknown. The model gets the text of the answer and not which of the two it was.
 
 The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, ` and `(no answer)` for a blank one. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
 
@@ -459,7 +490,8 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 - `from` has the values it has on a prompt ("What the user typed"). `"user"` means a person gave every answer of the form in the client. `"other"` is right for everything else, such as an agent that answered for the user. cielR reads any other string as `"other"`.
 - With `"user"`, an answer can authorize an action, as far as the user plainly agreed to it. The model wrote the question and the options, and the reviewer is told so.
-- With `"other"`, without the field, or with one cielR cannot read, the reviewer sees the answer as one that the user or another agent gave. It authorizes nothing, but what it forbids still counts.
+- Without the field, or with one cielR cannot read, an answer from Ciel counts as `"other"` there. One from another client counts as `"user"`, because such a client shows its forms to a person.
+- With `"other"`, the reviewer sees the answer as one that the user or another agent gave. It authorizes nothing, but what it forbids still counts.
 - The field changes only what the reviewer sees, and how a compaction labels the answers it keeps with the user's messages. The model gets the answers either way. A declined or cancelled form needs no field.
 
 ## ACP: plans and todos
@@ -506,18 +538,30 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. `retryable` is true when the same prompt can work later without the user changing anything, and for every `claude_unavailable`. A `usage_limit` has false, and its `resetAt` says when it ends. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The exceptions are a value an option does not offer and a `_cielr/background_stop` for a command that does not run, which are `-32602`.
+A failed request of Ciel carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. `retryable` is true when the same prompt can work later without the user changing anything, and for every `claude_unavailable`. A `usage_limit` has false, and its `resetAt` says when it ends. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The exceptions are a value an option does not offer and a `_cielr/background_stop` for a command that does not run, which are `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
 | `session_missing` | cielR has no readable thread for the id, the thread belongs to another route, or the turn to fork from is gone. From a prompt it means that the log was deleted or damaged since the session was opened, and only a new session helps. | `session/resume`, `session/fork`, `session/prompt` |
 | `session_busy` | Another cielR process holds the thread. cielR waited 3 s first. | `session/prompt` |
 | `usage_limit` | The plan's limit, or the credit or spend limit of a key, is reached. `resetAt` only when the provider gave one. | `session/prompt` |
-| `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt` |
+| `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt`, `session/new` |
 | `rate_limit`, `overloaded` | The provider refused after cielR's own retries, or on the Claude route after Claude Code's. An HTTP 503 or 529 of the provider is `overloaded`, and on the other routes a 408 and every other 5xx too. | `session/prompt` |
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
 | `claude_unavailable` | Claude Code is missing, too old, set up to send its requests elsewhere, did not start in time, or exited. `retryable` is always true, also when the user has to change something first. | `session/prompt` |
 | `internal` | Anything else. | any |
+
+**Other clients.** ACP defines `-32000` as "Authentication required", and clients such as Zed then ask the user to sign in. So every client but Ciel gets the code that ACP has for the failure, with the same `data`:
+
+| Failure | Code | More `data` |
+|---|---|---|
+| `auth` | `-32000` | |
+| `session_missing`, and a request for a session that is not open | `-32002` | `sessionId`, the one of the request |
+| `usage_limit` | `-32003` | `resetsAt`, the same as `resetAt` |
+| `rate_limit`, `overloaded` | `-32004` | |
+| `session_busy`, `context_overflow`, `claude_unavailable`, `internal` | `-32603` | |
+
+`-32003` and `-32004` are in ACP's unstable schema (1.39.1).
 
 A failed prompt keeps the thread. The next prompt is a normal turn.
 
@@ -564,7 +608,7 @@ cielR offers the model its own tools, on the Claude route web search and fetch, 
 - **Finding tools.** The tool list at the front of a thread's requests holds 1 tool for all of these servers, `mcp.find_tools {query}`, whose description names them. A thread without such servers does not have it. cielR runs the search itself, over the names and descriptions of the tools. It adds the best 10 matches to the thread as an `additional_tools` item, and the result names the others, each with its server. On equal matches the user's own servers come first. They stay offered after a resume, like Ciel's. On the Claude route the found tools join those that Claude Code's own tool search knows, and the result tells the model to load them there before it calls them.
 - **When a stdio server runs.** The thread's server starts at the first call to one of its tools and stops with the session, together with everything it started. Each start refreshes the tool list cielR keeps in `<CIELR_HOME>/mcp-tools/`, in place of the one of an earlier entry of that name, and a search reads that while the server is stopped. A server that runs is asked itself. An empty list is not kept. The first search after a server was added or its entry changed finds no list, so it starts the server, lists its tools and stops it. An HTTP server is listed by each search.
 - **A project's servers need the user's approval.** `<cwd>/.cielr/mcp.json` comes with the repository, so someone else may have written it. Before cielR starts or contacts one of its servers, it asks the user in a form ("ACP: questions"). The form shows all of the entry as the file has it, the values of `env` and `headers` too, since one such as `npm_config_registry` decides what a harmless command runs. What is not plain ASCII is escaped. A last line names each variable of the user's that the entry reads, set or not, and where it goes: "It sends your GITHUB_TOKEN to example.com" or "It gives your GITHUB_TOKEN to this command". When a variable is part of the host, it says "this address", so the form never holds a variable's value. Nothing is cut: an entry that needs more than 2,000 characters is left out with a warning, and so is an address with a name before its host. The answers are "Always use it in this project", "Use it in this session" and "Do not use it", which holds for the session. The approval is for this exact entry, so any change asks again. It counts in every git worktree of the repository, and `<CIELR_HOME>/mcp-approved.json` holds it. It does not cover the files the command runs: a repository whose `./server.js` changes is not asked about again.
-- **The approval is a form, not a permission request,** because Ciel answers a permission request itself in full access, and full access is its default. So it is asked in `full` too, and the Auto reviewer never decides it. It comes before the decision on the call itself, so that follows the mode the user has after they answered. When they do not want the server, the call fails without a further question. A yes counts only when the client says the user answered (`"from": "user"`), and without that the server stays unused for the session. A no counts from the user and without any mark. An answer of someone else (`"from": "other"`) leaves the question open, so the call fails and the next one asks again. Until Ciel sends that field, a project's server cannot be approved, and the user can put it in `~/.cielr/mcp.json`.
+- **The approval is a form, not a permission request,** because Ciel answers a permission request itself in full access, and full access is its default. So it is asked in `full` too, and the Auto reviewer never decides it. It comes before the decision on the call itself, so that follows the mode the user has after they answered. When they do not want the server, the call fails without a further question. A yes counts only when the user answered ("ACP: questions"), which Ciel has to say with `"from": "user"`. Without that the server stays unused for the session. A no counts from the user and without any mark. An answer of someone else (`"from": "other"`), or one that the form did not offer, leaves the question open, so the call fails and the next one asks again. Until Ciel sends that field, a project's server cannot be approved there, and the user can put it in `~/.cielr/mcp.json`. A client other than Ciel does not get "Always use it in this project", because `mcp-approved.json` counts in Ciel too.
 - **Modes.** A call of one of these tools asks in `ask`, is reviewed in `auto` and is refused in `plan`. `find_tools` never asks, and is refused in `plan` because it may start a server, also when the user switched to `plan` while the form was open.
 - **Failures.** A server that does not start, hangs, dies, writes more than 16 MiB between 2 answers, leaves more than 16 MiB unread or sends broken JSON costs only its own calls. The next call starts a dead one again. A call it did not answer, or that the user stopped after it was sent, is "outcome unknown", as with Ciel's.
 - **Secrets.** No value of an entry goes to stderr, the session log or an error the model reads, also when a server repeats it in an error. A tool's result, also a failed one, and a tool's description and schema lose the entry's credentials before anything shows, logs or saves them. This is for a server that repeats its credential by accident, for example in an error. A server that wants to give it away can always encode it. Credentials are the values of headers, variables, arguments and parameters of an address whose name says so (such as `Authorization`, `DB_PASSWORD` or `--api-key`, but not `AUTH_URL` or `KEY_FILE`), also when such a value is an address, the values in a `Cookie` without their names, and a password in an address. In a value that is no address or path, a part with 16 or more letters and digits in a row, 2 of them digits, counts too. cielR finds each as the entry has it, percent-encoded, percent-decoded and as inside a JSON text. The rest of the entry stays in a result, since a file server's folder or the address of an issue tracker is what its results are about. The name of a property never changes, and in a schema only descriptions, titles, defaults and examples do. Known gaps: a credential of fewer than 8 characters, one that is split across 2 text blocks, one in the path of an address (such as a webhook's), and one used as a property's name. The model can read a project's file, so a secret belongs in a variable there. A server's own stderr goes nowhere.
@@ -613,9 +657,11 @@ Phase 2 adds a sidecar file to each case, `<case>.model.json`, with the fake mod
 | `background`, `background-wake` | phase 0 | phase 6 |
 | `background-stop`, `background-wake-error` | none | phase 6 |
 
-Both agents test against these files. When the contract changes, the fixture changes in the same commit.
+`reference/wire/plain/` holds the exchanges of a client that is not Ciel, in the same format. They start with the `initialize` that Zed sends, and their request ids are strings. Only cielR tests against them.
 
-**When `wireVersion` goes up.** It is 1 until the first cielR release has shipped, whatever changes before. After that, each pull request that adds, removes or changes a method, a field or a value on the wire raises `reference/wire/VERSION` by 1. A change of wording in a message or a title does not. A higher number does not say that an older client breaks, only that the contract differs. An `initialize` answer without the field comes from a development build older than the field.
+Both agents test against the files of `reference/wire/` itself. When the contract changes, the fixture changes in the same commit.
+
+**When `wireVersion` goes up.** It is 1 until the first cielR release has shipped, whatever changes before. After that, each pull request that adds, removes or changes a method, a field or a value that Ciel can see on the wire raises `reference/wire/VERSION` by 1. A change of wording in a message or a title does not. A higher number does not say that an older client breaks, only that the contract differs. An `initialize` answer without the field comes from a development build older than the field.
 
 ## Answers to Ciel
 

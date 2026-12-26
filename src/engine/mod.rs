@@ -400,6 +400,12 @@ pub trait Sink {
         None
     }
 
+    /// Whether the user may approve a project's MCP server for longer than the session. That approval
+    /// also counts in the other clients of this computer.
+    fn approves_for_good(&self) -> bool {
+        true
+    }
+
     /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
     /// below it.
     fn window(&self) -> u64 {
