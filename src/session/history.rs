@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
 use super::record::{
-    Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
+    Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
     ToolResult, start_kind,
 };
 use super::sum::Sum;
@@ -357,9 +357,16 @@ impl<B: Body> History<B> {
                 unreadable_record = None;
             }
             match entry {
-                Some(entry) => add(&mut entries, seq, entry.record, |record| {
-                    B::loaded(record, line, at)
-                }),
+                Some(entry) => {
+                    let mut has_lines = true;
+                    add(&mut entries, seq, entry.record, |record| {
+                        has_lines &= has_readable_lines(&record);
+                        B::loaded(record, line, at)
+                    });
+                    if !has_lines {
+                        unreadable_record.get_or_insert(reader.bad_line());
+                    }
+                }
                 None => {
                     unreadable_record.get_or_insert(reader.bad_line());
                 }
@@ -562,10 +569,15 @@ impl<B: Body> History<B> {
         Ok(writer.has_place(len)? && self.is_unchanged())
     }
 
-    /// Whether the log still has every item of the history.
+    /// Whether the log still has every item of the history, and the lines of its changed files.
     fn is_unchanged(&self) -> bool {
-        let mut items = self.entries.iter().filter_map(|entry| entry.record.item());
-        items.all(|item| self.read(item).is_ok())
+        self.entries.iter().all(|entry| {
+            let kept = match &entry.record {
+                Record::Changed(changed) => changed.before(),
+                record => record.item(),
+            };
+            kept.is_none_or(|kept| self.read(kept).is_ok())
+        })
     }
 
     fn open(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
@@ -616,6 +628,8 @@ impl<B: Body> History<B> {
             broken: false,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            appends_left: usize::MAX,
             lock,
         })
     }
@@ -715,6 +729,15 @@ fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
     lines
 }
 
+/// Whether a `changed` record has line hashes, where it has any. A review needs them, and nothing
+/// but the log has them.
+fn has_readable_lines(record: &Record<&RawValue>) -> bool {
+    match record {
+        Record::Changed(changed) => (changed.before()).is_none_or(|l| Lines::from_json(l).is_ok()),
+        _ => true,
+    }
+}
+
 /// Adds a record to a history, as `keep` makes it. A compaction clears the history first, and the
 /// records of its `start` follow it as entries of their own.
 fn add<B, C>(
@@ -793,6 +816,9 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
+    /// How many more times `append` works.
+    #[cfg(test)]
+    appends_left: usize,
     lock: SessionLock,
 }
 
@@ -834,10 +860,11 @@ impl LogWriter {
         })
     }
 
-    /// Makes every later `append` fail, as after a failed line that could not be cut off.
+    /// Makes every `append` after the next `appends` fail, as after a failed line that could not be
+    /// cut off.
     #[cfg(test)]
-    pub fn break_now(&mut self) {
-        self.broken = true;
+    pub fn break_after(&mut self, appends: usize) {
+        self.appends_left = appends;
     }
 
     #[cfg(test)]
@@ -851,6 +878,11 @@ impl LogWriter {
         mut records: Vec<Record>,
         write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.broken |= self.appends_left == 0;
+            self.appends_left = self.appends_left.saturating_sub(1);
+        }
         if self.broken {
             return Err(io::Error::other(
                 "an earlier write or sync of the session log failed",

@@ -45,9 +45,10 @@ pub mod native;
 mod tests;
 
 use std::cell::RefCell;
+use std::future::poll_fn;
 use std::mem;
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -60,7 +61,7 @@ use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::{Asked, Header, HeldBlock};
+use crate::session::record::{Asked, Header, HeldBlock, Subject};
 use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
 use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
@@ -382,6 +383,12 @@ pub trait Sink {
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission;
 
+    /// Whether an `allow_always` was for a call like `subject`. Only then does `permission` read
+    /// the call's `ToolCall::changed`, and not in mode `full`.
+    fn has_allowed(&self, _subject: &Subject) -> bool {
+        false
+    }
+
     /// Completes once every message of the user's that arrived is in the turn's steering queue,
     /// for the Auto review and the request after an allowed call, which must not miss one that is
     /// still on its way.
@@ -549,7 +556,7 @@ pub struct ToolCall<'a> {
     /// `Sink::permission` gets it, `Event::ToolCall` does not.
     pub rejected: bool,
     /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
-    /// them, `Event::ToolCall` does not.
+    /// them when it reads them (`Sink::has_allowed`), `Event::ToolCall` does not.
     pub changed: &'a [NamedChange],
     /// The command a `bash_stop` stops. `Sink::permission` gets it, `Event::ToolCall` does not.
     pub stops: Option<&'a str>,
@@ -656,6 +663,18 @@ async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>,
         None => Err(UNREACHABLE.to_owned()),
         target => Ok(target),
     }
+}
+
+/// What `step` gives, and whether it had to wait for it.
+async fn with_wait<T>(step: impl Future<Output = T>) -> (T, bool) {
+    let mut step = pin!(step);
+    let mut waited = false;
+    let given = poll_fn(|cx| {
+        let polled = step.as_mut().poll(cx);
+        waited |= polled.is_pending();
+        polled
+    });
+    (given.await, waited)
 }
 
 /// Inlined, so that a large step is made on the heap and no stack frame holds it. A process keeps
