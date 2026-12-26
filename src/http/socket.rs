@@ -262,9 +262,9 @@ impl Socket {
         poll_fn(|cx| self.connection.link.poll_flush(cx)).await
     }
 
-    /// The kind and the length of the next frame, `None` when the server closed the connection.
-    /// It answers a ping.
-    pub async fn frame(&mut self) -> io::Result<Option<(&'static str, usize)>> {
+    /// The kind of the next frame and its content, `None` when the server closed the connection.
+    /// It answers a ping if it `pongs`.
+    pub async fn frame(&mut self, pongs: bool) -> io::Result<Option<(&'static str, Vec<u8>)>> {
         loop {
             let unread = self.connection.unread();
             let frame = parse(unread).map_err(io::Error::other)?;
@@ -275,18 +275,21 @@ impl Socket {
                 }
             };
             let content = self.connection.take(frame.head, frame.len);
+            let content = self.connection.taken(content).to_vec();
             let kind = match frame.first & !LAST {
                 PING => {
-                    let said = self.connection.taken(content).to_vec();
-                    queue_frame(&mut self.connection, &mut Vec::new(), PONG | LAST, &said)?;
-                    poll_fn(|cx| self.connection.link.poll_flush(cx)).await?;
+                    if pongs {
+                        let kind = PONG | LAST;
+                        queue_frame(&mut self.connection, &mut Vec::new(), kind, &content)?;
+                        poll_fn(|cx| self.connection.link.poll_flush(cx)).await?;
+                    }
                     "ping"
                 }
                 PONG => "pong",
-                CLOSE => "close frame",
+                CLOSE => "close",
                 _ => "message",
             };
-            return Ok(Some((kind, frame.len)));
+            return Ok(Some((kind, content)));
         }
     }
 
