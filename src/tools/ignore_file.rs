@@ -180,7 +180,8 @@ impl NameParts {
 /// does not understand.
 fn entries_of(line: &str) -> Option<(Name, bool)> {
     // The crate matches a name that is no Unicode with U+FFFD in place of what is wrong.
-    if line.contains(['{', '}', '\u{FFFD}']) {
+    // On Windows it takes some of the `\` for a `/`.
+    if line.contains(['{', '}', '\u{FFFD}']) || cfg!(windows) && line.contains('\\') {
         return None;
     }
     let line = line.trim_end_matches(' ');
@@ -493,6 +494,19 @@ mod tests {
             seen = [seen[0] + found[0], seen[1] + found[1]];
         }
         assert!(seen[0] > 2000 && seen[1] > 500, "{seen:?}");
+    }
+
+    #[test]
+    fn a_backslash_before_a_wildcard_means_what_it_means_to_the_crate() {
+        let paths = ["a/x.log", "src/a/x.user", "a/b/c", "a", "*.log"];
+        let paths = paths.map(|path| (PathBuf::from(path), false));
+        let mut ignored = 0;
+        for rule in ["**\\*.log", "src/**\\*.user", "**\\?", "a\\\\**"] {
+            ignored += compare(rule.as_bytes(), &paths)[0];
+            compare(format!("*\n!{rule}").as_bytes(), &paths);
+        }
+        // On Windows such a `\` is a `/`, and elsewhere the wildcard after it is none.
+        assert_eq!(ignored > 1, cfg!(windows), "{ignored}");
     }
 
     /// A path that `line` could match: each wildcard stands for something.
