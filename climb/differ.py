@@ -1033,6 +1033,18 @@ def case_broken(w):
     a = w.agent(); sid = w.new(a); w.holds = False
     for _ in range(2): w.turn(a, sid, [breaks(w)]); w.turn(a, sid)
 
+def case_unseen(w):
+    """The stream breaks before the client saw anything of the answer: after thinking that shows nothing, or in a call after it.
+    First on a new connection, then on a kept one. The next try gets an answer. About 4 s, for cielR's waits."""
+    rng = w.rng; a = w.agent(); sid = w.new(a); w.holds = False
+    for n in range(2):
+        silent = ("think", "") if w.route_id == "anthropic" else ("raw", {"type": "reasoning", "id": f"silent_{n}", "encrypted_content": "Z0FBQUFB" * 9, "summary": []})
+        reply = w.says([silent, *([("call", "write", {"path": "never.txt", "content": w.prose(200)})] if rng.random() < 0.5 else [])], hold=False, cuts=False)
+        thought = next(i for i, p in enumerate(reply.parts) if b"encrypted_content" in p or b"signature_delta" in p)
+        reply.parts = [*reply.parts[:rng.randrange(thought + 1, len(reply.parts)) if thought + 1 < len(reply.parts) else thought + 1], ("cut", rng.choice(["reset", "eof", "notify"]))]; reply.tail = 0
+        w.turn(a, sid, [reply, w.says([("think", w.prose(20)), ("text", w.prose(100))], hold=False)])
+    w.turn(a, sid)
+
 def case_idle(w):
     """The server closes a connection between 2 requests, sends the end of an answer late, or wants no second request."""
     rng = w.rng; a = w.agent(); sid = w.new(a)
