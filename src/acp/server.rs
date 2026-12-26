@@ -173,6 +173,9 @@ impl<E: Engine + 'static> Agent<E> {
             (Some(id), Some(method)) => {
                 let params = envelope.params.unwrap_or(empty_params());
                 match ClientRequest::parse(method, params) {
+                    _ if method == "session/set_mode" && self.peer.client.get().ciel => {
+                        self.peer.fail(Some(id), no_method(method));
+                    }
                     Ok(Some(mut request)) => {
                         if let ClientRequest::Prompt(prompt) = &mut request {
                             prompt.put_images(images);
@@ -295,28 +298,10 @@ impl<E: Engine + 'static> Agent<E> {
                 }
             }
             ClientRequest::SetConfigOption(set) => {
-                if let Some(session) = self.session(&id, &set.session_id) {
-                    if let Err(error) = session.set_option(&set.config_id, &set.value) {
-                        return self.peer.fail(Some(id), error);
-                    }
-                    let answer = move |session: &Session<E::Thread>| {
-                        let config_options = session.config_options();
-                        (agent.peer).answer(id, ConfigOptionsResponse { config_options });
-                    };
-                    // A log that cannot be written leaves the change to the next turn and to close.
-                    if set.config_id == "mode" {
-                        // After a crash the agent must not have more rights than the client was told.
-                        spawn_local(async move {
-                            let _ = session.thread.log_settings().await;
-                            answer(&session);
-                        });
-                    } else {
-                        answer(&session);
-                        spawn_local(async move {
-                            let _ = session.thread.log_settings().await;
-                        });
-                    }
-                }
+                self.set_option(id, &set.session_id, &set.config_id, &set.value, false);
+            }
+            ClientRequest::SetMode(set) => {
+                self.set_option(id, &set.session_id, "mode", &set.mode_id, true);
             }
             ClientRequest::BackgroundStop(stop) => {
                 if let Some(session) = self.session(&id, &stop.session_id) {
@@ -328,6 +313,54 @@ impl<E: Engine + 'static> Agent<E> {
                     });
                 }
             }
+        }
+    }
+
+    /// Sets an option of a session for `session/set_config_option`, or its mode for
+    /// `session/set_mode`.
+    fn set_option(
+        self: &Rc<Self>,
+        id: RequestId,
+        session: &SessionId,
+        option: &str,
+        value: &str,
+        by_set_mode: bool,
+    ) {
+        let Some(session) = self.session(&id, session) else {
+            return;
+        };
+        let before = session.mode();
+        if let Err(error) = session.set_option(option, value) {
+            return self.peer.fail(Some(id), error);
+        }
+        let mode_changed = session.mode() != before;
+        let agent = self.clone();
+        let answer = move |session: &Session<E::Thread>| {
+            if by_set_mode {
+                agent.peer.answer(id, Empty {});
+            } else {
+                let answer = ConfigOptionsResponse {
+                    config_options: session.config_options(),
+                    modes: None,
+                };
+                agent.peer.answer(id, answer);
+            }
+            if mode_changed {
+                session.send_mode(by_set_mode);
+            }
+        };
+        // A log that cannot be written leaves the change to the next turn and to close.
+        if option == "mode" {
+            // After a crash the agent must not have more rights than the client was told.
+            spawn_local(async move {
+                let _ = session.thread.log_settings().await;
+                answer(&session);
+            });
+        } else {
+            answer(&session);
+            spawn_local(async move {
+                let _ = session.thread.log_settings().await;
+            });
         }
     }
 
@@ -477,6 +510,7 @@ impl<E: Engine + 'static> Agent<E> {
         let answer = NewSessionResponse {
             session_id: SessionId(session.id().into()),
             config_options: session.config_options(),
+            modes: session.modes(),
         };
         self.peer.answer(request, answer);
         session.send_commands();
@@ -586,8 +620,11 @@ impl<E: Engine + 'static> Agent<E> {
     }
 
     fn answer_activation(&self, request: RequestId, session: &Session<E::Thread>, used: u64) {
-        let config_options = session.config_options();
-        (self.peer).answer(request, ConfigOptionsResponse { config_options });
+        let answer = ConfigOptionsResponse {
+            config_options: session.config_options(),
+            modes: session.modes(),
+        };
+        self.peer.answer(request, answer);
         session.send_commands();
         session.send_usage(used);
     }

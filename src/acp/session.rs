@@ -33,8 +33,8 @@ use super::agent::{
     self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
     ConfigOption, ConfigValue, ErrorClass, ErrorData, NoticeSeverity, PermissionOption,
     PermissionOptionKind, PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse,
-    ProposedPlan, RequestPermissionRequest, ResultBlock, SessionNotification, SessionUpdate,
-    StopReason, TurnMark,
+    ProposedPlan, RequestPermissionRequest, ResultBlock, SessionMode, SessionModes,
+    SessionNotification, SessionUpdate, StopReason, TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
@@ -432,7 +432,43 @@ impl<T: Thread + 'static> Session<T> {
         options
     }
 
-    /// `session/set_config_option`. A value the option does not offer fails with `-32602`.
+    /// The mode option as ACP's session modes, for another client than Ciel.
+    pub fn modes(&self) -> Option<SessionModes> {
+        let mode = |mode: Mode| SessionMode {
+            id: mode.id().to_owned(),
+            name: mode.label().to_owned(),
+            description: mode.description().to_owned(),
+        };
+        (!self.peer.client.get().ciel).then(|| SessionModes {
+            current_mode_id: self.mode.get().id().to_owned(),
+            available_modes: Mode::ALL.into_iter().map(mode).collect(),
+        })
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode.get()
+    }
+
+    /// Tells another client than Ciel of a mode it set, in the way it did not use: a client may
+    /// show both.
+    pub fn send_mode(&self, by_set_mode: bool) {
+        if self.peer.client.get().ciel {
+            return;
+        }
+        let update = if by_set_mode {
+            SessionUpdate::ConfigOptionUpdate {
+                config_options: self.config_options(),
+            }
+        } else {
+            SessionUpdate::CurrentModeUpdate {
+                current_mode_id: self.mode.get().id().to_owned(),
+            }
+        };
+        self.send(update, None);
+    }
+
+    /// `session/set_config_option`, and `session/set_mode` for the mode. A value the option does
+    /// not offer fails with `-32602`.
     pub fn set_option(&self, id: &str, value: &str) -> Result<(), RpcError> {
         let offers_not = |name: &str| {
             Err(RpcError::InvalidParams(format!(

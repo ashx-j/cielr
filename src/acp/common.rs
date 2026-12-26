@@ -25,7 +25,7 @@ pub struct TurnId<'a>(pub Cow<'a, str>);
 #[serde(transparent)]
 pub struct ToolCallId<'a>(pub Cow<'a, str>);
 
-/// `{}`: the answer to `session/close` and `_cielr/background_stop`, and a capability that is
+/// `{}`: the answer to `session/close`, `session/set_mode` and `_cielr/background_stop`, and a capability that is
 /// offered.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Empty {}
