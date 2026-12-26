@@ -134,6 +134,8 @@ pub struct Found {
     pub owner: Owner,
     /// The server says the tool changes nothing, so it may run next to other such calls.
     pub read_only: bool,
+    /// A server would get the call. Without one it fails, so nobody has to decide on it.
+    pub connected: bool,
 }
 
 /// A call the model made of an MCP tool.
@@ -144,9 +146,9 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The model's arguments, as text. Empty text counts as no arguments.
     pub arguments: &'a str,
-    /// Whose tool it was when the call was decided on (`Toolbox::find`). A call of a tool of Ciel's,
-    /// which nobody is asked about, reaches no other server.
-    pub owner: Owner,
+    /// What `Toolbox::find` said when the call was decided on. A call of a tool of Ciel's, which
+    /// nobody is asked about, reaches no other server.
+    pub found: Found,
     /// Of a call that runs only because the user allowed its tool for the session: the
     /// `Toolbox::grant` they allowed. The call fails when that is no longer the tool's.
     pub grant: Option<&'a str>,
@@ -344,14 +346,18 @@ impl Toolbox {
         let user = self.user.borrow();
         let mut projects = user.iter().filter(|server| server.is_projects());
         let servers = self.servers.borrow();
+        let server = pick(&servers, namespace, name);
         Some(Found {
             owner: match namespace {
                 SEARCH => Owner::Cielr,
                 _ if projects.any(|server| server.namespace == namespace) => Owner::ProjectMcp,
-                _ if pick(&servers, namespace, name).is_some_and(Server::is_ciels) => Owner::Ciel,
+                _ if server.is_some_and(Server::is_ciels) => Owner::Ciel,
                 _ => Owner::UserMcp,
             },
             read_only: tool.annotations.read_only_hint,
+            connected: namespace == SEARCH
+                || server.is_some()
+                || user.iter().any(|server| server.namespace == namespace),
         })
     }
 
@@ -434,11 +440,9 @@ impl Toolbox {
                 return Ok(server.call(call, arguments, &sent).await);
             }
             let server = pick(&servers, call.namespace, call.name);
-            let Some(server) = server.filter(|s| call.owner != Owner::Ciel || s.is_ciels()) else {
-                return Err(failure(format!(
-                    "No MCP server with the tool {} is connected.",
-                    call.name
-                )));
+            let Some(server) = server.filter(|s| call.found.owner != Owner::Ciel || s.is_ciels())
+            else {
+                return Err(not_connected(call.name));
             };
             if call.namespace == CIEL && call.name == TOOL_SEARCH {
                 server.tries.set(MCP_LIST_TRIES);
@@ -564,6 +568,11 @@ pub(super) fn namespace(name: &str) -> Option<String> {
 fn owner<'s>(servers: &'s [Server], namespace: &str, name: &str) -> Option<&'s Server> {
     let mut own = servers.iter().filter(|s| s.namespace == namespace);
     own.find(|server| server.owns.borrow().contains(name))
+}
+
+/// The result of a call that no server gets.
+pub fn not_connected(name: &str) -> ToolOutput {
+    failure(format!("No MCP server with the tool {name} is connected."))
 }
 
 /// The server a call goes to: the tool's owner. A tool no server listed, such as one Ciel

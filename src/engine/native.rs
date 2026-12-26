@@ -2029,6 +2029,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
+            Callee::Mcp(found) if !found.connected => toolbox::not_connected(&call.name),
             _ => match self.permitted(call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
@@ -2040,7 +2041,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     match callee {
                         Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
                         Callee::Mcp(found) => {
-                            (self.run_mcp(call, found.owner, granted.grant.as_deref())).await
+                            (self.run_mcp(call, *found, granted.grant.as_deref())).await
                         }
                         Callee::Unknown => unreachable!("such a call ended above"),
                     }
@@ -2098,13 +2099,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    async fn run_mcp(&self, call: &Call, owner: Owner, grant: Option<&str>) -> ToolOutput {
+    async fn run_mcp(&self, call: &Call, found: Found, grant: Option<&str>) -> ToolOutput {
         let request = toolbox::Call {
             call_id: &call.call_id,
             namespace: call.namespace.as_deref().unwrap_or_default(),
             name: &call.name,
             arguments: &call.input.json(),
-            owner,
+            found,
             grant,
         };
         let output_dir = &self.thread.context.output_dir;
