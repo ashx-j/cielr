@@ -1299,6 +1299,8 @@ impl Stream {
 enum Next {
     /// Retry after the backoff, or after the wait the provider asked for.
     Retry(Option<Duration>),
+    /// Retry at once, or after the backoff when an earlier attempt failed too.
+    RetryAtOnce,
     /// Retry after the backoff, though the provider may have worked on this attempt, if
     /// `Client::takes_resend`.
     Resend,
@@ -1834,6 +1836,12 @@ impl<C: Credentials> Client<C> {
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
                 }
+                Next::RetryAtOnce if retries < self.timing.max_retries => {
+                    if retries > 0 {
+                        sleep(self.timing.delay(retries, None)).await;
+                    }
+                    retries += 1;
+                }
                 Next::Resend
                     if retries < self.timing.max_retries
                         && self.takes_resend(&failure.error, resent) =>
@@ -1878,7 +1886,7 @@ impl<C: Credentials> Client<C> {
         };
         stream.pass_piece(on_event);
         let again = match failure.next {
-            Next::Retry(_) | Next::Resend => true,
+            Next::Retry(_) | Next::RetryAtOnce | Next::Resend => true,
             Next::Refresh => self.credentials.renews(),
             Next::Stop => false,
         };
@@ -2047,7 +2055,14 @@ impl<C: Credentials> Client<C> {
                     let lead = "The request to the provider could not be built";
                     stream.fatal(lead, Some(error.to_string()))
                 }
-                NoAnswer::Http(error) => unanswered(CONNECTION_FAILED, Some(error.to_string())),
+                NoAnswer::Http(error) => {
+                    let mut failure = unanswered(CONNECTION_FAILED, Some(error.to_string()));
+                    // The server closed a connection that was open. Another one most likely works.
+                    if unsent && matches!(error, http::Error::Send(..)) {
+                        failure.next = Next::RetryAtOnce;
+                    }
+                    failure
+                }
                 NoAnswer::Closed => unanswered(CONNECTION_FAILED, None),
                 NoAnswer::Deadline(what) => {
                     let lead = format!("The provider did not {what} in time");
@@ -2937,6 +2952,55 @@ mod tests {
                 };
                 assert!(sent.is_err());
                 assert_eq!(requests.get(), expected, "{api:?}, whole: {whole}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_connection_that_breaks_during_the_upload_is_replaced_at_once_the_first_time() {
+        let hour = Duration::from_secs(3600);
+        // A slow machine takes seconds for the uploads.
+        run(Duration::from_secs(60), async {
+            // An hour is past the limit of the test, so the first case ends only without a wait.
+            for (breaks, backoff, least) in [
+                (1, hour, Duration::ZERO),
+                (2, Duration::from_millis(100), Duration::from_millis(200)),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let serve = async {
+                    let mut broken = Instant::now();
+                    for _ in 0..breaks {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let _ = socket.read(&mut [0; 5000]).await;
+                        broken = Instant::now();
+                    }
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let waited = broken.elapsed();
+                    let (mut read, mut last) = (vec![0; 1 << 16], Vec::new());
+                    while !last.ends_with(b"0\r\n\r\n") {
+                        let count = socket.read(&mut read).await.unwrap();
+                        last.drain(..last.len().saturating_sub(5));
+                        last.extend_from_slice(&read[..count]);
+                    }
+                    let mut answer =
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n".to_vec();
+                    answer.extend(sse_body(&[CREATED, MESSAGE_DONE, COMPLETED]));
+                    socket.write_all(&answer).await.unwrap();
+                    waited
+                };
+                let timing = Timing {
+                    backoff,
+                    ..Timing::default()
+                };
+                // More than the connection takes in before the server reads.
+                let items: Vec<InputItem> = (0..800).map(|_| user(&"a".repeat(10_000))).collect();
+                let client = client(url, timing);
+                let ((sent, _), waited) = join2(send_text(&client, &items), serve).await;
+                sent.expect("the last try finished");
+                assert!(waited >= least, "{breaks}: {waited:?}");
+                let another = listener.into_std().unwrap().accept();
+                assert_eq!(another.unwrap_err().kind(), io::ErrorKind::WouldBlock);
             }
         });
     }
