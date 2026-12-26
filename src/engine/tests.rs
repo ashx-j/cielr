@@ -595,17 +595,22 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
 
         for stops in [false, true] {
             let mut hanging = pin!(turn(&thread, "second"));
-            // The disk hangs once the turn has the session lock, which this first poll asks for.
+            // The disk hangs once the turn has the session lock, which this first poll asks for. It
+            // gets the lock only after the poll, or the turn could read the log before the disk hangs.
+            let locked = hold_files(LIMIT);
             tokio::select! {
                 biased;
                 _ = &mut hanging => panic!("the turn waits for the lock"),
                 () = async {} => {}
             }
-            // Past the turn's end, since what it does then needs the pool too.
+            // Past the turn's end, since what it does then needs the pool too. A machine that stands
+            // still for all of `stall` lets the read end first, and the turn goes on.
+            let stall = Duration::from_secs(5);
             let held = hold_files(match stops {
-                true => Duration::from_secs(1),
-                false => timing.first_event + Duration::from_secs(1),
+                true => stall,
+                false => timing.first_event + stall,
             });
+            drop(locked);
             if stops {
                 assert!(
                     timeout(Duration::from_millis(50), &mut hanging)

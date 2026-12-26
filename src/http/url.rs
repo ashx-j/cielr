@@ -181,6 +181,21 @@ mod tests {
     }
 
     #[test]
+    fn the_address_of_a_path_escapes_what_an_address_would_read() {
+        #[cfg(unix)]
+        let paths = [("/a b/50%#?é", "file:///a%20b/50%25%23%3F%C3%A9")];
+        #[cfg(windows)]
+        let paths = [
+            (r"C:\a b\50%#é", "file:///C:/a%20b/50%25%23%C3%A9"),
+            (r"\\server\share\a", "file://server/share/a"),
+        ];
+        for (path, expected) in paths {
+            assert_eq!(file_url(Path::new(path)).as_deref(), Some(expected));
+        }
+        assert_eq!(file_url(Path::new("a")), None);
+    }
+
+    #[test]
     fn a_name_and_password_become_basic_credentials() {
         let credentials = |text| Url::parse(text).unwrap().credentials;
         // "us@er:p:ss", "user:" and ":pass"
