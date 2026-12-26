@@ -146,6 +146,13 @@ def names(program, addresses):
     return {plain(symbol) for address in addresses for symbol in program.functions[address]}
 
 
+def generic(name):
+    """The name without the crate that has this copy of a generic function."""
+    name = name.removesuffix(".*")
+    crate = re.search(r"(?:B\*_|Cs\*_(\d+)(\w+))$", name)
+    return name[:crate.start()] if crate and int(crate[1] or 0) == len(crate[2] or "") else name
+
+
 def constants(program, linker):
     """The address, the size and the name of each constant in the linker's map, by address."""
     found = re.findall(r"^ *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +\d+ .*:\((\.\S+)\)$", linker, re.M)
@@ -252,6 +259,15 @@ def let_go(ran, known):
     return sorted(name for name in known if (found := TASK.search(name)) and found[1] in LAST and found[2] in tasks)
 
 
+def with_copies(ran, small):
+    """The names, and behind each small one its copies in other crates. A change elsewhere can make the
+    compiler use another copy, and a thread then holds 64 KiB for it if it is not here."""
+    copies = {}
+    for name in sorted(small):
+        copies.setdefault(generic(name), []).append(name)
+    return [copy for name in ran for copy in [name, *(copies[generic(name)] if name in small else [])]]
+
+
 def tests(program):
     """The names of the tests by module. Those of the Claude route are a module of their own."""
     printed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
@@ -304,6 +320,7 @@ def record():
     starts = [ran.pop(play) for play in STARTS]
     turns = [ran.pop(play) for play in SIMPLE]
     first, plays = dict.fromkeys(name for names in starts for name in names), Counter(name for names in [*turns, *ran.values()] for name in names)
+    small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     # Next to each other these fill half the pages, and the processor finds fewer of them after its sleep.
     piece = at_each_piece(program)
     groups = {
@@ -311,7 +328,7 @@ def record():
         START: [*sorted(steady(first, before), key=lambda name: [*(name not in names for names in starts[:2]), name in turns[0], *(name not in names for names in starts[2:]), name in piece]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
         TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (*(name not in names for names in turns), name not in piece, -plays[name])), *let_go(plays, known)],
     }
-    small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
+    groups |= {title: with_copies(ran, small) for title, ran in groups.items()}
     groups["# What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
     features = {}
     for module, chosen in sorted(tests(suite).items()):
