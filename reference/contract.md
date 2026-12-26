@@ -151,7 +151,7 @@ Each line is 1 JSON-RPC message, in both directions.
 
 ## ACP: initialize
 
-Ciel sends one `initialize` request that carries `protocolVersion: 2` together with the version 1 fields, and tells the generation from the shape of the answer (`packages/effect-acp/src/client.ts:693, 1101`). cielR answers in the version 1 shape with `protocolVersion: 1`, whatever version was asked for.
+Ciel sends one `initialize` request that carries `protocolVersion: 2` together with the version 1 fields, and tells the generation from the shape of the answer (`packages/effect-acp/src/client.ts:693, 1101`). cielR answers in the version 1 shape with `protocolVersion: 1`, whatever version was asked for. It has to be the first request of the process. A later one fails with `-32600`, because it could change who the client is while threads are open.
 
 | Capability | Value | Effect in Ciel |
 |---|---|---|

@@ -60,6 +60,9 @@ pub struct Agent<E: Engine> {
     closed: Notify,
     /// The session the last `session/new` made, until it has a prompt. A fork drops it.
     unprompted: RefCell<Option<String>>,
+    /// A request arrived, so an `initialize` comes too late: what it says would change the open
+    /// sessions.
+    begun: Cell<bool>,
 }
 
 impl<E: Engine + 'static> Agent<E> {
@@ -81,6 +84,7 @@ impl<E: Engine + 'static> Agent<E> {
             closes: Cell::new(0),
             closed: Notify::new(),
             unprompted: RefCell::new(None),
+            begun: Cell::new(false),
         }
     }
 
@@ -183,7 +187,14 @@ impl<E: Engine + 'static> Agent<E> {
     fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
         let agent = self.clone();
         let from_ciel = self.peer.client.get().ciel;
+        let first = !self.begun.replace(true);
         match request {
+            ClientRequest::Initialize(_) if !first => {
+                let text =
+                    "initialize has to be the first request of a connection, and comes once.";
+                self.peer
+                    .fail(Some(id), RpcError::InvalidRequest(text.into()));
+            }
             ClientRequest::Initialize(initialize) => {
                 self.peer.client.set(initialize.client());
                 self.peer.answer(id, initialize_answer());

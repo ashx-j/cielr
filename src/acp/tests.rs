@@ -2467,6 +2467,27 @@ fn a_new_session_without_models_names_the_sign_in_or_the_reason() {
     });
 }
 
+#[test]
+fn a_second_initialize_fails_and_the_client_stays_who_it_was() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.new_session(&scratch).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {
+                "protocolVersion": 1, "clientInfo": {"name": "t3-code"}}}),
+            prompt_request(4, "none", "Hi."),
+        ])
+        .await;
+        assert_eq!(acp.next().await["error"]["code"], -32600);
+        // Ciel would get -32000.
+        assert_eq!(acp.next().await["error"]["code"], -32002);
+        acp.end().await;
+    });
+}
+
 /// Unix only: on Windows a file link needs an administrator or Developer Mode.
 #[cfg(unix)]
 #[test]
@@ -4110,6 +4131,7 @@ struct Acp {
     compactions: bool,
     /// The client's name in `initialize`: Ciel's, unless a test sets another.
     client: &'static str,
+    initialized: bool,
 }
 
 impl Acp {
@@ -4178,6 +4200,7 @@ impl Acp {
             forms: true,
             compactions: false,
             client: "t3-code",
+            initialized: false,
         }
     }
 
@@ -4282,7 +4305,11 @@ impl Acp {
         answer
     }
 
+    /// Does nothing after the first time, since a connection has 1 `initialize`.
     async fn initialize(&mut self) {
+        if std::mem::replace(&mut self.initialized, true) {
+            return;
+        }
         let mut capabilities = json!({});
         if self.forms {
             capabilities = json!({"elicitation": {"form": {}}, "session": {"notices": {}}});
