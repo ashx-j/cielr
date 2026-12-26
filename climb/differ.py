@@ -396,7 +396,7 @@ class Sockets:
     fresh_open = False
     def serve(self, stream, reader, fields, connection):
         session = fields.get("session-id", ""); key = fields["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+        self.port = connection["port"]; accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
         stream.sendall(f"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n".encode())
         held = None
         try:
@@ -438,7 +438,7 @@ class Sockets:
         settings = settings.replace(b'"store":false,', b'"store":false,"stream":true,', 1)
         post = b"{" + settings + b',"input":[' + items + b"]}"
         line, headers = self.heads[session]; headers = [f"authorization: {fields['authorization']}" if h.lower().startswith("authorization:") else h for h in headers]
-        request = {"port": 443, "line": line, "headers": headers, "reused": None, "session": session, "sock": connection["stream"].sock, "body": post, "log": [], "at": time.monotonic()}
+        request = {"port": self.port, "line": line, "headers": headers, "reused": None, "session": session, "sock": connection["stream"].sock, "body": post, "log": [], "at": time.monotonic()}
         with server.lock:
             queue = server.queue("model", session); early = queue and getattr(queue[0], "read", "all") not in ("all", "slow")
         if early: self.say(stream, {"type": "error", "status": 503, "error": {"code": "early"}}); self.counts["refused"] += 1; return None
@@ -455,9 +455,13 @@ class Sockets:
         for mark in reply.before:
             if not server.mark(mark, stream, request): return False
         left, name, end = b"", None, None
+        def cut():
+            # Without an answer HTTP takes over at once. That counts as the pause HTTP would have made.
+            at, asked = server.failed.get(session, (None, None))
+            if at and name is None: server.failed[session] = (at - 2, asked)
         for part in reply.parts:
             if not isinstance(part, bytes):
-                if not server.mark(part, stream, request): return False
+                if not server.mark(part, stream, request): cut(); return False
                 continue
             events, left = events_in(left + part)
             for data in events:
@@ -652,7 +656,7 @@ class World:
     window = 272000
     def environment(self, **more):
         env = {"HOME": str(USER), "CIELR_HOME": str(HOME), "PATH": f"{BIN}:/usr/bin:/bin", "LANG": "C.UTF-8", "TZ": "UTC", "HTTPS_PROXY": f"http://127.0.0.1:{PROXY}", "CIEL_THREAD_ID": "thread-7"}
-        if Sockets.on: env["CIELR_WEBSOCKET"] = "on"
+        if SOCKET: env["CIELR_WEBSOCKET"] = "on" if Sockets.on else "off"
         if self.route_id in KEYS: env[KEYS[self.route_id]] = "sk-differ-0123456789"
         return {k: v for k, v in {**env, **self.env, **more}.items() if v is not None}
     def run(self, *args, stdin=b"", cwd=WORK, limit=WAIT, during=None, **env):
@@ -1772,6 +1776,8 @@ def play(case, seed, binary):
         name = r["kind"] + " requests" + (f" of session {w.sessions.index(r['session']) + 1}" if r["session"] in w.sessions else "")
         body = "(not read)" if r["body"] is None else text_of(r["body"])
         trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[None if SOCKET else r["reused"]]), *r["headers"], *r["log"], "", body]))
+    # Nobody needs an HTTP connection while there is a socket, so cielR opens none ahead.
+    if SOCKET: trace = {k: v for k, v in trace.items() if not k.startswith("head requests")}
     for name in trace:  # cielR posts these next to its other work
         if name.startswith("mcp") and any(x in name for x in ("answers", "cancelled", "DELETE")): trace[name].sort()
     # Requests that follow each other at once need 1 connection or 2 by chance (`settle`), and the second may be given up
@@ -1855,6 +1861,7 @@ def normal(trace, w):
         return text
     out = {}
     last = 0
+    if SOCKET: trace = {k: [re.sub(r'(CIELR_WEBSOCKET\W+)on\b', r"\1off", l) for l in v] for k, v in trace.items()}
     def order(m):  # Counts all that arrives, partly on 2 threads. What it is for is which of 2 records came first.
         nonlocal last; n, before = int(m[1]), last; last = n
         return '"order":' + ("<later than the one before>" if n > before else "<earlier than the one before>" if n < before else "<the same>")
