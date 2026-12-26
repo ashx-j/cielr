@@ -9,6 +9,7 @@
 //! `usageLimits` has no windows, because OpenAI documents no usage reading for the plan route,
 //! and links to the plan's own usage page.
 
+use std::cell::OnceCell;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,8 +21,13 @@ use crate::model::Api;
 use crate::model::catalog;
 use crate::model::responses::{NOT_ELIGIBLE_CODE, USAGE_URL, http_client, iso_8601};
 
-/// The ChatGPT route's state and models, from the store in `home` and `sources`.
-pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, String> {
+/// The ChatGPT route's state and models, from the store in `home` and `sources`. `sign_in` gets the
+/// one that it asks with.
+pub(super) async fn build(
+    home: &Path,
+    sources: &Sources,
+    sign_in: &OnceCell<ChatGpt>,
+) -> Result<Built, String> {
     let checked_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -37,7 +43,8 @@ pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, Strin
 
     let store = Store::new(home);
     let http = http_client().map_err(|error| error.to_string())?;
-    let chatgpt = ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone());
+    let chatgpt =
+        sign_in.get_or_init(|| ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone()));
     let id = match chatgpt.current_registration().await {
         Ok(id) => id,
         Err(error) if error.class == ErrorClass::Auth => {

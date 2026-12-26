@@ -145,10 +145,12 @@ impl Drop for UnreadLine {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
 
     use super::Client;
-    use crate::limits::{UNREAD_MAX_BYTES, UNREAD_WAIT};
+    use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
     use crate::tools::test_support::run_test;
     use crate::tools::{self, CancelSignal, Input};
 
@@ -185,6 +187,37 @@ mod tests {
             client.queued(1);
             client.read(1);
             assert!(wait(&|| cancel.cancel()).await < UNREAD_WAIT);
+        });
+    }
+
+    #[test]
+    fn a_request_waits_for_the_lines_before_it_and_only_once_for_a_client_that_stands_still() {
+        run_test(Duration::from_secs(10), async {
+            let client = Client::new();
+            let goes = |request: Pin<&mut dyn Future<Output = ()>>| {
+                let mut context = Context::from_waker(Waker::noop());
+                request.poll(&mut context).is_ready()
+            };
+            assert!(goes(pin!(client.before_request())), "nothing is unread");
+
+            client.queued(1);
+            client.queued(1);
+            let mut request = pin!(client.before_request());
+            assert!(!goes(request.as_mut()));
+            client.queued(1);
+            client.read(1);
+            assert!(!goes(request.as_mut()), "1 line before it is unread");
+            client.read(1);
+            assert!(goes(request.as_mut()), "it waits for a later line");
+
+            for _ in 0..2 {
+                let start = Instant::now();
+                client.before_request().await;
+                assert!(start.elapsed() >= TOLD_WAIT);
+                assert!(goes(pin!(client.before_request())), "it waits again");
+                client.queued(1);
+                client.read(1);
+            }
         });
     }
 }

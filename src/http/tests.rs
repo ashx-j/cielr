@@ -1086,6 +1086,78 @@ fn requests_go_through_tls() {
     server.join().unwrap();
 }
 
+/// `MOST_KEPT` and `CHECK_EVERY` of the heap fit the memory that each piece takes and drops. With
+/// pieces they do not fit, the heap gives that memory back and Linux has to fill it with zeros again.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(miri, ignore = "it starts a process")]
+#[test]
+fn each_piece_of_a_body_gets_the_memory_of_the_one_before() {
+    use serde_json::value::RawValue;
+
+    use crate::model::responses::{Client as Provider, InputItem, Request, Timing};
+    use crate::model::testkit::{FakeCredentials, sse_body};
+    use crate::session::record::Record;
+    use crate::session::tests::history_of;
+
+    const NAME: &str = "http::tests::each_piece_of_a_body_gets_the_memory_of_the_one_before";
+    const PORT: &str = "CIELR_PIECES_TEST_PORT";
+    const ITEMS: usize = 100;
+    const BYTES: usize = 100_000;
+    let Ok(port) = std::env::var(PORT) else {
+        let (port, server) = serve(|listener| {
+            let mut stream = secured(accept(&listener));
+            let completed = r#"{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#;
+            let events = sse_body(&[completed]);
+            for _ in 0..2 {
+                read_head(&mut stream);
+                assert!(read_chunks(&mut stream).1.len() > ITEMS * BYTES);
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length:";
+                write!(stream, "{head} {}\r\n\r\n", events.len()).unwrap();
+                stream.write_all(&events).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        // The threads of the other tests and of the server would take kept memory too.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "--test-threads=1", "--nocapture", NAME]);
+        let output = child.env(PORT, port.to_string()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        server.join().unwrap();
+        return;
+    };
+    let faults = || unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut usage), 0);
+        usage.ru_minflt as usize
+    };
+    let item = format!("\"{}\"", "a".repeat(BYTES));
+    let item = Record::Assistant(RawValue::from_string(item).unwrap());
+    let (_home, history) = history_of(vec![item; ITEMS]);
+    let logged = history.entries().iter().filter_map(|entry| {
+        let slice = history.slice(entry.record.item()?);
+        Some(InputItem::Logged { slice, kind: None })
+    });
+    let items: Vec<InputItem> = logged.collect();
+    let request = Request {
+        prefix: b"{\"input\":[1",
+        items: &items,
+    };
+    let client = Client::with(Some(trusting()), Proxies::default());
+    let url = format!("https://localhost:{port}/");
+    let provider = Provider::new(client, url, FakeCredentials::new("t"), Timing::default());
+    run(LIMIT, async {
+        provider.send(&request, |_| {}).await.unwrap();
+        let before = faults();
+        provider.send(&request, |_| {}).await.unwrap();
+        let (faults, pieces) = (faults() - before, ITEMS * BYTES / upload::PIECE);
+        assert!(
+            faults < pieces / 4,
+            "{faults} page faults for {pieces} pieces"
+        );
+        eprintln!("{faults} page faults for {pieces} pieces");
+    });
+}
+
 /// A stream that keeps what was read from it.
 struct Kept {
     stream: TcpStream,
@@ -1281,6 +1353,50 @@ fn tls_ends_in_order_on_both_sides() {
         }
     });
     server.join().unwrap();
+}
+
+/// The server may close a kept connection between the look at it and the request.
+#[test]
+fn a_kept_connection_that_ends_before_the_request_is_stale() {
+    fn answer_once(mut stream: impl Read + Write) {
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+    }
+    for over_tls in [false, true] {
+        let (close, closes) = std::sync::mpsc::channel();
+        let (port, server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            let socket = stream.try_clone().unwrap();
+            if over_tls {
+                let mut stream = secured(stream);
+                answer_once(&mut stream);
+                closes.recv().unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            } else {
+                answer_once(&mut stream);
+                closes.recv().unwrap();
+            }
+            socket.shutdown(Shutdown::Write).unwrap();
+            let sent = (&socket).read(&mut [0; 9000]).unwrap_or(0);
+            assert!(sent < 100, "the request went out");
+        });
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let scheme = if over_tls { "https" } else { "http" };
+        let url = url(format!("{scheme}://localhost:{port}/"));
+        run(LIMIT, async {
+            let request = || Request::new("GET", url.clone());
+            let mut answer = client.send(request(), b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+            let connected = client.connect(request()).await.unwrap();
+            close.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let failed = connected.send(b"").await.map(drop).unwrap_err();
+            assert!(matches!(failed, Error::Stale(..)), "{failed:?}");
+        });
+        server.join().unwrap();
+    }
 }
 
 fn through(scheme: Scheme, port: u16) -> Client {

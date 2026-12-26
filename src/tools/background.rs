@@ -154,7 +154,10 @@ impl Commands {
         let file = OutputFile::open(&ctx.output_dir, &path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
-        let child = proc::spawn(command).map_err(bash::could_not_start)?;
+        let child = match proc::spawn(command) {
+            Ok(child) => child,
+            Err(error) => return Err(bash::could_not_start(error, &ctx.cwd).await),
+        };
         let task_id = new_task_id();
         let (written, stop) = (Arc::default(), CancelSignal::default());
         let mut text = format!(
@@ -234,7 +237,7 @@ impl Commands {
         })?;
         let counts = written.counts.clone();
         let tail = written.last(path.clone(), TAIL_BYTES).await;
-        let (mut text, _) = counts.show(&tail, &path);
+        let (mut text, _) = counts.show(&tail, Some(&path));
         let Some(exit) = self.exit(&args.task_id) else {
             if text.is_empty() {
                 text.push_str("(no output yet)");

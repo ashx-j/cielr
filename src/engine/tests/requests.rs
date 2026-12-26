@@ -1,5 +1,6 @@
 //! The exact requests of the native routes, against the fake model server.
 
+use std::mem;
 use std::net::TcpListener;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -9,12 +10,14 @@ use serde_json::{Value, json};
 use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    Accounts, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine_on, engine_with, message,
-    new_thread, new_thread_with, settings, turn,
+    Accounts, DUE_SIGN_IN, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine, engine_on,
+    engine_with, hold_files, message, new_thread, new_thread_with, prompt,
+    run_on_one_blocking_thread, settings, text_answer, turn,
 };
 use crate::acp::ErrorClass;
+use crate::approvals::Mode;
 use crate::engine::native::History;
-use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
+use crate::engine::{Engine, Event, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
@@ -117,13 +120,51 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             let failure = turn(&thread, "go on").await.0.unwrap_err();
             assert_eq!(failure.class, ErrorClass::Internal);
             assert!(!failure.retryable);
-            let named = format!("Could not read {}", log.display());
-            assert!(failure.message.contains(&named), "{failure:?}");
+            assert!(
+                failure.message.contains(&*log.to_string_lossy()),
+                "{failure:?}"
+            );
             let why = "something else changed it, resume the thread to read it again";
             assert!(failure.message.contains(why), "{failure:?}");
             assert_eq!(server.seen().len(), 1);
         });
     }
+}
+
+#[test]
+fn settings_the_log_did_not_take_are_logged_by_the_next_try() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let log = log_path(&scratch, thread.id());
+        let bytes = std::fs::read(&log).unwrap();
+        // cielR adds nothing to a log that something else cut.
+        std::fs::write(&log, &bytes[..bytes.len() - 1]).unwrap();
+        thread.set_mode(Mode::Plan);
+        assert!(thread.log_settings().await.is_err());
+        std::fs::write(&log, &bytes).unwrap();
+        assert_eq!(thread.log_settings().await, Ok(()));
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(resumed.settings().mode, Mode::Plan);
+    });
+}
+
+#[test]
+fn settings_the_log_has_are_not_looked_up_in_it() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("low"));
+        assert_eq!(thread.log_settings().await, Ok(()));
+        let _held = hold_files(LIMIT);
+        assert_eq!(thread.log_settings().await, Ok(()));
+    });
 }
 
 #[test]
@@ -210,6 +251,43 @@ fn a_resume_keeps_the_turns_that_a_replaced_log_lacks() {
                 [turns == 1, turns == 0, turns == 1, turns == 1],
                 "{sent}"
             );
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_turn_says_once_that_something_else_took_the_place_of_the_log() {
+    for deleted in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes.", "Bye."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            let notices = std::cell::RefCell::new(Vec::new());
+            let sink = Listen::new(|event| {
+                if let Event::Notice { description, .. } = event {
+                    notices.borrow_mut().push(description.to_owned());
+                }
+            });
+            let say = async |text| thread.turn(prompt(1, text), &sink).await.result;
+            assert_eq!(say("one").await, Ok(Stop::EndTurn));
+            assert!(notices.borrow().is_empty());
+            let log = log_path(&scratch, thread.id());
+            if deleted {
+                std::fs::remove_file(&log).unwrap();
+            } else {
+                let copy = log.with_extension("copy");
+                std::fs::write(&copy, std::fs::read(&log).unwrap()).unwrap();
+                std::fs::rename(&copy, &log).unwrap();
+            }
+            for text in ["two", "three"] {
+                assert_eq!(say(text).await, Ok(Stop::EndTurn));
+            }
+            let notices = notices.borrow();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains(&*log.to_string_lossy()), "{notices:?}");
         });
     }
 }
@@ -457,6 +535,53 @@ fn a_refused_prompt_and_its_partial_answer_leave_the_thread() {
     });
 }
 
+#[test]
+fn a_steering_prompt_after_a_refused_first_one_goes_out_with_the_folder() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[text("Half.")], "refusal"),
+            Reply::blocks(&[text("Sure.")], "end_turn"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        let mut steered = false;
+        let sink = Listen::new(|event| {
+            if matches!(event, Event::Text(_)) && !mem::replace(&mut steered, true) {
+                assert!(thread.steer(prompt(2, "something else")).is_ok());
+            }
+        });
+        let ended = thread.turn(prompt(1, "a forbidden thing"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let sent = json!(messages(&server, 1)).to_string();
+        assert!(!sent.contains("forbidden"), "{sent}");
+        assert!(sent.contains("something else"), "{sent}");
+        assert_eq!(sent.matches("<environment>").count(), 1, "{sent}");
+    });
+}
+
+#[test]
+fn a_prompt_fails_while_the_folder_of_the_thread_is_gone() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        std::fs::remove_dir_all(scratch.cwd()).unwrap();
+        let failure = turn(&thread, "hello").await.0.unwrap_err();
+        let missing = format!(
+            "The thread's folder {} is missing.",
+            scratch.cwd().display()
+        );
+        assert_eq!(failure.message, missing);
+        assert!(server.seen().is_empty() && !scratch.cwd().exists());
+
+        std::fs::create_dir(scratch.cwd()).unwrap();
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+    });
+}
+
 /// A search next to a call of cielR's is answered at the start of the next answer, where a
 /// compaction may cut.
 #[test]
@@ -586,5 +711,25 @@ fn a_turn_does_not_wait_for_a_look_at_the_sign_in_that_hangs() {
         let engine = engine_with(&scratch, server.url(), accounts);
         let thread = new_thread(&engine, &scratch, Some(SLOW_SIGN_IN)).await;
         assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+    });
+}
+
+#[test]
+fn a_turn_connects_while_its_sign_in_is_refreshed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let accounts = Accounts::default();
+        let engine = engine_with(&scratch, server.url(), accounts.clone());
+        let thread = new_thread(&engine, &scratch, Some(DUE_SIGN_IN)).await;
+        let refresh = async {
+            while server.connections() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (accounts.borrow_mut()).insert(DUE_SIGN_IN.into(), "token".into());
+        };
+        let ((stop, ..), ()) = tokio::join!(turn(&thread, "hello"), refresh);
+        assert_eq!(stop, Ok(Stop::EndTurn));
+        assert_eq!(server.connections(), 1);
     });
 }

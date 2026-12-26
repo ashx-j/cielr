@@ -651,9 +651,11 @@ impl<S: Sink> Turn<'_, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: None,
-                claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
-                    resume_at: point.line.clone(),
-                    claude_session_id: point.session.clone(),
+                claude: point.filter(|_| state.in_step).map(|point| {
+                    Box::new(ClaudeTurn {
+                        resume_at: point.line.clone(),
+                        claude_session_id: point.session.clone(),
+                    })
                 }),
             }
         };
@@ -744,7 +746,7 @@ impl<S: Sink> Turn<'_, S> {
             opening: None,
             ..asked
         });
-        records.extend(asked.map(Record::Asked));
+        records.extend(asked.map(Box::new).map(Record::Asked));
         let uuid = new_id();
         let before = before.map(|before| before.text);
         process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
@@ -1535,7 +1537,7 @@ impl<S: Sink> Turn<'_, S> {
                 if tool.id == ToolId::ProposePlan && !output.is_error {
                     self.proposed.set(true);
                 }
-                let asked = asked.map(Record::Asked).into_iter().collect();
+                let asked = asked.map(Box::new).map(Record::Asked).into_iter().collect();
                 match self.append(asked, false).await {
                     Ok(()) => output,
                     Err(broken) => failure(broken.message),
@@ -1543,7 +1545,8 @@ impl<S: Sink> Turn<'_, S> {
             } else {
                 let context = &self.thread.context;
                 let run = tools::run(call.input.clone(), call.call_id, context, cancel);
-                self.run_changing(call.input, granted, run).await
+                let is_write = matches!(call.input, Input::Write(_));
+                self.run_changing(is_write, granted, run).await
             }
         };
         let lane = match callee {

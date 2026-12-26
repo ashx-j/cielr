@@ -79,6 +79,7 @@ struct State {
     revoke_forms: Vec<Form>,
     /// How long the token endpoint takes, so requests that would race overlap.
     token_delay: Duration,
+    tokens_held: bool,
     refreshes: u32,
 }
 
@@ -99,6 +100,7 @@ impl FakeOAuth {
             revoke_replies: VecDeque::new(),
             revoke_forms: Vec::new(),
             token_delay: Duration::ZERO,
+            tokens_held: false,
             refreshes: 0,
         }));
         let signer = Arc::new(Signer::new());
@@ -144,6 +146,11 @@ impl FakeOAuth {
 
     pub fn set_token_delay(&self, delay: Duration) {
         self.lock().token_delay = delay;
+    }
+
+    /// While held, a token request arrives but gets no answer.
+    pub fn hold_tokens(&self, held: bool) {
+        self.lock().tokens_held = held;
     }
 
     /// Every form posted to the token endpoint, in order.
@@ -199,6 +206,9 @@ fn serve(stream: TcpStream, addr: SocketAddr, state: &Mutex<State>, signer: &Sig
                 state.token_delay
             };
             std::thread::sleep(delay);
+            while state.lock().unwrap().tokens_held {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let mut state = state.lock().unwrap();
             let grant = form.get("grant_type").cloned().unwrap_or_default();
             let scripted = state.token_replies.iter().position(|(g, ..)| *g == grant);

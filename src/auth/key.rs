@@ -9,7 +9,7 @@ use std::io;
 use super::chatgpt::blocking;
 use super::store::{AuthFile, KeyEntry, Secret, Store};
 use crate::acp::ErrorClass;
-use crate::identity::NAME;
+use crate::identity;
 use crate::limits::API_KEY_MAX_BYTES;
 use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 
@@ -66,7 +66,7 @@ impl KeyRoute {
     }
 
     pub fn login_command(self) -> String {
-        format!("{NAME} login {}", self.id())
+        identity::terminal_command(&format!("login {}", self.id()))
     }
 
     fn entry(self, file: &mut AuthFile) -> &mut Option<KeyEntry> {

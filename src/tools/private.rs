@@ -40,8 +40,11 @@ pub struct Private {
     /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved. A
     /// walk resolves only an entry with one of these names.
     names: Vec<OsString>,
-    /// The folders inside private paths that stay readable, resolved.
+    /// The files and folders inside private paths that stay readable, resolved.
     allowed: Vec<PathBuf>,
+    /// The output folders that stay readable, as configured. Only a path inside a private one
+    /// asks where they lead, so most calls never look.
+    outputs: Vec<PathBuf>,
 }
 
 impl Private {
@@ -56,31 +59,31 @@ impl Private {
     }
 
     fn beside_outputs<'a>(folders: impl Iterator<Item = &'a PathBuf>) -> Private {
-        let own = folders.filter(|folder| !folder.is_symlink());
-        Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
+        Private {
+            outputs: folders.cloned().collect(),
+            ..Private::new(private_paths(), &[])
+        }
     }
 
     /// The private paths for the files a prompt loads, but for the `allowed` ones.
     pub fn of_prompt(allowed: &[PathBuf]) -> Private {
-        Private::new(&private_paths(), allowed)
+        Private::new(private_paths(), allowed)
     }
 
-    /// Resolves `paths` and `allowed` once, for every check of the call.
-    fn new(paths: &[PathBuf], allowed: &[PathBuf]) -> Private {
-        // A path that leads nowhere holds nothing to protect but itself.
-        let real = |path: &PathBuf| real(path).unwrap_or_else(|| path.clone());
-        let denied: Vec<PathBuf> = paths.iter().map(real).collect();
+    /// Resolves `allowed` once, for every check of the call, as `paths` already are.
+    fn new(paths: Vec<PrivatePath>, allowed: &[PathBuf]) -> Private {
         let names = paths
             .iter()
-            .chain(&denied)
+            .flat_map(|path| [&path.configured, &path.real])
             .filter_map(|path| path.file_name())
             .chain(PROCESS_FILES.map(OsStr::new))
             .map(OsStr::to_owned)
             .collect();
         Private {
-            denied,
             names,
-            allowed: allowed.iter().map(real).collect(),
+            denied: paths.into_iter().map(|path| path.real).collect(),
+            allowed: allowed.iter().map(|path| real_or_itself(path)).collect(),
+            outputs: Vec::new(),
         }
     }
 
@@ -118,9 +121,15 @@ impl Private {
     fn holds(&self, real: &Path) -> bool {
         let of_process = |file: &Path| PROCESS_FILES.iter().any(|name| file == Path::new(name));
         in_process(real).is_some_and(of_process)
-            || !self.allowed.iter().any(|allowed| inside(real, allowed))
-                && self.denied.iter().any(|private| inside(real, private))
+            || self.denied.iter().any(|private| inside(real, private))
+                && !self.allowed.iter().any(|allowed| inside(real, allowed))
+                && !self.outputs.iter().any(|folder| is_output(real, folder))
     }
+}
+
+/// Whether the resolved `real` lies in the output folder `folder`, which is no link.
+fn is_output(real: &Path, folder: &Path) -> bool {
+    !folder.is_symlink() && inside(real, &real_or_itself(folder))
 }
 
 /// What `real` names inside the folder of a process (`/proc/<id>`) or a thread
@@ -147,23 +156,62 @@ pub fn leads_out(path: &Path, folder: &Path) -> bool {
     !inside(&path, &folder) && !path.extension().is_some_and(is_md)
 }
 
+/// A private path as configured, and where it leads.
+struct PrivatePath {
+    configured: PathBuf,
+    real: PathBuf,
+}
+
+impl From<PathBuf> for PrivatePath {
+    fn from(configured: PathBuf) -> PrivatePath {
+        let real = real_or_itself(&configured);
+        PrivatePath { configured, real }
+    }
+}
+
+/// Where `path` leads. One that leads nowhere holds nothing to protect but itself.
+fn real_or_itself(path: &Path) -> PathBuf {
+    real(path).unwrap_or_else(|| path.to_owned())
+}
+
 /// The private paths, from the environment as the process has it. An empty variable counts as
-/// unset.
-fn private_paths() -> Vec<PathBuf> {
+/// unset. It resolves the user's folder once for the paths in it.
+fn private_paths() -> Vec<PrivatePath> {
     let env = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
-    let mut paths: Vec<PathBuf> = identity::home().into_iter().collect();
-    if let Some(user) = std::env::home_dir() {
-        paths.push(user.join(identity::HOME_DIR));
-        paths.push(user.join(".claude").join(".credentials.json"));
-        paths.push(user.join(".codex").join("auth.json"));
+    let mut paths = Vec::new();
+    let user = std::env::home_dir();
+    if let Some(user) = &user {
+        let real_user = real(user);
+        for inside in [
+            Path::new(identity::HOME_DIR),
+            Path::new(".claude/.credentials.json"),
+            Path::new(".codex/auth.json"),
+        ] {
+            let configured = user.join(inside);
+            let real = real_user.clone();
+            let real = real.and_then(|user| follow(user, reversed_parts(inside)));
+            paths.push(PrivatePath {
+                real: real.unwrap_or_else(|| configured.clone()),
+                configured,
+            });
+        }
     }
-    paths.extend(env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json")));
-    paths.extend(env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json")));
-    paths.dedup();
+    let default = user.map(|user| user.join(identity::HOME_DIR));
+    let moved = identity::home()
+        .ok()
+        .filter(|home| Some(home) != default.as_ref());
+    let claude = env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json"));
+    let codex = env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json"));
+    paths.extend(
+        [moved, claude, codex]
+            .into_iter()
+            .flatten()
+            .map(PrivatePath::from),
+    );
     paths
 }
 
@@ -177,22 +225,31 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
 /// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an
-/// NTFS stream, and through a link in a process's `/proc` folder, such as `fd/3` or `root`: Linux
-/// opens the file itself there, and the link's text can name another one. On Windows the result
-/// starts with `\\?\`, and `approvals::path_text` drops that.
+/// system call for each part that exists and 1 for the first that does not. `None` past
+/// `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an NTFS stream, and through a link in
+/// a process's `/proc` folder, such as `fd/3` or `root`: Linux opens the file itself there, and
+/// the link's text can name another one. On Windows the result starts with `\\?\`, and
+/// `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
-    let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
     // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
     let path = std::path::absolute(path)
         .ok()
         .filter(|path| !too_long(path) && !names_stream(path))?;
-    let parts = |path: &Path| -> Vec<OsString> {
-        let parts = path.components().rev();
-        parts.map(|part| part.as_os_str().to_owned()).collect()
-    };
-    let mut rest = parts(&path);
-    let mut real = PathBuf::new();
+    follow(PathBuf::new(), reversed_parts(&path))
+}
+
+fn too_long(path: &Path) -> bool {
+    path.as_os_str().len() > limits::PATH_MAX_BYTES
+}
+
+/// The parts of `path`, the last one first.
+fn reversed_parts(path: &Path) -> Vec<OsString> {
+    let parts = path.components().rev();
+    parts.map(|part| part.as_os_str().to_owned()).collect()
+}
+
+/// Where the parts `rest`, the last one first, lead from the resolved folder `real`.
+fn follow(mut real: PathBuf, mut rest: Vec<OsString>) -> Option<PathBuf> {
     let mut links = 0;
     while let Some(part) = rest.pop() {
         if part == ".." {
@@ -230,13 +287,21 @@ pub fn real(path: &Path) -> Option<PathBuf> {
                     return None;
                 }
                 real.pop();
-                rest.extend(parts(&target));
+                rest.extend(reversed_parts(&target));
             }
             Err(error) if cfg!(unix) && !is_no_link(&error) => return None,
+            // Nothing below a missing part exists, and only a `..` leads back out of it.
+            Err(error)
+                if cfg!(unix)
+                    && error.kind() == ErrorKind::NotFound
+                    && !rest.iter().any(|part| part == "..") =>
+            {
+                real.extend(rest.drain(..).rev().filter(|part| part != "."));
+            }
             Err(_) => {}
         }
     }
-    Some(real)
+    (!too_long(&real)).then_some(real)
 }
 
 /// Whether a part of `path` names an NTFS stream, as in `a.txt:x` and `a.txt::$DATA`. No tool opens
@@ -353,7 +418,7 @@ mod tests {
         std::fs::create_dir_all(scratch.path("cielr/sessions/a.out")).unwrap();
         std::fs::write(scratch.path("cielr/auth.json"), "{}").unwrap();
         Private::new(
-            &[scratch.path("cielr")],
+            vec![scratch.path("cielr").into()],
             &[scratch.path("cielr/sessions/a.out")],
         )
     }
@@ -400,6 +465,24 @@ mod tests {
         }
         assert!(Private::of(&ctx).denies(&scratch.path("session.out/auth.json")));
         assert!(Private::of_reader(&ctx).denies(&scratch.path("parent.out/auth.json")));
+    }
+
+    #[test]
+    fn an_output_folder_inside_a_private_one_is_readable() {
+        let scratch = Scratch::new();
+        let private = Private {
+            outputs: vec![scratch.path("cielr/sessions/a.out")],
+            ..Private::new(vec![scratch.path("cielr").into()], &[])
+        };
+        std::fs::create_dir_all(scratch.path("cielr/sessions/a.out")).unwrap();
+        assert!(!private.denies(&scratch.path("cielr/sessions/a.out/call_1.log")));
+        assert!(private.denies(&scratch.path("cielr/sessions/b.out/call_1.log")));
+        std::fs::remove_dir(scratch.path("cielr/sessions/a.out")).unwrap();
+        link_folder(
+            &scratch.path("cielr"),
+            &scratch.path("cielr/sessions/a.out"),
+        );
+        assert!(private.denies(&scratch.path("cielr/sessions/a.out/auth.json")));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use memchr::memchr2;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde_json::value::{RawValue, to_raw_value};
 
 #[cfg(target_arch = "x86_64")]
 use super::scan;
@@ -65,12 +65,14 @@ impl Header {
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
 ///
 /// `B` is what stands for a request item: its JSON, or its `LogItem` in a native thread's `History`.
+/// A long thread has thousands of records, each as large as the largest kind, so the large ones that
+/// are rare are in boxes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Record<B = Box<RawValue>> {
     /// The exact system prompt and tool list. Written at the first prompt. After a compaction
     /// the rebuilt one is in the compaction's `start`. A resume sends it byte for byte.
-    Prefix(Box<RawValue>),
+    Prefix(B),
     User(B),
     Assistant(B),
     Thinking(B),
@@ -90,15 +92,15 @@ pub enum Record<B = Box<RawValue>> {
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
     /// the answers to an `ask_user` call, written when they come.
-    Asked(Asked),
+    Asked(Box<Asked>),
     /// The user rejected a call, or allowed that call later.
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
     /// The agent is about to change a file without a review, or a review saw its changes.
-    Changed(Changed),
+    Changed(Changed<B>),
     /// What the Auto reviewer sees of a call that did not run, or that a compaction cut away.
-    Acted(Acted),
+    Acted(Box<Acted>),
     /// A request that did not fit, or a summary request.
     Recovery(Recovery),
     /// Image files that requests leave out from here on, by the names the items hold.
@@ -193,7 +195,7 @@ pub struct TurnEnd {
     pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude: Option<ClaudeTurn>,
+    pub claude: Option<Box<ClaudeTurn>>,
 }
 
 /// Where a turn ended inside Claude Code: what a Claude-route resume or fork needs.
@@ -370,27 +372,60 @@ pub struct Acted {
 
 /// What the Auto reviewer knows of a file that the agent changed with `write` or `edit`. The
 /// latest one about a path counts. A file without one was changed by nobody, or with an approval.
+/// `L` is what stands for the JSON of `Lines`, as in `Record`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Changed {
+pub struct Changed<L = Box<RawValue>> {
     /// The file, symlinks followed.
     #[serde(serialize_with = "as_text")]
     pub path: PathBuf,
-    pub state: ChangeState,
+    pub state: ChangeState<L>,
+}
+
+impl<L> Changed<L> {
+    /// The lines the file had before its first unseen change.
+    pub fn before(&self) -> Option<&L> {
+        match &self.state {
+            ChangeState::Unseen { before } => before.as_ref(),
+            ChangeState::Seen | ChangeState::Unchanged => None,
+        }
+    }
+
+    pub fn try_map<M, E>(self, change: impl FnOnce(L) -> Result<M, E>) -> Result<Changed<M>, E> {
+        Ok(Changed {
+            path: self.path,
+            state: self.state.try_map(change)?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ChangeState {
+pub enum ChangeState<L = Box<RawValue>> {
     /// Holds changes no review saw. Written before the first of them, so a crash loses none.
     Unseen {
         /// The lines it had before them. `None` when all of it counts as changed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        before: Option<Lines>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<L>,
     },
     /// A review allowed the changes, or the user did when a request named the file.
     Seen,
     /// Holds no unseen change, since the call that was about to make the first one failed.
     Unchanged,
+}
+
+impl<L> ChangeState<L> {
+    pub fn try_map<M, E>(
+        self,
+        change: impl FnOnce(L) -> Result<M, E>,
+    ) -> Result<ChangeState<M>, E> {
+        Ok(match self {
+            ChangeState::Unseen { before } => ChangeState::Unseen {
+                before: before.map(change).transpose()?,
+            },
+            ChangeState::Seen => ChangeState::Seen,
+            ChangeState::Unchanged => ChangeState::Unchanged,
+        })
+    }
 }
 
 /// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of
@@ -401,6 +436,14 @@ pub struct Lines(pub Box<[u64]>);
 impl Lines {
     pub fn of(text: &str) -> Lines {
         Lines(lines(text.as_bytes()).map(line_hash).collect())
+    }
+
+    pub fn from_json(json: &RawValue) -> io::Result<Lines> {
+        Ok(serde_json::from_str(json.get())?)
+    }
+
+    pub fn to_json(&self) -> Box<RawValue> {
+        to_raw_value(self).expect("line hashes always serialize")
     }
 }
 
@@ -569,15 +612,15 @@ pub struct LogItem {
     pub(super) at: u64,
     pub(super) len: u32,
     /// `Sum::of` its JSON.
-    pub(super) sum: u64,
+    pub sum: u64,
     /// The message is an environment item (`prompt::environment`).
     pub environment: bool,
     /// Its record says what it is on route `anthropic` (`is_known`).
     pub known: bool,
     /// It has an `IMAGE_KEY`, so a request takes it apart.
     pub image_key: bool,
-    /// The image files a message or a tool result names, in order.
-    pub images: Box<[String]>,
+    /// The image files a message or a tool result names, in order, or `None` without any.
+    images: Option<Box<Box<[String]>>>,
 }
 
 impl LogItem {
@@ -586,12 +629,15 @@ impl LogItem {
         LogItem {
             environment: of == Of::Message && is_environment(item),
             image_key,
-            images: match image_key {
-                true => image_names(item).into(),
-                false => Box::default(),
-            },
+            images: (image_key.then(|| image_names(item)))
+                .filter(|names| !names.is_empty())
+                .map(|names| Box::new(names.into())),
             ..LogItem::plain(of, item.as_bytes(), at)
         }
+    }
+
+    pub fn image_files(&self) -> &[String] {
+        self.images.as_deref().map_or(&[], |names| names)
     }
 
     /// An item none of whose strings `is_telling`.
@@ -603,7 +649,7 @@ impl LogItem {
             environment: false,
             known: is_known(of, item),
             image_key: false,
-            images: Box::default(),
+            images: None,
         }
     }
 }
@@ -652,9 +698,11 @@ impl Body for LogItem {
     }
 
     fn images(&self) -> usize {
-        self.images.len()
+        self.image_files().len()
     }
 }
+
+const _: () = assert!(size_of::<Entry<LogItem>>() <= 88);
 
 /// Lines just written to the log, to find the places of their items in the order they have them.
 pub struct NewLines<'l> {
@@ -672,11 +720,21 @@ impl<'l> NewLines<'l> {
     /// The place of the next `item`. Only the few bytes between two items come before it.
     fn find(&mut self, item: &str) -> u64 {
         let start = (self.next..self.bytes.len())
-            .find(|start| self.bytes[*start..].starts_with(item.as_bytes()))
+            .find(|start| starts_with(&self.bytes[*start..], item.as_bytes()))
             .expect("the lines hold the items of their records");
         self.next = start + item.len();
         self.at + start as u64
     }
+}
+
+/// `<[u8]>::starts_with` in steps of 16 bytes. That one calls the C library's `memcmp`, and zig's takes
+/// 1 byte at a time, which is slow for the result of a tool.
+fn starts_with(bytes: &[u8], start: &[u8]) -> bool {
+    let Some(bytes) = bytes.get(..start.len()) else {
+        return false;
+    };
+    let ((bytes, bytes_end), (start, start_end)) = (bytes.as_chunks::<16>(), start.as_chunks());
+    bytes.iter().zip(start).all(|(a, b)| a == b) && bytes_end == start_end
 }
 
 /// What a request item is part of.
@@ -689,6 +747,9 @@ pub enum Of<'r> {
     Call(&'r str),
     Result(&'r str),
     Offer,
+    Prefix,
+    /// The `Lines` of a changed file.
+    Lines,
 }
 
 /// In the JSON of a message or a tool result, these quotes unescaped can only be the key of an
@@ -727,7 +788,7 @@ pub fn image_names(item: &str) -> Vec<String> {
 }
 
 /// Whether a message is an environment item (`prompt::environment`).
-fn is_environment(message: &str) -> bool {
+pub fn is_environment(message: &str) -> bool {
     const START: &str = "<environment>";
     // These quotes unescaped cannot be inside a text.
     message.contains("\"developer\"")
@@ -758,11 +819,13 @@ fn is_known(of: Of<'_>, item: &[u8]) -> bool {
         Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
         Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
         Of::Offer => item.starts_with(br#"{"type":"additional_tools","#),
+        Of::Prefix | Of::Lines => false,
     }
 }
 
 impl<B> Record<B> {
-    /// The request item of a record that is one. A `config` record holds its own.
+    /// The request item of a record that is one. A `config` record holds its own, and a `prefix`
+    /// record is the front of every request.
     pub fn item(&self) -> Option<&B> {
         match self {
             Record::User(item) | Record::Assistant(item) | Record::Thinking(item) => Some(item),
@@ -820,7 +883,7 @@ impl<B> Record<B> {
                     .map(|record| record.try_map(change))
                     .collect::<Result<_, E>>()?,
             }),
-            Record::Prefix(body) => Record::Prefix(body),
+            Record::Prefix(body) => Record::Prefix(change(Of::Prefix, body)?),
             Record::Config(body) => Record::Config(body),
             Record::TurnEnd(end) => Record::TurnEnd(end),
             Record::Held(held) => Record::Held(held),
@@ -829,7 +892,9 @@ impl<B> Record<B> {
             Record::Asked(asked) => Record::Asked(asked),
             Record::Rejection(rejection) => Record::Rejection(rejection),
             Record::Review(review) => Record::Review(review),
-            Record::Changed(changed) => Record::Changed(changed),
+            Record::Changed(changed) => {
+                Record::Changed(changed.try_map(|lines| change(Of::Lines, lines))?)
+            }
             Record::Acted(acted) => Record::Acted(acted),
             Record::Recovery(recovery) => Record::Recovery(recovery),
             Record::ImagesLeftOut(names) => Record::ImagesLeftOut(names),
@@ -931,6 +996,15 @@ pub(super) fn start_kind(line: &[u8]) -> Option<&[u8]> {
     (kind[end] == b'"').then(|| &kind[..end])
 }
 
+/// Whether this version has the kind of `line`, a line that `Peek` reads but `Entry` does not.
+pub(super) fn is_known_kind(line: &[u8]) -> bool {
+    // serde has no list of the kinds, but it reads the kind before the body.
+    match serde_json::from_slice::<Entry<&RawValue>>(line) {
+        Ok(_) => true,
+        Err(error) => !error.to_string().starts_with("unknown variant"),
+    }
+}
+
 impl Peek {
     /// What the line at the start of `log` is, and its length, if there is a faster way than
     /// `serde_json` to read it.
@@ -1012,5 +1086,25 @@ impl<'de, B: Deserialize<'de>> Deserialize<'de> for Entry<B> {
         }
 
         deserializer.deserialize_map(EntryVisitor(PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_with;
+
+    #[test]
+    fn starts_with_says_what_the_one_of_slices_says() {
+        let bytes: Vec<u8> = (0..50).collect();
+        for len in 0..=bytes.len() {
+            let start = &bytes[..len];
+            assert!(starts_with(&bytes, start) && starts_with(start, start));
+            assert!(!starts_with(start, &bytes[..=len.min(49)]) || len == 50);
+            for at in 0..len {
+                let mut other = start.to_vec();
+                other[at] ^= 1;
+                assert!(!starts_with(&bytes, &other), "byte {at} of {len}");
+            }
+        }
     }
 }

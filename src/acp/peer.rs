@@ -101,6 +101,11 @@ impl Peer {
         }
     }
 
+    /// Completes once the client closed stdout, which shows when cielR next writes a line.
+    pub async fn broken(&self) {
+        self.out.broken().await;
+    }
+
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: std::time::Duration) {
         self.out.finish(wait);
@@ -110,7 +115,7 @@ impl Peer {
         self.send(message, 0);
     }
 
-    /// Writes `message`, whose `json::LongText`s have the length `long_texts`.
+    /// Writes `message`, whose texts that `json::long_text` writes have the length `long_texts`.
     fn send(&self, message: &impl Serialize, long_texts: usize) {
         let mut line = json::to_vec(message, long_texts);
         line.push(b'\n');

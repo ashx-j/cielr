@@ -1,11 +1,11 @@
-//! `bash`: one shell command, contained by `proc.rs`, its output streamed to a file.
+//! `bash`: one shell command, contained by `proc.rs`.
 //!
-//! The full output goes to `<output_dir>/<call id>.log` (mode 0600) as it arrives, up to
-//! `limits::COMMAND_OUTPUT_MAX_BYTES`; past that the output is still read, so the command can
-//! finish, and dropped. Memory holds only the last `2 * TOOL_RESULT_MAX_BYTES` of output. The
-//! result is the last `TOOL_RESULT_MAX_LINES` lines or `TOOL_RESULT_MAX_BYTES`, with non-UTF-8
-//! bytes replaced and the file's path when anything was cut. When nothing was cut the file is
-//! removed.
+//! The result is the last `TOOL_RESULT_MAX_LINES` lines or `TOOL_RESULT_MAX_BYTES` of the output,
+//! with non-UTF-8 bytes replaced. When that cuts anything, it names `<output_dir>/<call id>.log`
+//! (mode 0600), which holds the full output up to `limits::COMMAND_OUTPUT_MAX_BYTES`; past that
+//! the output is still read, so the command can finish, and dropped. Memory holds only the last
+//! `TAIL_BYTES`. The file is made when they no longer hold all of the output, or at the end of a
+//! shorter one that is cut.
 //!
 //! A timeout (counted from the start) or a cancel kills the command's process group. When the
 //! shell exits by itself, processes it left running in the background are not killed, and the
@@ -17,15 +17,14 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use tokio::process::Command;
 use tokio::time::Instant;
 
-use super::output::{Counts, Order, OutputFile, Pipes, push_tail};
+use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, push_tail};
 use super::saved::output_path;
 use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
@@ -39,6 +38,9 @@ pub const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 /// Bytes read from a command at once, what a pipe on Linux holds unless someone changed its size.
 const READ_BYTES: usize = 64 * 1024;
+
+// `Sink::push` never drops a byte the file doesn't have.
+const _: () = assert!(READ_BYTES <= TAIL_BYTES);
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -70,18 +72,24 @@ pub async fn run(
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);
     let (command, _command_file) = command(&args.command, &ctx.cwd, &output_path).await?;
+    let mut child = match proc::spawn(command) {
+        Ok(child) => child,
+        Err(error) => return Err(could_not_start(error, &ctx.cwd).await),
+    };
     let mut sink = Sink {
-        file: OutputFile::open(&ctx.output_dir, &output_path).await?,
+        dir: &ctx.output_dir,
+        path: &output_path,
+        file: Saved::NotYet,
         tail: VecDeque::new(),
+        unsaved: 0,
         counts: Counts::default(),
     };
-    let mut child = proc::spawn(command).map_err(could_not_start)?;
     let group = child.id();
     let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::InTurns);
     let deadline = tokio::time::sleep(timeout);
-    let grace = tokio::time::sleep(PIPE_GRACE);
-    tokio::pin!(deadline, grace);
+    tokio::pin!(deadline);
     let mut exited = None;
+    let mut quiet_since = Instant::now();
 
     let stop = loop {
         if exited.is_some() && pipes.are_closed() {
@@ -90,14 +98,14 @@ pub async fn run(
         tokio::select! {
             bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
                 sink.push(bytes).await;
-                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                quiet_since = Instant::now();
             },
             status = child.wait(), if exited.is_none() => {
                 let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
                 exited = Some(status);
-                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                quiet_since = Instant::now();
             }
-            () = &mut grace, if exited.is_some() => break None,
+            () = quiet_until(quiet_since + PIPE_GRACE), if exited.is_some() => break None,
             () = &mut deadline => break Some(Stop::Timeout(timeout.as_secs_f64())),
             () = cancel.cancelled() => break Some(Stop::Cancel),
         }
@@ -115,7 +123,12 @@ pub async fn run(
     if let Some(group) = group {
         ctx.commands.left(group, &args.command);
     }
-    Ok(sink.finish(exited, stop, &output_path).await)
+    Ok(sink.finish(exited, stop).await)
+}
+
+/// Ends at `end`. The timer is made at the first poll, so a wait that is never polled costs none.
+async fn quiet_until(end: Instant) {
+    tokio::time::sleep_until(end).await;
 }
 
 /// The call's `timeout`, if it has one.
@@ -142,12 +155,6 @@ pub async fn command(
     cwd: &Path,
     output_path: &Path,
 ) -> Result<(Command, CommandFile), String> {
-    if !tokio::fs::metadata(cwd).await.is_ok_and(|m| m.is_dir()) {
-        return Err(format!(
-            "Working directory does not exist: {}\nCannot execute bash commands.",
-            cwd.display()
-        ));
-    }
     let (mut command, file) = shell::command(script, output_path).await?;
     command
         .current_dir(cwd)
@@ -157,36 +164,70 @@ pub async fn command(
     Ok((command, file))
 }
 
-pub fn could_not_start(error: std::io::Error) -> String {
-    format!("Could not start bash: {error}")
+/// Why no shell runs in `cwd`.
+pub async fn could_not_start(error: std::io::Error, cwd: &Path) -> String {
+    if tokio::fs::metadata(cwd).await.is_ok_and(|m| m.is_dir()) {
+        return format!("Could not start bash: {error}");
+    }
+    format!(
+        "Working directory does not exist: {}\nCannot execute bash commands.",
+        cwd.display()
+    )
 }
 
-/// Where a command's output goes: the output file, and the tail kept for the result.
-struct Sink {
-    file: OutputFile,
+/// Where a command's output goes: the tail kept for the result, and the file at `path` in `dir`
+/// for an output that is cut.
+struct Sink<'a> {
+    dir: &'a Path,
+    path: &'a Path,
+    file: Saved,
     tail: VecDeque<u8>,
+    /// The last bytes of `tail`, which the file doesn't have.
+    unsaved: usize,
     counts: Counts,
 }
 
-impl Sink {
+enum Saved {
+    NotYet,
+    In(OutputFile),
+    /// The file could not be made.
+    Nowhere,
+}
+
+impl Sink<'_> {
     async fn push(&mut self, bytes: &[u8]) {
         self.counts.add(bytes);
-        self.file.save(bytes).await;
+        if self.unsaved + bytes.len() > TAIL_BYTES {
+            self.save().await;
+        }
         push_tail(&mut self.tail, bytes);
+        self.unsaved += bytes.len();
     }
 
-    /// Builds the result and removes the output file when nothing was cut. `exited` is the
-    /// shell's status, `None` when it was killed; `stop` is what cut the reading short.
-    async fn finish(
-        self,
-        exited: Option<ExitStatus>,
-        stop: Option<Stop>,
-        path: &Path,
-    ) -> ToolOutput {
-        let (mut text, cut) = self.counts.show(&Vec::from(self.tail), path);
-        if !cut {
-            drop(self.file);
-            let _ = tokio::fs::remove_file(path).await;
+    /// Writes what the file doesn't have.
+    async fn save(&mut self) {
+        if let Saved::NotYet = self.file {
+            let opened = OutputFile::open(self.dir, self.path).await;
+            self.file = opened.map_or(Saved::Nowhere, Saved::In);
+        }
+        if let Saved::In(file) = &mut self.file {
+            let tail = self.tail.make_contiguous();
+            file.save(&tail[tail.len() - self.unsaved..]).await;
+        }
+        self.unsaved = 0;
+    }
+
+    /// Builds the result. `exited` is the shell's status, `None` when it was killed; `stop` is
+    /// what cut the reading short.
+    async fn finish(mut self, exited: Option<ExitStatus>, stop: Option<Stop>) -> ToolOutput {
+        let path = self.path;
+        let (mut text, cut) = (self.counts).show(self.tail.make_contiguous(), Some(path));
+        if cut {
+            self.save().await;
+        }
+        let nowhere = matches!(self.file, Saved::Nowhere);
+        if nowhere {
+            (text, _) = self.counts.show(self.tail.make_contiguous(), None);
         }
 
         let (exit_code, status) = match exited {
@@ -223,7 +264,7 @@ impl Sink {
             text = "(no output)".into();
         }
         let mut raw_output = serde_json::json!({ "exitCode": exit_code });
-        if cut {
+        if cut && !nowhere {
             raw_output["outputPath"] = path.display().to_string().into();
         }
         ToolOutput {
@@ -346,7 +387,8 @@ mod tests {
             let out = call("bash", json!({ "command": command }), &ctx).await;
             let expected = format!("{}\n\nCommand exited with code 3", body.len());
             assert_eq!(text(&out).trim_start(), expected);
-            assert_eq!(std::fs::read_dir(&ctx.output_dir).unwrap().count(), 0);
+            let files = std::fs::read_dir(&ctx.output_dir).into_iter().flatten();
+            assert_eq!(files.count(), 0);
         });
     }
 
@@ -432,7 +474,7 @@ mod tests {
                 shell_exited(&scratch.path("shell")).await;
                 // Windows tells cielR of the exit from another thread, so let it read on.
                 let output = ctx.output_dir.join("call_1.log");
-                let read = || std::fs::metadata(&output).unwrap().len();
+                let read = || std::fs::metadata(&output).map_or(0, |file| file.len());
                 let enough = read() + 256 * 1024;
                 while read() < enough {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -525,10 +567,69 @@ mod tests {
                 Some(json!({ "exitCode": 3, "outputPath": path.display().to_string() }))
             );
 
-            // Output that fits is returned whole, and its file is removed.
+            // Output that fits is returned whole and makes no file.
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
             let out = call("bash", json!({ "command": "printf 'a\\xffb'" }), &ctx).await;
             assert_eq!(text(&out), "a\u{FFFD}b");
-            assert!(!path.exists());
+            assert!(!ctx.output_dir.join("call_1.log").exists());
+        });
+    }
+
+    #[test]
+    fn a_file_holds_every_byte_of_an_output_that_memory_does_not() {
+        run_test(Duration::from_secs(10), async {
+            // `TAIL_BYTES` lie between the first 2.
+            for lines in [18_000, 19_000, 60_000] {
+                let scratch = Scratch::new();
+                let ctx = scratch.context();
+                let command = format!("seq {lines} | tee all");
+                call("bash", json!({ "command": command }), &ctx).await;
+                let [file, all] = [ctx.output_dir.join("call_1.log"), scratch.path("all")]
+                    .map(|path| std::fs::read(path).unwrap());
+                assert!(file == all, "{lines}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_cut_result_without_a_file_says_so() {
+        run_test(Duration::from_secs(10), async {
+            for (lines, notice) in [
+                (3000, "[Showing lines 1001-3000 of 3000."),
+                (90_000, "[Showing lines 88001-90000 of 90000."),
+            ] {
+                let scratch = Scratch::new();
+                let ctx = scratch.context();
+                std::fs::create_dir_all(ctx.output_dir.join("call_1.log")).unwrap();
+                let command = json!({ "command": format!("seq {lines}") });
+                let out = call("bash", command, &ctx).await;
+                assert!(!out.is_error);
+                let end = format!("\n{lines}\n\n{notice} The rest could not be saved.]");
+                assert!(text(&out).ends_with(&end), "{}", text(&out));
+                assert_eq!(out.raw_output, Some(json!({ "exitCode": 0 })));
+            }
+        });
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_named() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let mut ctx = scratch.context();
+            ctx.cwd = scratch.path("gone");
+            for background in [false, true] {
+                let args = json!({ "command": "true", "background": background });
+                let out = call("bash", args, &ctx).await;
+                assert!(out.is_error);
+                assert_eq!(
+                    text(&out),
+                    format!(
+                        "Working directory does not exist: {}\nCannot execute bash commands.",
+                        ctx.cwd.display()
+                    )
+                );
+            }
         });
     }
 

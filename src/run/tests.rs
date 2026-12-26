@@ -601,7 +601,7 @@ fn a_key_stays_in_its_header(
         let server = FakeServer::start(replies).await;
         let ran = cielr_run(&scratch, &server, &args, "Hello").await;
         assert_eq!(ran.code, i32::from(EXIT_SIGNED_OUT), "{ran:?}");
-        let login = format!("`cielr login {route}`");
+        let login = format!("cielr login {route}`");
         assert!(ran.stderr.contains(&login), "{ran:?}");
         assert!(server.seen().is_empty());
 

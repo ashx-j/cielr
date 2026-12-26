@@ -48,9 +48,9 @@ const UNREADABLE: &str = "[not shown: it cannot be read as text]";
 const MISSING: &str = "[not shown: there is no such file]";
 
 /// The latest record of each file the agent changed, in the order of these records.
-pub fn latest<B>(entries: &[Entry<B>]) -> Vec<&Changed> {
+pub fn latest<B>(entries: &[Entry<B>]) -> Vec<&Changed<B>> {
     let mut known = HashSet::new();
-    let mut latest: Vec<&Changed> = (entries.iter().rev())
+    let mut latest: Vec<&Changed<B>> = (entries.iter().rev())
         .filter_map(|entry| match &entry.record {
             Record::Changed(changed) if known.insert(&changed.path) => Some(changed),
             _ => None,
@@ -193,16 +193,11 @@ impl Content {
     }
 }
 
-/// The files of `changed` with unseen changes that `command`, run in `workspace`, may name. It
+/// Those of `changed`, files with unseen changes, that `command`, run in `workspace`, may name. It
 /// takes a file name anywhere in the command and every word whose path, or an end of it, leads
 /// to the file, since a file it misses keeps an `allow_always` in force. On Windows it takes no
 /// word that starts with a host, since Windows would sign in there to look for the file.
-pub fn named(
-    changed: &[Changed],
-    command: &str,
-    workspace: &Path,
-    _: &Private,
-) -> Vec<NamedChange> {
+pub fn named(changed: &[PathBuf], command: &str, workspace: &Path) -> Vec<NamedChange> {
     let folded = folded(command);
     let unescaped = folded.replace('\\', "");
     let targets = LazyCell::new(|| {
@@ -226,8 +221,7 @@ pub fn named(
             .collect::<HashSet<PathBuf>>()
     });
     (changed.iter())
-        .filter(|changed| matches!(changed.state, ChangeState::Unseen { .. }))
-        .filter(|Changed { path, .. }| {
+        .filter(|path| {
             let key = tools::file_key(path);
             let name = key.file_name().unwrap_or_default().to_string_lossy();
             folded.contains(&*name)
@@ -235,7 +229,7 @@ pub fn named(
                 || names(command, path)
                 || targets.contains(&key)
         })
-        .map(|Changed { path, .. }| NamedChange {
+        .map(|path| NamedChange {
             path: path.clone(),
             name: shown_path(path, workspace),
             writes: 0,
@@ -287,13 +281,13 @@ impl ChangedFiles {
     /// ones with unseen changes, then the seen ones it names. In both, the ones it names come
     /// first, then the latest.
     pub fn read(
-        changed: &[Changed],
+        changed: &[Changed<Lines>],
         command: &str,
         workspace: &Path,
         private: &Private,
     ) -> ChangedFiles {
         let mut room = REVIEW_FILES_MAX_CHARS;
-        let mut order: Vec<(bool, bool, &Changed)> = (changed.iter().rev())
+        let mut order: Vec<(bool, bool, &Changed<Lines>)> = (changed.iter().rev())
             .filter(|changed| !is_missing(&changed.path))
             .map(|changed| {
                 let seen = matches!(changed.state, ChangeState::Seen);
@@ -419,7 +413,7 @@ impl Pending {
     pub fn read(
         input: &Input,
         path: &Path,
-        state: Option<ChangeState>,
+        state: Option<ChangeState<Lines>>,
         workspace: &Path,
         private: &Private,
     ) -> Result<Option<Pending>, String> {
@@ -521,7 +515,12 @@ impl Pending {
 
 /// As much of a file with `text` as `room` characters hold. `None` when it holds no unseen
 /// change.
-fn fit(text: &str, state: &ChangeState, named: bool, room: usize) -> Option<(Shown, String)> {
+fn fit(
+    text: &str,
+    state: &ChangeState<Lines>,
+    named: bool,
+    room: usize,
+) -> Option<(Shown, String)> {
     let before = match state {
         ChangeState::Unseen { before } => before.as_ref(),
         _ => None,
@@ -705,7 +704,7 @@ mod tests {
     use crate::tools::test_support::Scratch;
 
     /// The changed files of a test in `scratch`, oldest first. `before` is a file's earlier text.
-    fn unseen(scratch: &Scratch, files: &[(&str, Option<&str>, &str)]) -> Vec<Changed> {
+    fn unseen(scratch: &Scratch, files: &[(&str, Option<&str>, &str)]) -> Vec<Changed<Lines>> {
         let root = tools::real(&scratch.0).unwrap();
         (files.iter())
             .map(|(name, before, now)| {
@@ -719,7 +718,7 @@ mod tests {
             .collect()
     }
 
-    fn read(scratch: &Scratch, changed: &[Changed], command: &str) -> ChangedFiles {
+    fn read(scratch: &Scratch, changed: &[Changed<Lines>], command: &str) -> ChangedFiles {
         let private = Private::of(&scratch.context());
         let root = tools::real(&scratch.0).unwrap();
         ChangedFiles::read(changed, command, &root, &private)
@@ -767,7 +766,7 @@ mod tests {
     /// What the review of `tool` with `arguments` shows of `a.js`, which holds `now`.
     fn pending(
         now: Option<&str>,
-        state: Option<ChangeState>,
+        state: Option<ChangeState<Lines>>,
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<Option<(Shown, String)>, String> {
@@ -917,7 +916,10 @@ mod tests {
                 unreachable!()
             };
             changed.retain(|changed| changed.path != seen.path);
-            changed.push(seen);
+            changed.push(Changed {
+                path: seen.path,
+                state: ChangeState::Seen,
+            });
         }
         // What the seen files hold changed since, as after a formatter.
         for name in ["d.rs", "e.rs", "f.rs"] {
@@ -972,7 +974,7 @@ mod tests {
         let root = tools::real(&scratch.0).unwrap();
         let files = ["Suite/t.sh", "Suite/run.ps1", "build.bat", "a long name.sh"];
         let changed = unseen(&scratch, &files.map(|name| (name, None, "x")));
-        let private = Private::of(&scratch.context());
+        let changed: Vec<PathBuf> = changed.into_iter().map(|changed| changed.path).collect();
         let drive = in_shell(path_text(&root).as_ref()).replacen("C:", "/c", 1);
         for (command, name) in [
             ("sh suite/T.SH", Some("Suite/t.sh")),
@@ -989,7 +991,7 @@ mod tests {
             if command.contains('~') && !scratch.path("ALONGN~1.SH").exists() {
                 continue;
             }
-            let named = named(&changed, command, &root, &private);
+            let named = named(&changed, command, &root);
             let names: Vec<&str> = named
                 .iter()
                 .map(|change| change.name.trim_matches('"'))
@@ -1010,7 +1012,7 @@ mod tests {
         std::os::unix::fs::symlink("my suite", root.join("tests")).unwrap();
         std::os::unix::fs::symlink("my suite/t.sh", root.join("link")).unwrap();
         std::os::unix::fs::symlink("../link", root.join("my suite/again")).unwrap();
-        let private = Private::of(&scratch.context());
+        let changed: Vec<PathBuf> = changed.into_iter().map(|changed| changed.path).collect();
         for (command, names) in [
             ("sh \"my suite/t.sh\"", true),
             ("sh $PWD/tests/t.sh", true),
@@ -1021,7 +1023,7 @@ mod tests {
             ("sh a\\ b.sh", true),
             ("sh other.sh", false),
         ] {
-            let named = named(&changed, command, &root, &private);
+            let named = named(&changed, command, &root);
             assert_eq!(!named.is_empty(), names, "{command}");
         }
     }

@@ -18,9 +18,11 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -35,12 +37,14 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
-use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
+use crate::http::{
+    self, Answer, BadUrl, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url,
+};
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS,
-    RETRY_AFTER_MAX,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
+    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -877,7 +881,7 @@ pub enum Status {
 #[derive(Debug, PartialEq)]
 pub enum ItemView<'a> {
     /// Assistant text, its parts joined. A refusal's text counts as text, and sets `refused`.
-    Message { text: String, refused: bool },
+    Message { text: Cow<'a, str>, refused: bool },
     /// A tool call. Dispatch on `namespace` and `name`, and answer with the same `call_id`.
     FunctionCall {
         call_id: Cow<'a, str>,
@@ -887,9 +891,21 @@ pub enum ItemView<'a> {
         arguments: Cow<'a, str>,
     },
     /// The model's thinking. `summary` is empty when the provider gave none to read.
-    Reasoning { summary: String },
+    Reasoning { summary: Cow<'a, str> },
     /// Any other item, such as `web_search_call`. Kept and replayed, never acted on.
     Other,
+}
+
+/// The texts among `parts` with `between` in between. A text alone is not copied.
+fn joined<'a>(parts: impl Iterator<Item = Option<Cow<'a, str>>>, between: &str) -> Cow<'a, str> {
+    let mut texts = parts.flatten();
+    let mut all = texts.next().unwrap_or_default();
+    for text in texts {
+        let all = all.to_mut();
+        all.push_str(between);
+        all.push_str(&text);
+    }
+    all
 }
 
 /// Reads the parts of a finished item the engine acts on, whichever route's API it came from.
@@ -934,10 +950,10 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
             let content = parts(fields.content).map_err(malformed)?;
             ItemView::Message {
                 refused: content.iter().any(|part| part.refusal.is_some()),
-                text: content
-                    .iter()
-                    .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
-                    .collect(),
+                text: joined(
+                    content.into_iter().map(|part| part.text.or(part.refusal)),
+                    "",
+                ),
             }
         }
         "function_call" => ItemView::FunctionCall {
@@ -948,11 +964,8 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         },
         "reasoning" => {
             let summary = parts(fields.summary).map_err(malformed)?;
-            let texts: Vec<&str> = (summary.iter())
-                .filter_map(|part| part.text.as_deref())
-                .collect();
             ItemView::Reasoning {
-                summary: texts.join("\n"),
+                summary: joined(summary.into_iter().map(|part| part.text), "\n"),
             }
         }
         "text" | "thinking" | "redacted_thinking" | "tool_use" => {
@@ -962,19 +975,46 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
     })
 }
 
+/// An event whose `response` is read as `R`.
 #[derive(Deserialize)]
-struct WireEvent<'a> {
+struct WireEvent<'a, R> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     #[serde(default, borrow)]
     delta: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     item: Option<&'a RawValue>,
-    #[serde(default, borrow)]
-    response: Option<&'a RawValue>,
+    response: Option<R>,
 }
 
-#[derive(Deserialize)]
+/// Reads an event in 1 pass, since the last one of an answer repeats all tools and arguments. A
+/// malformed response fails alone, because only some events need theirs.
+fn read_event(
+    data: &str,
+) -> serde_json::Result<WireEvent<'_, serde_json::Result<WireResponse<'_>>>> {
+    fn with<'a, R, S>(event: WireEvent<'a, R>, read: impl FnOnce(R) -> S) -> WireEvent<'a, S> {
+        WireEvent {
+            kind: event.kind,
+            delta: event.delta,
+            item: event.item,
+            response: event.response.map(read),
+        }
+    }
+    if let Ok(event) = serde_json::from_str(data) {
+        return Ok(with(event, Ok));
+    }
+    let event: WireEvent<'_, &RawValue> = serde_json::from_str(data)?;
+    Ok(with(event, |raw| serde_json::from_str(raw.get())))
+}
+
+/// The JSON of an event's response.
+fn response_json(data: &str) -> &str {
+    let event: Option<WireEvent<'_, &RawValue>> = serde_json::from_str(data).ok();
+    let response = event.and_then(|event| event.response);
+    response.map_or("{}", RawValue::get)
+}
+
+#[derive(Deserialize, Default)]
 struct WireResponse<'a> {
     #[serde(default, borrow)]
     status: Option<Cow<'a, str>>,
@@ -1047,9 +1087,39 @@ struct Stream {
     request_id: Option<String>,
     /// The answer so far on route `anthropic`, whose events are of another kind.
     message: Option<anthropic::Message>,
+    /// The text or the thinking of events that came together. It goes on in 1 piece, before an event
+    /// of any other kind, before cielR waits and before the attempt fails.
+    piece: Option<(PieceKind, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PieceKind {
+    Text,
+    Thinking,
 }
 
 impl Stream {
+    fn hold(&mut self, kind: PieceKind, delta: &str, on_event: &mut impl FnMut(StreamEvent<'_>)) {
+        self.output = true;
+        if self.piece.as_ref().is_some_and(|(held, _)| *held != kind) {
+            self.pass_piece(on_event);
+        }
+        let (_, piece) = self.piece.get_or_insert_with(|| (kind, String::new()));
+        piece.push_str(delta);
+        if piece.len() >= MODEL_PIECE_BYTES {
+            self.pass_piece(on_event);
+        }
+    }
+
+    fn pass_piece(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>)) {
+        if let Some((kind, piece)) = self.piece.take() {
+            on_event(match kind {
+                PieceKind::Text => StreamEvent::TextDelta(&piece),
+                PieceKind::Thinking => StreamEvent::ReasoningDelta(&piece),
+            });
+        }
+    }
+
     /// Handles one event's data. Returns the finished response at a terminal event.
     fn handle(
         &mut self,
@@ -1069,15 +1139,22 @@ impl Stream {
                 Heard::Failed => Err(self.provider_failure(data, remedy)),
             };
         }
-        let event: WireEvent<'_> =
-            serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
+        let event = read_event(data).map_err(|error| self.malformed_event(&error))?;
         let delta = event.delta.as_deref().unwrap_or("");
-        match &*event.kind {
-            "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
-            "response.refusal.delta" => self.emit(on_event, StreamEvent::RefusalDelta(delta)),
+        let kind = match &*event.kind {
+            "response.output_text.delta" => Some(PieceKind::Text),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.emit(on_event, StreamEvent::ReasoningDelta(delta));
+                Some(PieceKind::Thinking)
             }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.hold(kind, delta, on_event);
+            return Ok(None);
+        }
+        self.pass_piece(on_event);
+        match &*event.kind {
+            "response.refusal.delta" => self.emit(on_event, StreamEvent::RefusalDelta(delta)),
             "response.reasoning_summary_part.done" => {
                 self.emit(on_event, StreamEvent::ReasoningDelta("\n\n"));
             }
@@ -1100,16 +1177,16 @@ impl Stream {
                 ));
             }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let raw = event.response.map_or("{}", RawValue::get);
-                let response: WireResponse<'_> = serde_json::from_str(raw).map_err(|error| {
+                let response = event.response.transpose().map_err(|error| {
                     self.fatal(
                         "The provider sent a malformed response",
                         Some(error.to_string()),
                     )
                 })?;
+                let response = response.unwrap_or_default();
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
-                    return Err(self.provider_failure(raw, remedy));
+                    return Err(self.provider_failure(response_json(data), remedy));
                 }
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
@@ -1127,9 +1204,7 @@ impl Stream {
                 }));
             }
             "response.failed" => {
-                return Err(
-                    self.provider_failure(event.response.map_or("{}", RawValue::get), remedy)
-                );
+                return Err(self.provider_failure(response_json(data), remedy));
             }
             "error" => return Err(self.provider_failure(data, remedy)),
             _ => {}
@@ -1491,7 +1566,8 @@ impl Timing {
 /// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
     http: http::Client,
-    url: String,
+    /// Each request fails with the error of a bad one.
+    url: Result<Url, BadUrl>,
     credentials: C,
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
     refreshing: Mutex<()>,
@@ -1532,10 +1608,10 @@ enum NoAnswer {
 }
 
 impl<C: Credentials> Client<C> {
-    pub fn new(http: http::Client, url: impl Into<String>, credentials: C, timing: Timing) -> Self {
+    pub fn new(http: http::Client, url: impl AsRef<str>, credentials: C, timing: Timing) -> Self {
         Self {
             http,
-            url: url.into(),
+            url: Url::parse(url.as_ref()),
             credentials,
             refreshing: Mutex::new(()),
             timing,
@@ -1548,6 +1624,11 @@ impl<C: Credentials> Client<C> {
     pub fn on(mut self, api: Api) -> Self {
         self.api = api;
         self
+    }
+
+    /// Where the requests go, unless the address is a bad one.
+    pub fn url(&self) -> Option<&Url> {
+        self.url.as_ref().ok()
     }
 
     /// `encode_prefix` for this client's route.
@@ -1586,7 +1667,7 @@ impl<C: Credentials> Client<C> {
         self.send_signed(None, request, on_event).await
     }
 
-    /// Like `send`, with the sign-in that `Credentials::stored` read, unless that is too old.
+    /// Like `send`, with the token that `Credentials::stored` read, unless that is too old.
     pub async fn send_signed(
         &self,
         stored: Option<Stored>,
@@ -1661,8 +1742,8 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let mut token = match stored.filter(Stored::is_fresh) {
-            Some(stored) => stored.token,
+        let mut token = match stored.and_then(Stored::fresh_token) {
+            Some(token) => token,
             None => {
                 let token = self.credentials.token().await;
                 token.map_err(|error| before_stream(error, false))?
@@ -1743,6 +1824,7 @@ impl<C: Credentials> Client<C> {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
         };
+        stream.pass_piece(on_event);
         let again = match failure.next {
             Next::Retry(_) | Next::Resend => true,
             Next::Refresh => self.credentials.renews(),
@@ -1783,7 +1865,18 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
+            let next = async {
+                let mut next = pin!(response.chunk());
+                poll_fn(|cx| {
+                    let next = next.as_mut().poll(cx);
+                    if next.is_pending() {
+                        stream.pass_piece(on_event);
+                    }
+                    next
+                })
+                .await
+            };
+            let chunk = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -1820,7 +1913,7 @@ impl<C: Credentials> Client<C> {
 
     /// The request without its body.
     fn head(&self, way: Way<'_>, token: &str) -> Result<http::Request, http::Error> {
-        let post = http::Request::new("POST", Url::parse(&self.url)?);
+        let post = http::Request::new("POST", self.url.clone()?);
         let post = (self.api.sign(post, token))
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
@@ -1854,21 +1947,31 @@ impl<C: Credentials> Client<C> {
         // The connect and answer deadlines live only until the answer arrives, so no timer of
         // theirs fires while the stream runs. Neither does the memory of sending, on the heap.
         let answer = Box::pin(async {
-            let connected = timeout(self.timing.connect, async {
-                way.http.connect(self.head(way, token)?).await
-            });
-            let connected = (connected.await)
-                .map_err(|_| NoAnswer::Deadline("connect"))?
-                .map_err(NoAnswer::Http)?;
-            // The end of a refused upload leaves time to classify what the provider said so far.
-            let refused_until = first_event - MODEL_REFUSAL_PAUSE;
-            unread::CLIENT.before_request().await;
-            let answer = connected.stream(&body, refused_until).await;
-            answer.map_err(|why| match why {
-                Unanswered::Http(error) => NoAnswer::Http(error),
-                Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
-                Unanswered::Body(Stop::Closed) => unreachable!("only a broken upload is closed"),
-            })
+            loop {
+                let connected = timeout(self.timing.connect, async {
+                    way.http.connect(self.head(way, token)?).await
+                });
+                let connected = (connected.await)
+                    .map_err(|_| NoAnswer::Deadline("connect"))?
+                    .map_err(NoAnswer::Http)?;
+                // The end of a refused upload leaves time to classify what the provider said so far.
+                let refused_until = first_event - MODEL_REFUSAL_PAUSE;
+                unread::CLIENT.before_request().await;
+                let answer = connected.stream(&body, refused_until).await;
+                // The provider got nothing, so this is still the same try. A new connection is never
+                // stale.
+                if let Err(Unanswered::Http(http::Error::Stale(..))) = answer {
+                    body.whole.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                return answer.map_err(|why| match why {
+                    Unanswered::Http(error) => NoAnswer::Http(error),
+                    Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
+                    Unanswered::Body(Stop::Closed) => {
+                        unreachable!("only a broken upload is closed")
+                    }
+                });
+            }
         });
         let answer = (timeout_at(first_event, answer).await)
             .unwrap_or_else(|_| Err(NoAnswer::Deadline("answer")));
@@ -2439,7 +2542,7 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             let finished = result.expect("the first answer finished");
             assert_eq!(finished.items[0].get(), reasoning);
-            let summary = "Plan é".to_owned();
+            let summary = "Plan é".into();
             assert_eq!(
                 view(&finished.items[0]),
                 Ok(ItemView::Reasoning { summary })
@@ -2941,6 +3044,59 @@ mod tests {
         });
     }
 
+    /// The server resets the connection it kept, and cielR has not heard of it when it asks again.
+    #[test]
+    fn a_request_on_a_connection_the_server_closed_goes_out_on_a_new_one_at_once() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (reset, resets) = std::sync::mpsc::channel();
+        let (done, dropped) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let answer = || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n0\r\n\r\n") {
+                    let mut read = [0; 4096];
+                    let count = stream.read(&mut read).unwrap();
+                    request.extend_from_slice(&read[..count]);
+                }
+                let events = sse_body(&[CREATED, MESSAGE_DONE, COMPLETED]);
+                let length = events.len();
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n";
+                write!(stream, "{head}content-length: {length}\r\n\r\n").unwrap();
+                stream.write_all(&events).unwrap();
+                stream
+            };
+            let kept = answer();
+            resets.recv().unwrap();
+            let options = socket2::SockRef::from(&kept);
+            options.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(kept);
+            done.send(()).unwrap();
+            answer();
+        });
+        run(LIMIT, async {
+            // No retry may be counted for it.
+            let timing = Timing {
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(url.clone(), timing);
+            send_text(&client, &[user("hi")]).await.0.unwrap();
+            let url = Url::parse(&url).unwrap();
+            while !client.http.is_connected(&url) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            reset.send(()).unwrap();
+            // Blocks the runtime, so that it cannot see the reset.
+            dropped.recv().unwrap();
+            send_text(&client, &[user("hi")]).await.0.unwrap();
+        });
+        server.join().unwrap();
+    }
+
     #[test]
     fn an_unreadable_image_fails_without_a_retry() {
         run(LIMIT, async {
@@ -3147,6 +3303,41 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_response_fails_only_the_event_that_needs_it() {
+        let handle = |event: &str| {
+            let result = Stream::default().handle(event, &mut |_| {}, "login");
+            result.map_err(|failure| failure.error.message)
+        };
+        let of = |kind: &str, response: &str| {
+            format!(r#"{{"type":"response.{kind}","response":{response}}}"#)
+        };
+        let malformed = |why: &str| format!("The provider sent a malformed response ({why}).");
+        let status = r#"{"status":5}"#;
+        let why = "invalid type: integer `5`, expected a string at line 1 column 11";
+        assert_eq!(
+            handle(&of("completed", status)).unwrap_err(),
+            malformed(why)
+        );
+        // Half of a character, which is no text but valid JSON.
+        let half = r#"{"status":"\ud800"}"#;
+        let why = "unexpected end of hex escape at line 1 column 18";
+        assert_eq!(handle(&of("done", half)).unwrap_err(), malformed(why));
+        for response in [status, half, "5", "null"] {
+            assert!(matches!(handle(&of("created", response)), Ok(None)));
+        }
+        assert!(matches!(handle(&of("completed", "null")), Ok(Some(_))));
+        // The response of a failed answer is read for its error, whatever else is wrong with it.
+        let failed = of("failed", r#"{"status":5,"error":{"message":"It broke"}}"#);
+        let error = handle(&failed).unwrap_err();
+        assert!(error.contains("\"It broke\""), "{error}");
+        let error = handle(r#"{"type":"response.completed","response":{"#).unwrap_err();
+        assert_eq!(
+            error,
+            "The provider sent a malformed event (EOF while parsing an object at line 1 column 41)."
+        );
+    }
+
+    #[test]
     fn a_stream_without_a_terminal_event_fails_and_is_retried() {
         run(LIMIT, async {
             let server =
@@ -3204,7 +3395,7 @@ mod tests {
             let old = crate::limits::STORED_SIGN_IN_MAX_AGE;
             for (age, token) in [(Duration::ZERO, "Bearer ahead"), (old, "Bearer old")] {
                 let stored = Stored {
-                    token: "ahead".into(),
+                    token: Some("ahead".into()),
                     read_at: std::time::Instant::now() - age,
                 };
                 let prefix = &prefix();
@@ -3327,6 +3518,82 @@ mod tests {
                 [Some("Bearer token-1"), Some("Bearer token-1")]
             );
         });
+    }
+
+    #[test]
+    fn text_and_thinking_that_came_together_are_1_piece_each_and_keep_their_place() {
+        let thought = |text: &str| {
+            format!(
+                r#"{{"type":"response.reasoning_summary_text.delta","output_index":1,"delta":"{text}"}}"#
+            )
+        };
+        let call = r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{}"}}"#;
+        let part_done = r#"{"type":"response.reasoning_summary_part.done","output_index":1}"#;
+        let long = "x".repeat(MODEL_PIECE_BYTES);
+        let first = [
+            &*delta("a"),
+            &delta("b"),
+            &thought("c"),
+            &thought("d"),
+            part_done,
+            &thought("e"),
+            &delta("f"),
+            call,
+            &thought("g"),
+        ];
+        let second = [
+            &*thought(&long),
+            &thought("h"),
+            &delta(&long),
+            &delta("i"),
+            &delta("j"),
+        ];
+        let long_thought = format!("({long})");
+        let expected = [
+            "ab",
+            "(cd)",
+            "(\n\n)",
+            "(e)",
+            "f",
+            "[call]",
+            "(g)",
+            &long_thought,
+            "(h)",
+            &long,
+            "ij",
+        ];
+        // The stream goes on in silence, breaks off, or says something malformed.
+        for end in [Part::Hang, Part::Cut, Part::Bytes(sse_body(&["{"]))] {
+            run(LIMIT, async {
+                let parts = vec![
+                    Part::Bytes(sse_body(&first)),
+                    Part::Delay(Duration::from_millis(100)),
+                    Part::Bytes(sse_body(&second)),
+                    end,
+                    Part::Hang,
+                ];
+                let server = FakeServer::start(vec![Reply::Sse(parts)]).await;
+                let timing = Timing {
+                    between_events: Duration::from_millis(300),
+                    ..fast()
+                };
+                let client = client(server.url(), timing);
+                let (prefix, mut heard) = (prefix(), Vec::new());
+                let request = Request {
+                    prefix: &prefix,
+                    items: &[user("hi")],
+                };
+                let result = client.send(&request, |event| {
+                    heard.push(match event {
+                        StreamEvent::TextDelta(text) => text.to_owned(),
+                        StreamEvent::ReasoningDelta(text) => format!("({text})"),
+                        _ => "[call]".to_owned(),
+                    });
+                });
+                assert!(result.await.is_err());
+                assert_eq!(heard, expected);
+            });
+        }
     }
 
     #[test]

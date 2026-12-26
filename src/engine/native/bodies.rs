@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
-use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, raw, reading};
+use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, ResultOf, raw, reading};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::image::BASE64;
@@ -415,7 +415,7 @@ pub(super) fn result_record(call: &Call, text: &str) -> Record {
 
 /// A tool's output as its result record. Images go to the session's image folder.
 pub(super) fn output_record(
-    call: &Call,
+    call: &ResultOf,
     output: &ToolOutput,
     writer: &mut LogWriter,
 ) -> io::Result<Record> {
@@ -495,24 +495,24 @@ pub(super) fn tools_offered(tools: &[StoredNamespace]) -> Option<Record> {
     })
 }
 
-/// The MCP tools the prefix of `history` offers.
-pub(super) fn prefix_offers(history: &History) -> Offers {
+/// The MCP tools a thread's `prefix` offers.
+pub(super) fn prefix_offers(prefix: Option<&RawValue>) -> Offers {
     let mut offers = Offers::default();
-    let prefix = history.prefix().map(|body| body.get()).unwrap_or_default();
+    let prefix = prefix.map(RawValue::get).unwrap_or_default();
     if let Ok(body) = serde_json::from_str::<PrefixBody>(prefix) {
         put(&mut offers, body.tools);
     }
     offers
 }
 
-/// Every MCP tool `history` offers, each with its latest definition.
-pub(super) fn logged_offers(history: &History) -> io::Result<Offers> {
+/// Every MCP tool `history`, whose prefix is `prefix`, offers, each with its latest definition.
+pub(super) fn logged_offers(history: &History, prefix: Option<&RawValue>) -> io::Result<Offers> {
     #[derive(Deserialize)]
     struct Additional<'a> {
         #[serde(borrow)]
         tools: Vec<StoredNamespace<'a>>,
     }
-    let mut offers = prefix_offers(history);
+    let mut offers = prefix_offers(prefix);
     for entry in history.entries() {
         let Record::ToolsOffered(offered) = &entry.record else {
             continue;
