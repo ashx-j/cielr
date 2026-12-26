@@ -607,6 +607,8 @@ impl<B: Body> History<B> {
             broken: false,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            appends_left: usize::MAX,
             lock,
         })
     }
@@ -784,6 +786,9 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
+    /// How many more times `append` works.
+    #[cfg(test)]
+    appends_left: usize,
     lock: SessionLock,
 }
 
@@ -825,10 +830,11 @@ impl LogWriter {
         })
     }
 
-    /// Makes every later `append` fail, as after a failed line that could not be cut off.
+    /// Makes every `append` after the next `appends` fail, as after a failed line that could not be
+    /// cut off.
     #[cfg(test)]
-    pub fn break_now(&mut self) {
-        self.broken = true;
+    pub fn break_after(&mut self, appends: usize) {
+        self.appends_left = appends;
     }
 
     #[cfg(test)]
@@ -842,6 +848,11 @@ impl LogWriter {
         mut records: Vec<Record>,
         write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.broken |= self.appends_left == 0;
+            self.appends_left = self.appends_left.saturating_sub(1);
+        }
         if self.broken {
             return Err(io::Error::other(
                 "an earlier write or sync of the session log failed",

@@ -53,6 +53,7 @@
 //! dropped turn's last write ends before the next turn reads the history.
 
 mod bodies;
+mod change;
 mod compact;
 mod images;
 mod review;
@@ -85,7 +86,7 @@ use super::log::{self, blocking, held_blocks, hold, lock, log_failure, ordered, 
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    on_heap, restore,
+    on_heap, restore, with_wait,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -880,14 +881,14 @@ impl<C: Credentials> NativeThread<C> {
         lock(&self.log).writer.is_some()
     }
 
-    /// Makes every later log write fail, the way a full disk does.
+    /// Makes every log write after the next `writes` fail, the way a full disk does.
     #[cfg(test)]
-    pub(super) fn break_log(&self) {
+    pub(super) fn break_log_after(&self, writes: usize) {
         lock(&self.log)
             .writer
             .as_mut()
             .expect("the turn took the session lock")
-            .break_now();
+            .break_after(writes);
     }
 }
 
@@ -1165,6 +1166,13 @@ struct Round {
     appended: Cell<usize>,
     /// Read right after the last result was appended.
     sign_in: Cell<Option<Stored>>,
+}
+
+/// A call's place in its round.
+#[derive(Clone, Copy)]
+struct Place<'r> {
+    round: &'r Round,
+    index: usize,
 }
 
 impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
@@ -1950,12 +1958,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let lane = callee.lane();
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, callee).await;
-                    round.outputs.borrow_mut()[index] = Some(output);
-                    // The scheduler ran this call alone, after every earlier one ended.
-                    if lane == Lane::Alone
-                        && let Err(failure) = self.append_results(round).await
-                    {
+                    let place = Place { round, index };
+                    let (output, logged) = self.run_call(call, callee, place).await;
+                    let logged = match logged {
+                        Some(logged) => logged,
+                        None => {
+                            round.outputs.borrow_mut()[index] = Some(output);
+                            // The scheduler ran this call alone, after every earlier one ended.
+                            match lane {
+                                Lane::Alone => self.append_results(round).await,
+                                Lane::Read | Lane::Remote => Ok(()),
+                            }
+                        }
+                    };
+                    if let Err(failure) = logged {
                         // The turn fails: the later calls end as "Operation aborted" unrun.
                         self.thread.interrupt();
                         failed.borrow_mut().get_or_insert(failure);
@@ -2020,8 +2036,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+    /// Runs a call and reports its end. The second value is there when the log holds its result, or
+    /// failed to take it.
+    async fn run_call(
+        &self,
+        call: &Call,
+        callee: &Callee,
+        place: Place<'_>,
+    ) -> (ToolOutput, Option<Result<(), Failure>>) {
         (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
+        let mut logged = None;
         let output = match callee {
             Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never
@@ -2038,7 +2062,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         });
                     }
                     match callee {
-                        Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
+                        Callee::Own { tool, .. } => {
+                            let ran = self.run_own(call, tool, granted, place).await;
+                            logged = ran.1;
+                            ran.0
+                        }
                         _ => self.run_mcp(call, granted.grant.as_deref()).await,
                     }
                 }
@@ -2049,7 +2077,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 call_id: &call.call_id,
                 task_id,
             });
-            return output;
+            return (output, None);
         }
         if let Some(Background::Told { .. }) = &output.background {
             // The command's final update comes before the result that tells of its end. A log
@@ -2060,18 +2088,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             call_id: &call.call_id,
             output: &output,
         });
-        output
+        (output, logged)
     }
 
-    /// Runs a call of one of cielR's own tools.
-    async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
+    /// Runs a call of one of cielR's own tools. The second value is `run_call`'s.
+    async fn run_own(
+        &self,
+        call: &Call,
+        tool: &'static Tool,
+        granted: Granted,
+        place: Place<'_>,
+    ) -> (ToolOutput, Option<Result<(), Failure>>) {
         let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
             let Granted {
                 loads_once, unfit, ..
             } = &granted;
             if let Some(unfit) = unfit {
-                return error_output(unfit.clone());
+                return (error_output(unfit.clone()), None);
+            }
+            if let Some(changed) = self.change(call, &granted, place).await {
+                return changed;
             }
             let loads_once = *loads_once;
             let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
@@ -2079,7 +2116,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
             }
-            return output;
+            return (output, None);
         }
         let mode = self.thread.state.borrow().want.mode;
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
@@ -2092,7 +2129,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.id == ToolId::ProposePlan && !output.is_error {
             self.proposed.set(true);
         }
-        output
+        (output, None)
     }
 
     async fn run_mcp(&self, call: &Call, grant: Option<&str>) -> ToolOutput {
@@ -2183,11 +2220,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             review.verdict
         };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
-        let mut permission = tokio::select! {
-            biased;
-            permission = self.sink.permission(&asked, review) => permission,
-            () = self.cancel.cancelled() => Permission::Cancel,
-        };
+        let (mut permission, waited) = with_wait(async {
+            tokio::select! {
+                biased;
+                permission = self.sink.permission(&asked, review) => permission,
+                () = self.cancel.cancelled() => Permission::Cancel,
+            }
+        })
+        .await;
         // Before the cancel below, which may have come together with the answer.
         let (ended, allowed_once) = (
             matches!(permission, Permission::AllowAlways),
@@ -2209,8 +2249,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.uninterrupted(self.sink.delivered()).await;
         }
         let covered = matches!(permission, Permission::Covered);
+        // In mode `full` a call runs wherever its path leads.
+        let anywhere = !waited && self.thread.state.borrow().want.mode == Mode::Full;
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
+            && !anywhere
             && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());

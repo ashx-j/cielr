@@ -184,12 +184,22 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
             record,
         } = noted.await??;
         self.append(record.into_iter().collect()).await?;
-        let writes = self.writes().add(path, covered);
-        Ok(Earlier {
+        Ok(self.count(path, covered, state, hash))
+    }
+
+    /// Counts a write of `path` that no review saw. The file had `state` and `hash` before.
+    fn count(
+        &self,
+        path: &Path,
+        covered: bool,
+        state: Option<ChangeState>,
+        hash: Option<FileHash>,
+    ) -> Earlier {
+        Earlier {
             state,
             hash,
-            writes,
-        })
+            writes: self.writes().add(path, covered),
+        }
     }
 
     /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
@@ -242,17 +252,22 @@ pub(super) fn change_state<'h, B: Body>(
 }
 
 /// What the log has to say before a call changes a file without a review.
-struct Unseen {
+pub(super) struct Unseen {
     /// `Earlier::state`.
-    state: Option<ChangeState>,
-    hash: Option<FileHash>,
+    pub state: Option<ChangeState>,
+    pub hash: Option<FileHash>,
     /// `None` when the log says it already.
-    record: Option<Record>,
+    pub record: Option<Record>,
 }
 
 impl Unseen {
     /// Reads the file at `path`, and from the log the lines it had before its first unseen change.
-    fn read<B: Body>(history: &History<B>, path: PathBuf, private: &Private) -> io::Result<Unseen> {
+    /// Blocks.
+    pub fn read<B: Body>(
+        history: &History<B>,
+        path: PathBuf,
+        private: &Private,
+    ) -> io::Result<Unseen> {
         let mut entries = history.entries().iter().rev();
         let last = entries.find_map(|entry| match &entry.record {
             Record::Changed(changed) => Some(&changed.path),

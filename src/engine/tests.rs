@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,6 +32,8 @@ use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
 use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
+
+use self::compaction::log_path;
 
 mod background;
 mod compaction;
@@ -727,7 +729,8 @@ const KILL_DIR: &str = "CIELR_TEST_KILL_DIR";
 const KILL_SESSION: &str = "CIELR_TEST_KILL_SESSION";
 
 /// Run by `cielr_killed_right_after_a_write_ran` in a process of its own: a turn whose `write`
-/// runs, and the process exits the moment the tool ends, before the result line is written.
+/// runs, and the process exits the moment the tool ends. The result of the `read` before it is not
+/// in the log by then, so the result line of the `write` isn't either.
 #[test]
 #[ignore = "run only as the child of cielr_killed_right_after_a_write_ran"]
 fn killed_after_a_write_child() {
@@ -736,12 +739,13 @@ fn killed_after_a_write_child() {
     };
     let scratch = Scratch(PathBuf::from(dir));
     run(LIMIT, async {
+        let read = call("call_1", "read", json!({"path": "b.txt"}));
         let write = call(
-            "call_1",
+            "call_2",
             "write",
             json!({"path": "a.txt", "content": "written"}),
         );
-        let server = FakeServer::start(vec![answer(&[write])]).await;
+        let server = FakeServer::start(vec![answer(&[read, write])]).await;
         let engine = engine(&scratch, &server);
         let thread = NewThread {
             id,
@@ -754,7 +758,10 @@ fn killed_after_a_write_child() {
             .turn(
                 prompt(1, "write it"),
                 &Listen::new(|event| {
-                    if let Event::ToolDone { .. } = event {
+                    if let Event::ToolDone {
+                        call_id: "call_2", ..
+                    } = event
+                    {
                         std::process::exit(0);
                     }
                 }),
@@ -798,7 +805,7 @@ fn cielr_killed_right_after_a_write_ran() {
             fs::read_to_string(scratch.file("a.txt")).unwrap(),
             "changed since"
         );
-        let result = output_of(&input(&server, 0), "call_1");
+        let result = output_of(&input(&server, 0), "call_2");
         assert_eq!(result["output"], INTERRUPTED);
         assert_eq!(result["namespace"], "cielr");
     });
@@ -1091,7 +1098,7 @@ impl Sink for ReviewOnBrokenLog<'_> {
         _call: &super::ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        self.thread.break_log();
+        self.thread.break_log_after(0);
         let model = ReviewModel {
             id: "gpt-6.2".to_owned(),
             effort: None,
@@ -1332,36 +1339,120 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
 
 #[test]
 fn a_result_that_cannot_be_logged_stops_the_round() {
+    let write = |path: &str| call("call_1", "write", json!({"path": path, "content": "x"}));
+    let run_one = call("call_1", "bash", json!({"command": "touch one"}));
+    // The records that a call that changes a file has in front of its result.
+    for (first, records, runs) in [
+        (run_one, 0, true),
+        (write("one"), 1, true),
+        (write("one"), 0, false),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let second = call("call_2", "bash", json!({"command": "touch two"}));
+            let server = FakeServer::start(vec![answer(&[first, second])]).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let seen = RefCell::new(Vec::new());
+            let ended = thread
+                .turn(
+                    prompt(1, "go"),
+                    &Listen::new(|event| {
+                        if let Event::ToolRunning { call_id: "call_1" } = event {
+                            thread.break_log_after(records);
+                        }
+                        record(&seen, &event);
+                    }),
+                )
+                .await;
+            let failure = ended.result.expect_err("the turn fails");
+            assert_eq!(failure.class, ErrorClass::Internal);
+            let seen = seen.into_inner();
+            assert!(seen.contains(&Seen::Done("call_1".into())));
+            assert!(!seen.contains(&Seen::Running("call_2".into())));
+            assert!(seen.contains(&Seen::Done("call_2".into())));
+            assert_eq!(scratch.file("one").exists(), runs);
+            assert!(!scratch.file("two").exists());
+        });
+    }
+}
+
+#[test]
+fn a_call_that_changes_a_file_is_logged_before_and_after_it() {
     let scratch = Scratch::new();
+    fs::write(scratch.file("a"), "x\ny\n").unwrap();
+    fs::write(scratch.file("c"), "y").unwrap();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![answer(&[
-            call("call_1", "write", json!({"path": "a.txt", "content": "x"})),
-            call("call_2", "bash", json!({"command": "touch two"})),
-        ])])
+        let edit = |id: &str, path: &str, old: &str| {
+            let edits = json!([{"oldText": old, "newText": "new"}]);
+            call(id, "edit", json!({"path": path, "edits": edits}))
+        };
+        let write = |id: &str, path: &str| call(id, "write", json!({"path": path, "content": "z"}));
+        let read = |id: &str| call(id, "read", json!({"path": "a"}));
+        let server = FakeServer::start(vec![
+            answer(&[
+                edit("call_1", "a", "x"),
+                edit("call_2", "a", "y"),
+                write("call_3", "b"),
+                write("call_4", "a"),
+                edit("call_5", "c", "gone"),
+                read("call_6"),
+                edit("call_7", "a", "gone"),
+                read("call_8"),
+                write("call_9", "d"),
+            ]),
+            text_answer("o", "k"),
+        ])
         .await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        let seen = RefCell::new(Vec::new());
-        let ended = thread
-            .turn(
-                prompt(1, "write and run"),
-                &Listen::new(|event| {
-                    if let Event::ToolDone {
-                        call_id: "call_1", ..
-                    } = event
-                    {
-                        thread.break_log();
-                    }
-                    record(&seen, &event);
-                }),
-            )
-            .await;
-        let failure = ended.result.expect_err("the turn fails");
-        assert_eq!(failure.class, ErrorClass::Internal);
-        let seen = seen.into_inner();
-        assert!(!seen.contains(&Seen::Running("call_2".into())));
-        assert!(seen.contains(&Seen::Done("call_2".into())));
-        assert!(!scratch.file("two").exists());
+        assert_eq!(turn(&thread, "go").await.0, Ok(Stop::EndTurn));
+
+        let log = fs::read_to_string(log_path(&scratch, thread.id())).unwrap();
+        let (mut noted, mut before) = (Vec::new(), Vec::new());
+        for line in log.lines() {
+            let line: Value = serde_json::from_str(line).unwrap();
+            if let Some(id) = line["tool_result"]["callId"].as_str() {
+                noted.push(id.to_owned());
+            }
+            if let Some(path) = line["changed"]["path"].as_str() {
+                let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+                let state = &line["changed"]["state"];
+                let unseen = state["unseen"].is_object();
+                let state = if unseen {
+                    "unseen"
+                } else {
+                    state.as_str().unwrap()
+                };
+                noted.push(format!("{name} {state}"));
+                if name == "a" {
+                    before.push(line["changed"]["state"]["unseen"]["before"].clone());
+                }
+            }
+        }
+        assert_eq!(
+            noted,
+            [
+                "a unseen",
+                "call_1",
+                "call_2",
+                "b unseen",
+                "call_3",
+                "a unseen",
+                "call_4",
+                "c unseen",
+                "c unchanged",
+                "call_5",
+                "a unseen",
+                "call_6",
+                "call_7",
+                "d unseen",
+                "call_8",
+                "call_9",
+            ]
+        );
+        assert!(before[0].is_string());
+        assert_eq!(before, vec![before[0].clone(); 3]);
     });
 }
 
@@ -1391,7 +1482,7 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
                     tokio::task::yield_now().await;
                 }
                 if broken {
-                    thread.break_log();
+                    thread.break_log_after(0);
                 }
             };
             let (ended, ()) = join2(thread.turn(prompt(1, "go"), &sink), break_log).await;

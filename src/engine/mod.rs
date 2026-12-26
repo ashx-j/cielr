@@ -45,9 +45,10 @@ pub mod native;
 mod tests;
 
 use std::cell::RefCell;
+use std::future::poll_fn;
 use std::mem;
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -656,6 +657,18 @@ async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>,
         None => Err(UNREACHABLE.to_owned()),
         target => Ok(target),
     }
+}
+
+/// What `step` gives, and whether it had to wait for it.
+async fn with_wait<T>(step: impl Future<Output = T>) -> (T, bool) {
+    let mut step = pin!(step);
+    let mut waited = false;
+    let given = poll_fn(|cx| {
+        let polled = step.as_mut().poll(cx);
+        waited |= polled.is_pending();
+        polled
+    });
+    (given.await, waited)
 }
 
 /// Inlined, so that a large step is made on the heap and no stack frame holds it. A process keeps
