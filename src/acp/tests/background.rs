@@ -971,7 +971,7 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
             scratch.release("holds/one").await;
             tokio::task::spawn_local(session.clone().wake_turns());
             wait_for_requests(&server, 3).await;
-            // The answer is written without a sync, and the turn's end with one.
+            // The answer and the turn's end are written with 1 sync.
             session.thread.fail_next_sync();
             turns_ended(2).await;
         };
