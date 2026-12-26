@@ -142,6 +142,19 @@ pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
 /// message does not push out every older one.
 pub const CLAUDE_RECOVERED_MESSAGE_MAX_CHARS: usize = 20_000;
 
+/// Threads on one page of `session/list`.
+pub const SESSIONS_PAGE: usize = 50;
+
+/// How much of the end of a thread's log `session/list` reads, for the end of its last turn. What
+/// comes after that, such as a changed setting, is short.
+pub const SESSION_END_READ_BYTES: u64 = 8 * KIB as u64;
+
+/// Characters of a thread's title.
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+/// How much of a thread's log `session/load` reads at once.
+pub const REPLAY_READ_BYTES: usize = 256 * KIB;
+
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -179,6 +192,11 @@ pub const LS_DEFAULT_ENTRIES: usize = 500;
 
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the output of a running `bash` call goes to a client that wants it, and the bytes of its
+/// end that go.
+pub const LIVE_OUTPUT_EVERY: Duration = Duration::from_secs(1);
+pub const LIVE_OUTPUT_BYTES: usize = 2 * KIB;
 
 /// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
 /// fails the call.
@@ -515,6 +533,10 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// One skill or command file that a prompt loads with `/<name>` or `$<name>`: a skill's text
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
+
+/// The text of 1 file or selection that a client attached to a prompt. Past it the text is cut, and
+/// the prompt says so.
+pub const ATTACHED_TEXT_MAX_BYTES: usize = 64 * KIB;
 
 /// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;

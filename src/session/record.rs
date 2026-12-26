@@ -13,6 +13,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -177,6 +178,13 @@ pub struct ToolResult<B = Box<RawValue>> {
     pub item: B,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// How the call ended, for a replay on a native route: the item says so only in its text. `None`
+    /// on the Claude route, in the log of an older cielR, and with `interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
+    /// `ToolOutput::raw_output`, for a replay. The `History` of a native thread leaves it in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<Box<RawValue>>,
 }
 
 /// The end of a turn, with its contract turn id. A fork names one to start from.
@@ -191,6 +199,9 @@ pub struct TurnEnd {
     /// with records its last model request did not hold, such as tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_seq: Option<u64>,
+    /// When it ended, in milliseconds since 1970, for `list`. An older cielR did not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
@@ -617,7 +628,7 @@ impl Body for LogItem {
     const IN_LOG: bool = true;
 
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<LogItem> {
-        record.map(|of, item| {
+        without_output(record).map(|of, item| {
             let item = item.get();
             LogItem::new(of, item, at + offset(item.as_bytes(), line))
         })
@@ -637,7 +648,7 @@ impl Body for LogItem {
     }
 
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<LogItem> {
-        record.map(|of, item| LogItem::new(of, item.get(), lines.find(item.get())))
+        without_output(record).map(|of, item| LogItem::new(of, item.get(), lines.find(item.get())))
     }
 
     fn json(
@@ -787,7 +798,7 @@ impl<B> Record<B> {
     }
 
     /// The record with each of its request items changed, in the order the log has them.
-    pub(super) fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
+    pub fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
         let Ok(record) = self.try_map(&mut |of, item| Ok::<_, Infallible>(change(of, item)));
         record
     }
@@ -809,6 +820,8 @@ impl<B> Record<B> {
                 item: change(Of::Result(&result.call_id), result.item)?,
                 call_id: result.call_id,
                 interrupted: result.interrupted,
+                failed: result.failed,
+                raw_output: result.raw_output,
             }),
             Record::ToolsOffered(offered) => Record::ToolsOffered(ToolsOffered {
                 item: change(Of::Offer, offered.item)?,
@@ -919,6 +932,28 @@ pub(super) enum Kind {
     Config,
     Changed,
     Other,
+}
+
+fn without_output<B>(mut record: Record<B>) -> Record<B> {
+    if let Record::ToolResult(result) = &mut record {
+        result.raw_output = None;
+    }
+    record
+}
+
+/// `TurnEnd::at` of the `turn_end` record `line`.
+pub(super) fn ended_at(line: &[u8]) -> Option<u64> {
+    let entry: Entry<&RawValue> = serde_json::from_slice(line).ok()?;
+    match entry.record {
+        Record::TurnEnd(end) => end.at,
+        _ => None,
+    }
+}
+
+/// The time for `TurnEnd::at`. 0 before 1970.
+pub fn milliseconds(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since.as_millis() as u64
 }
 
 /// The kind of a line from its start alone, which leaves the body unchecked. `None` when the line

@@ -90,11 +90,11 @@ pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         args.edits.len(),
         args.path
     ));
-    output.diff = Some(FileDiff {
+    output.diffs = vec![FileDiff {
         path,
         old_text: Some(raw),
         new_text,
-    });
+    }];
     Ok(output)
 }
 
@@ -263,7 +263,7 @@ mod tests {
             let out = call("edit", json!({"path": "a.txt", "edits": edits}), &ctx).await;
             assert_eq!(text(&out), "Successfully replaced 2 block(s) in a.txt.");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\ntwo\n3\n");
-            let diff = out.diff.unwrap();
+            let [diff] = &out.diffs[..] else { panic!() };
             assert_eq!(diff.old_text.as_deref(), Some("one\ntwo\nthree\n"));
             assert_eq!(diff.new_text, "1\ntwo\n3\n");
         });
@@ -335,7 +335,7 @@ mod tests {
                 "\u{FEFF}1st\r\n2nd\r\nthird\r\n"
             );
             // The diff leaves the BOM out of both sides.
-            let diff = out.diff.unwrap();
+            let [diff] = &out.diffs[..] else { panic!() };
             assert_eq!(
                 diff.old_text.as_deref(),
                 Some("first\r\nsecond\r\nthird\r\n")

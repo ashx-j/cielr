@@ -55,6 +55,7 @@
 mod bodies;
 mod compact;
 mod images;
+mod replay;
 mod review;
 
 use std::borrow::Cow;
@@ -95,7 +96,7 @@ use crate::limits::{
 };
 use crate::mcp;
 use crate::mcp::client::HttpClients;
-use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{self, Found, Offers, Servers, Toolbox};
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
@@ -948,8 +949,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.resumed.set(true);
     }
 
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
-        self.mcp.set_servers(servers);
+    fn set_mcp_servers(&self, servers: Servers) {
+        self.mcp.activate(servers);
         self.mcp.use_folders(mcp::user::Folders {
             home: self.shared.config.home.clone(),
             cwd: self.context.cwd.clone(),
@@ -1070,6 +1071,12 @@ impl<C: Credentials> Thread for NativeThread<C> {
     async fn stop_commands(&self) -> Vec<Exit> {
         self.end_commands().await;
         self.context.commands.unshown()
+    }
+
+    const REPLAYS: bool = true;
+
+    async fn replay(&self, sink: &impl Sink) -> Result<(), Failure> {
+        replay::run(self, sink).await
     }
 
     async fn close(&self) -> Result<(), Failure> {
@@ -1446,6 +1453,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: Some(state.used_seq),
+                at: Some(record::milliseconds(SystemTime::now())),
                 claude: None,
             })
         };
@@ -2078,7 +2086,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 return error_output(unfit.clone());
             }
             let loads_once = *loads_once;
-            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
+            let show = |text: &str| self.emit(Event::ToolOutput { call_id: id, text });
+            let show = self.sink.shows_output().then_some(&show as &dyn Fn(&str));
+            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel, show);
             let output = self.run_changing(input, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);

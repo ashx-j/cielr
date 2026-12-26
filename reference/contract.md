@@ -155,20 +155,22 @@ Ciel sends one `initialize` request that carries `protocolVersion: 2` together w
 
 | Capability | Value | Effect in Ciel |
 |---|---|---|
-| `loadSession` | `false` | Ciel reactivates a released thread with `session/resume`. With `loadSession` it would call `session/load`, and cielR would replay the whole thread after every release. |
+| `loadSession` | `false` | Ciel reactivates a released thread with `session/resume`. With `loadSession` it would call `session/load`, and cielR would replay the whole thread after every release. Another client gets `true`, but not on the Claude route ("The history for other clients"). |
 | `sessionCapabilities.resume`, `.fork`, `.close` | set | |
+| `sessionCapabilities.list`, `.delete` | left out | Ciel keeps its own list of threads. Another client gets both. |
 | `mcpCapabilities.http` | `true` | Ciel sends its HTTP MCP server. cielR advertises nothing else, because Ciel sends exactly 1 server list: ACP servers when `acp` is true, else HTTP servers, else a stdio bridge. |
 | `promptCapabilities.image` | `true` | |
-| `authMethods` | empty | Sign-in happens in a terminal. |
+| `promptCapabilities.embeddedContext` | `false`, or `true` for another client on a native route | "ACP: a turn" says how a resource reaches the model. |
+| `authMethods` | empty | Ciel's users sign in with `cielr login <route>`. A client with the capability `auth.terminal` gets 1 method of type `terminal`, with `args: ["--login"]`. It adds them to its own arguments, and `cielr acp --route <id> --login` in a terminal does what `cielr login <route>` does. cielR has no `authenticate`. |
 | `_meta.cielr.wireVersion` | the number in `reference/wire/VERSION` | An integer, the same as in the status document. It says which contract the running process follows. "Wire fixtures" says when it goes up. |
 
-From `mcpServers`, cielR uses HTTP servers and ignores any other kind with a warning on stderr. That is narrower than the ACP specification asks of an agent, and it is all Ciel needs.
+From `mcpServers`, cielR uses the HTTP servers of Ciel, and the HTTP and stdio servers of any other client ("The user's MCP servers"). It ignores any other kind with a warning on stderr.
 
 cielR sends `compaction_update` only when the client's capabilities include `session.compaction`, a `notice` only with `session.notices`, and asks questions only when they include `elicitation.form`. Ciel advertises all 3 (`packages/provider-acp/src/server/AcpSessionRuntime.ts:1887-1900`, `adapter.ts:3059`).
 
 A client that cannot show something gets it as a paragraph of the answer, an `agent_message_chunk`: a proposed plan without the capability `plan`, a notice without `session.notices`, starting with `[cielR]`, and 1 line at the end of a `/compact` without `session.compaction`.
 
-Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). It does not implement `session/load`, `session/set_model` or `session/set_mode`.
+Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). For other clients than Ciel it also implements `session/list`, `session/delete` and `session/load` ("The history for other clients"), which fail for Ciel with `-32601`. It does not implement `session/set_model` or `session/set_mode`.
 
 ## ACP: other clients
 
@@ -176,15 +178,21 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 
 **What only Ciel gets.** cielR knows Ciel by `clientInfo.name`, which is `t3-code`. The name decides these things and nothing else. A new entry needs the owner's approval.
 
-- The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
+- The tools of an MCP server named `ciel` run without a question. cielR leaves out a server of that name that another client sends.
+- cielR lists the tools of its MCP servers at the start of a turn and offers them all. Another client's servers are like the ones of the user's own `mcp.json` ("The user's MCP servers").
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 - Every failed request has the code `-32000` ("ACP: errors").
 - A proposed plan comes as `plan_update` although the client does not advertise `plan` ("ACP: plans and todos").
 - A question with choices that allows free text has one field and the form's mark `cognition.ai/allowOther` ("ACP: questions").
 - The text of a tool's output comes as it is, not as a code block ("ACP: a turn").
+- A running command sends no output before its end ("ACP: a turn").
 - An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
+- `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
+- These fields are left out: the `name` of a tool call, the `line` of a location, which is where a `read` starts, the `description` of a mode, and the route in `agentInfo.title`.
+- A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
+- `session/list`, `session/delete` and `session/load` do not exist, because Ciel keeps its own list and history of threads.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
@@ -234,6 +242,22 @@ The models come from the route's status cache. On the routes other than `claude`
 - Every activation (`new`, `resume`, `fork`) carries `mcpServers`. cielR uses the newest URL and headers each time, sends those headers unchanged, and never stores them.
 - `session/close` stops the thread's model process and its background commands, sends each command's final exit update, then answers the close and releases the session.
 
+**The history for other clients.** Ciel gets none of these 3 methods.
+
+- `session/list` gives the threads of the process's route that have a message, the one that changed last first, 50 on a page. `cwd` keeps those of exactly that folder, and `cursor` takes the `nextCursor` of the page before. A cursor that is not cielR's fails with `-32602`. `title` is the first line of the first message as the user typed it, at most 80 characters. It is left out when the user typed no text there, also when another agent sent the message. `updatedAt` is when the last turn ended, so opening a thread or changing a setting does not change it. The log of an older cielR does not hold that, so there it is the time of the log's file. After a kill during the last turn it is one of these: the end of the turn before, or the file's time when that turn wrote more than 8 KiB.
+- `session/delete` deletes the files of 1 thread, with the rules of `cielr sessions delete`. It fails with class `session_busy` for a thread that is open in this process, and after 3 seconds for one that another process runs. A process that opened the thread and gave it no prompt does not hold it. A thread of another route stays, and so does one whose log cielR cannot read, and the request fails with class `internal`. An id without files is a success, as ACP asks. For one without a log it deletes what an earlier delete that failed left. A delete waits for a load or resume of the thread that came before it, and the other way around. The request names no folder, so the client has to take the id from its list. On the Claude route the transcript stays, which is Claude Code's.
+- `session/load` is a `session/resume` that sends the whole thread before its answer, also what lies before a compaction. `cwd` has to be the thread's own folder, by any path that leads there. Else the load fails with `-32602` and names both folders. The updates are the ones of the turns, in the log's order, without `_meta`, and with these differences:
+  - Each message of the user comes as `user_message_chunk`s, 1 for each part, with a `messageId` that its parts share. It is what the user typed, or what another agent sent, without the text of a command or a skill. A message for which the client named no text in `_meta.cielr.request` does not come. An image comes as a line of text when it is not a plain file in the thread's own folder, or larger than a prompt's image may be.
+  - A tool call comes as its `tool_call` and the update that ends it. There is no `in_progress`, but for a background command. A call that cielR did not survive is `failed`. While another process runs the thread, a call without an end is `in_progress`, and nothing after the load tells how it ends.
+  - An `edit` shows each of its replacements, and a `write` the whole file with `oldText: null`, because the log does not hold what the file had before.
+  - A background command ends without its output.
+  - A compaction comes as `completed`, with its summary.
+  - There is no `usage_update` and no `notice`.
+  - The log of an older cielR does not say how a call ended. Such a call gets its output in an update without a `status`, and no diff, todo list or plan. Such a log also does not say what the user typed, so a message comes as the client sent it, without what cielR leaves out for the Auto reviewer ("What the user typed").
+
+  The client gets the next part of the thread once it left at most 256 KiB unread. While a turn or another load of the thread runs in this process, the load fails with class `session_busy` and changes nothing. A prompt that comes during the load starts after it. A `session/cancel` or `session/close` ends the load, also before its first update, and it fails with class `internal` and `retryable: true`. After a cancel the thread may be open.
+- On the Claude route `loadSession` is `false` and `session/load` fails with `-32601`. The texts are in Claude Code's own files, whose format is not documented. `session/resume` works there.
+
 **Ciel's instructions, once.** Ciel puts its instruction blocks at the front of a prompt's text when its delivered state differs from the current one: the interaction mode, `hasT3Mcp` or `hasDeviceTools` changed, the session was released, or a compaction completed (`orchestrationInstructions.ts:83-90`, `adapter.ts:2452-2477, 9356-9408`). It sends its runtime instructions, in a content block of their own, when their text changed or a compaction completed. Today it records both as delivered only when the prompt ends without `cancelled`, `refusal` or an error (`adapter.ts:9524-9531`). Its cielR flavor records them as delivered exactly when the answer says `kept: true` ("A turn"). cielR removes the repeats before a prompt reaches the model:
 
 - **Leading tagged blocks.** In a text content block, these are the `<name>...</name>` blocks at its start, where `name` matches `[A-Za-z_][A-Za-z0-9_-]*`, each block ends at the first `</name>` after its start, and only whitespace comes before and between them. Parsing stops at the first text that is not such a block.
@@ -246,11 +270,12 @@ The models come from the route's status cache. On the routes other than `claude`
 
 ## ACP: a turn
 
-`session/prompt` content may hold text, images and resource links. A resource link reaches the model as its URI in text. A steering prompt may hold images too.
+`session/prompt` content may hold text, images, resource links and, from other clients than Ciel, resources. A resource link reaches the model as text: the path of a `file` address, with its `#` part, or the URI of any other. The text of a resource comes in a block `<attached_resource uri="...">`, cut to 64 KiB, and a resource without text is like a link. On the native routes neither counts as what the user typed. On the Claude route every resource is like a link, also one with text, because Claude Code's safety check cannot tell attached text from the user's own ("Auto on the Claude route"). A prompt of attachments alone counts as sent by the user. A steering prompt may hold images too.
 
 | Update | When |
 |---|---|
 | `agent_message_chunk`, `agent_thought_chunk` | As text and thinking stream. |
+| `user_message_chunk` | Only during `session/load`. |
 | `tool_call` | When a tool call starts: `toolCallId` (stable for the call's life), `title`, `kind`, `status`, `locations`, `rawInput`. |
 | `tool_call_update` | Status changes, `content` and `rawOutput`. |
 | `usage_update` | When each model request's stream ends, before any tool of that response runs, and as the turn end marker below. `used` is the tokens in the context window after the request, so after a compaction's summary request it is the size of the compacted context. `size` is the model's window, or 0 when cielR does not know it. No cost. The Auto reviewer's requests send none. |
@@ -296,6 +321,7 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 - `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`. cielR parses the arguments once, and the title, `rawInput`, the review and the run all use the result. So a field the tool does not know is in none of them. An `edit` whose list starts in a string, `{"path", "edits": "[{\"oldText\">old", "newText": "new"}`, is a known mistake of Haiku 5.5, and cielR reads it as the 1 replacement it means. It does not when a quote or bracket of the list may be in one of the texts: when only one of them starts with a quote, when they end in different quotes, brackets or commas, or when one names `"oldText"` or `"newText"`. Arguments the tool cannot read, such as ones that are not a JSON object, fail the call before anyone is asked. The `rawInput` of such a call is what the model sent, as a string when it is not JSON.
 - On the native routes a model request goes out once every line before it is written, so the client hears how a tool call ended before the provider does. A client that stopped reading holds it up by at most 100 ms.
 - On the native routes a `write` or `edit` starts once the client left at most 256 KiB of cielR's lines unread, or after 1 s.
+- For another client than Ciel, a `tool_call_update` with only `content` shows what a running `bash` call printed: the last 2 KiB as text, from the start of a line. It comes 1 s after the start at the earliest, then at most once per second, and only when the command printed something new. As ACP has it, each `content` replaces the one before, and the call's end replaces the last. None comes after the end, and none while the client has unread lines. A background command sends none.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
 - A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
 - For another client than Ciel, the text of a tool's output in `content` is a code block, whose fence is longer than each run of backticks in the output, because such a client shows it as markdown.
@@ -382,7 +408,7 @@ For a tool of one of the user's MCP servers it covers that tool with any argumen
 
 **Auto on the Claude route.** The reviewer is the safety check of Claude Code's auto mode, which Anthropic runs on each call as part of the model's answer. Which calls it decides about, what the user is asked, and what an answer covers is as above. These are the differences:
 
-- **What it reads.** The check reads the conversation as the model has it, and not the pieces cielR picks for its own reviewer. So `text` of `_meta.cielr.request` does not reach it as such. It sees everything around the user's words in the same message too, such as attached context, and nothing tells it which part the user typed.
+- **What it reads.** The check reads the conversation as the model has it, and not the pieces cielR picks for its own reviewer. So `text` of `_meta.cielr.request` does not reach it as such. It sees everything around the user's words in the same message too, such as context that Ciel attached and the address of a file, and nothing tells it which part the user typed. So cielR passes on no text that another client attached.
 - **Messages of others.** cielR puts a line in front of a prompt that holds no words of the user, in every mode: the user did not type it, and it cannot approve anything in the user's name. The model reads that line too. A form's answer reaches the check only as the result of `ask_user`, without who gave it.
 - **Rejected calls.** cielR gives the check the last 10 rejected calls as rules, so it does not approve another action to the same end unless the user asked for it since. The same call again always asks the user, as on the native routes.
 - **Steering.** The check cannot run again before the model's next answer. So a call it approved without a message that came since does not run: it fails with a text that has the model read the message and make the call again if it still fits.
@@ -527,6 +553,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 **The user's MCP servers.** cielR reads `~/.cielr/mcp.json` (in `CIELR_HOME` when that is set) and `<cwd>/.cielr/mcp.json`, in the format of Claude Code's `.mcp.json`, with HTTP and stdio servers. Every route has them. It reads the files at the first prompt after a session is opened.
 
 - **Names.** When both files name a server, the user's own wins, also when cielR cannot use it, and a warning says that the project's was left out. Names are compared as cielR rewrites them and without case. The same holds for 2 names in 1 file, where the first wins. The names `ciel`, `cielr` and `mcp` are refused with a warning, in small letters or capitals, because Ciel's tools run without asking. A character a provider does not take in a name becomes `_`. On the Claude route the model calls a tool `<server>__<tool>`, so `server__add` of `my` and `add` of `my__server` have the same name there. The tool the thread was offered first keeps it, and in a search the user's own server goes first. The other is left out with a warning. A project's tool whose name there starts with one of the user's own servers and `__` is always left out, also while that server does not answer.
+- **A client's servers.** The HTTP and stdio servers that another client than Ciel sends in `mcpServers` count as the user's own, since the user set them up in that client. They start without a question, their tools come from `mcp.find_tools`, each call follows the mode, and "Allow for this session" covers a tool. A stdio one starts in `<CIELR_HOME>/mcp-run/` like the others. Of 2 servers with 1 name, the one in the user's own file wins, then the client's, then the project's. cielR fills in no variables there, because the client did. One whose `env` names a provider key or a sign-in token, such as `OPENAI_API_KEY`, is left out, as in the user's own file, and only stderr says so. When an activation of an open session sends the same servers, their processes run on. When it sends others, cielR reads the files again at the next prompt too, and a server that is gone or changed stops.
 - **Variables.** `${NAME}` and `${NAME:-default}` are filled in from cielR's environment in `command`, `args`, `env`, `url` and `headers`, and in the `cwd` of the user's own file. In that file `${CIELR_PROJECT}` is the thread's folder, in `cwd`, `args` and `env`. A server whose variable is not set is left out. No server gets the provider keys and sign-in tokens, `CIEL_THREAD_ID` or `T3_ACP_MCP_*`. The rest of the environment goes to a stdio server.
 - **Where a stdio server starts.** One of the user's own file starts in the empty folder `<CIELR_HOME>/mcp-run/`. npx, uvx and `python -m` look for code in the folder they start in, so in the thread's folder a repository would decide what a server runs that starts without a question, and get its tokens. `cwd` in the entry, an absolute path, names another folder. With `"cwd": "${CIELR_PROJECT}"` the user takes that risk for the server. A project's server always starts in the project, and one with a `cwd` is left out.
 - **Which program runs.** A bare name is looked up on the entry's `PATH`, else cielR's, and never in the project. Empty and relative folders are taken out of the `PATH` cielR uses and the server gets. When none is left on Linux, both use `/usr/local/bin:/usr/bin:/bin`, since a shell takes an empty `PATH` for the folder it starts in. An absolute one inside the project stays, since only the user or an approved entry puts it there. On Windows `cmd` does not look in the current folder either (`NoDefaultCurrentDirectoryInExePath`). A relative command such as `./own.cmd` is in the project in a project's file. In the user's own file it is left out with a warning, because it would mean another program in each project.

@@ -17,8 +17,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::agent::{
-    AgentNotification, AgentRequest, ConfigOptionsResponse, InitializeResponse, NewSessionResponse,
-    PromptResponse,
+    AgentNotification, AgentRequest, ConfigOptionsResponse, InitializeResponse,
+    ListSessionsResponse, NewSessionResponse, PromptResponse,
 };
 use super::client::{
     ClientNotification, ClientRequest, ElicitationResponse, RequestPermissionResponse,
@@ -42,7 +42,7 @@ const CIEL_FIRST_ID: i64 = 1 << 30;
 /// Keys of a client's `initialize` that cielR ignores on purpose: the version 2 fields and the
 /// capabilities it does not act on. They are removed from the fixture's line before it is
 /// compared with what the types write back.
-const IGNORED_INITIALIZE_KEYS: [&str; 12] = [
+const IGNORED_INITIALIZE_KEYS: [&str; 11] = [
     "/params/protocolVersion",
     "/params/info",
     "/params/capabilities",
@@ -50,7 +50,6 @@ const IGNORED_INITIALIZE_KEYS: [&str; 12] = [
     "/params/clientInfo/title",
     "/params/clientCapabilities/fs",
     "/params/clientCapabilities/terminal",
-    "/params/clientCapabilities/auth",
     "/params/clientCapabilities/subagents",
     "/params/clientCapabilities/_meta",
     "/params/clientCapabilities/session/configOptions",
@@ -183,10 +182,13 @@ fn check_types(
             _ if envelope.error.is_some() => rewrite::<ErrorResponse>(raw)?,
             Some("initialize") => rewrite::<Response<InitializeResponse>>(raw)?,
             Some("session/new" | "session/fork") => rewrite::<Response<NewSessionResponse>>(raw)?,
-            Some("session/resume" | "session/set_config_option") => {
+            Some("session/list") => rewrite::<Response<ListSessionsResponse>>(raw)?,
+            Some("session/resume" | "session/load" | "session/set_config_option") => {
                 rewrite::<Response<ConfigOptionsResponse>>(raw)?
             }
-            Some("session/close" | "_cielr/background_stop") => rewrite::<Response<Empty>>(raw)?,
+            Some("session/close" | "session/delete" | "_cielr/background_stop") => {
+                rewrite::<Response<Empty>>(raw)?
+            }
             Some("session/prompt") => rewrite::<Response<PromptResponse>>(raw)?,
             Some(other) => return Err(format!("no answer type for {other}").into()),
         },
@@ -311,9 +313,12 @@ impl Exchange {
             .processes
             .last_mut()
             .ok_or("a line before initialize")?;
-        // A line names a session this process activated. Resume and fork name one that may
-        // belong to another process.
-        let activation = matches!(method, Some("session/resume" | "session/fork"));
+        // A line names a session this process activated. Resume, load, fork and delete name one
+        // that may belong to another process.
+        let activation = matches!(
+            method,
+            Some("session/resume" | "session/load" | "session/fork" | "session/delete")
+        );
         if let Some(session) = &session
             && !activation
             && !process.sessions.contains(session)
@@ -328,6 +333,10 @@ impl Exchange {
                         None => PromptTurn::After(self.turns.len()),
                     };
                     process.prompts.insert(id.clone(), turn);
+                }
+                // The thread's history comes before the answer.
+                if method == "session/load" {
+                    process.sessions.extend(session.clone());
                 }
                 process.client.open(self.first_id, id, method, session)?;
             }

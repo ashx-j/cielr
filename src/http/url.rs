@@ -1,7 +1,7 @@
 //! The address of a request, for `http` and `https` only.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -107,6 +107,19 @@ pub fn file_url(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
+/// The path a `file` address names, and the place in the file after its `#`. `None` for any other
+/// address, and for one of another computer.
+pub fn file_path(address: &str) -> Option<(PathBuf, Option<String>)> {
+    let url = url::Url::parse(address).ok()?;
+    // On Windows it would lead to a share, and to read that contacts the other computer.
+    if url.scheme() != "file" || url.host().is_some() {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    let place = (url.fragment()).map(|place| percent_decode_str(place).decode_utf8_lossy().into());
+    Some((path, place))
+}
+
 pub fn default_port(https: bool) -> u16 {
     if https { 443 } else { 80 }
 }
@@ -129,6 +142,16 @@ pub fn basic(name: &str, password: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_of_another_computer_has_no_path() {
+        assert_eq!(file_path("file://host/share/a.txt"), None);
+        let own = std::env::temp_dir().join("a b");
+        let address = file_url(&own)
+            .unwrap()
+            .replace("file:///", "file://localhost/");
+        assert_eq!(file_path(&address), Some((own, None)));
+    }
 
     #[test]
     fn an_address_reads_as_its_request_needs_it() {
