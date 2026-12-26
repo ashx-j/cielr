@@ -1540,6 +1540,8 @@ fn a_review_that_cannot_read_the_lines_of_a_changed_file_blocks() {
 struct SteerAfterVerdict<'t> {
     thread: &'t NativeThread<Account>,
     waits: Cell<u32>,
+    /// A file that something else writes to right before the message.
+    writes: Option<PathBuf>,
 }
 
 impl Sink for SteerAfterVerdict<'_> {
@@ -1563,6 +1565,9 @@ impl Sink for SteerAfterVerdict<'_> {
     async fn delivered(&self) {
         self.waits.set(self.waits.get() + 1);
         if self.waits.get() == 2 {
+            if let Some(file) = &self.writes {
+                fs::write(file, "theirs").unwrap();
+            }
             let message = Prompt {
                 asked: approvals::asked("Do not touch it.", ""),
                 ..prompt(2, "Do not touch it.")
@@ -1588,12 +1593,41 @@ fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs()
         let sink = SteerAfterVerdict {
             thread: &thread,
             waits: Cell::new(0),
+            writes: None,
         };
         let ended = thread.turn(prompt(1, "touch it"), &sink).await;
         assert_eq!(ended.result, Ok(Stop::EndTurn));
         assert!(!scratch.file("ran").exists());
         let review = String::from_utf8(server.seen()[2].body.clone()).unwrap();
         assert!(review.contains("Do not touch it."), "{review}");
+    });
+}
+
+#[test]
+fn a_file_that_changed_before_a_message_restarts_its_review_is_not_written() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let file = scratch.0.join("outside.txt");
+        fs::write(&file, "old").unwrap();
+        let write = json!({"path": file, "content": "new"});
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "write", write)]),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer("Stopped", "."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = SteerAfterVerdict {
+            thread: &thread,
+            waits: Cell::new(0),
+            writes: Some(file.clone()),
+        };
+        let ended = thread.turn(prompt(1, "write it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(server.seen().len(), 4);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs");
     });
 }
 
@@ -2149,6 +2183,7 @@ impl Sink for Answering<'_> {
         Some(user::Reply {
             order: 1,
             by_user: true,
+            by_other: false,
             answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
         })
     }

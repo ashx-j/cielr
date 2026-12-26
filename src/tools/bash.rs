@@ -72,7 +72,7 @@ pub async fn run(
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);
     let (command, _command_file) = command(&args.command, &ctx.cwd, &output_path).await?;
-    let mut child = match proc::spawn(command) {
+    let mut child = match proc::spawn_apart(command) {
         Ok(child) => child,
         Err(error) => return Err(could_not_start(error, &ctx.cwd).await),
     };
@@ -303,6 +303,31 @@ mod tests {
     use super::PIPE_GRACE;
     use crate::tools::test_support::{Scratch, call, dead, in_shell, os_pid, run_test, text};
     use crate::tools::{CancelSignal, Input, find, run};
+
+    /// In the session of cielR's terminal `git push` or `sudo` would ask there and wait.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_has_a_session_of_its_own() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            for background in [false, true] {
+                let command = "cut -d ' ' -f 1,5,6 /proc/$$/stat | tee session";
+                let arguments = json!({"command": command, "background": background});
+                call("bash", arguments, &ctx).await;
+                let file = scratch.path("session");
+                let ids = loop {
+                    match std::fs::read_to_string(&file) {
+                        Ok(ids) if ids.ends_with('\n') => break ids,
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                };
+                std::fs::remove_file(&file).unwrap();
+                let ids: Vec<&str> = ids.split_whitespace().collect();
+                assert_eq!(ids, [ids[0]; 3], "the process, its group and its session");
+            }
+        });
+    }
 
     #[test]
     fn an_interrupt_kills_the_whole_process_group() {

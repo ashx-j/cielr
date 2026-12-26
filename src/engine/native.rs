@@ -15,9 +15,10 @@
 //!   becomes an `InputItem` that reads each file as the request is written.
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
-//!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept. Once a later prompt came, the ones before it have to be answered, so the
-//!   new input is written while the response still streams (`Turn::owes_answer`).
+//!   interrupted after output began. A prompt the model never answered leaves no trace but the
+//!   end of a turn the client saw, so it is not kept. Once a later prompt came, the ones before
+//!   it have to be answered, so the new input is written while the response still streams
+//!   (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -245,6 +246,7 @@ impl<C: Credentials> Native<C> {
             })),
             log_order: Arc::default(),
             resumed: Cell::default(),
+            told_replaced: Cell::default(),
             logging_exits: tokio::sync::Mutex::new(()),
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
@@ -422,6 +424,8 @@ pub struct NativeThread<C> {
     log_order: Arc<tokio::sync::Mutex<()>>,
     /// `Thread::resumed` was called since the last turn began.
     resumed: Cell<bool>,
+    /// The user was told that something else replaced the log.
+    told_replaced: Cell<bool>,
     /// Held while exits are logged, so 2 callers do not log the same one.
     logging_exits: tokio::sync::Mutex<()>,
     pub(super) wakes: background::Wakes,
@@ -763,13 +767,14 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and rejections again, because the lock reloads a log another process appended to
-    /// since it was read. The same goes for `used`, when the log holds a newer one.
-    async fn lock_log(&self) -> Result<(), Failure> {
+    /// since it was read. The same goes for `used`, when the log holds a newer one. Gives whether
+    /// the thread writes to a log that something else replaced.
+    async fn lock_log(&self) -> Result<bool, Failure> {
         let want = self.settings();
         let known = self.state.borrow().logged.prefix.clone();
         let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let (logged, latest, rejections, last) = self
+        let (logged, latest, rejections, last, replaced) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -781,6 +786,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api).map_err(read_failure)?,
+                    (log.writer.as_ref()).is_some_and(|writer| history.is_replaced(writer)),
                 ))
             })
             .await?;
@@ -794,7 +800,7 @@ impl<C: Credentials> NativeThread<C> {
         if last.at > state.used_seq {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
-        Ok(())
+        Ok(replaced)
     }
 
     /// Starts to read the system prompt, whose files a thread offered no tools does without, and
@@ -902,6 +908,7 @@ impl<C: Credentials> NativeThread<C> {
             freed.await;
         };
         let running = TurnSlot(self);
+        let wakes = matches!(work, Work::Wake);
         let turn = Turn {
             thread: self,
             id,
@@ -910,6 +917,7 @@ impl<C: Credentials> NativeThread<C> {
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
             wrote: Cell::new(false),
+            shown: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
             lockless: Cell::new(false),
@@ -932,6 +940,10 @@ impl<C: Credentials> NativeThread<C> {
             stop = work => stop,
             never = turn.follow_exits() => match never {},
         };
+        if wakes && stop.is_err() {
+            // The client reads why in the marker that ends the turn.
+            turn.shown.set(true);
+        }
         if !matches!(stop, Ok(stop) if stop != Stop::Cancelled) {
             self.context.commands.quiet();
         }
@@ -1233,6 +1245,8 @@ struct Turn<'t, C, S> {
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
+    /// The client may know the turn's id, so it ends with one too.
+    shown: Cell<bool>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
@@ -1252,6 +1266,11 @@ struct Pending {
 }
 
 impl Pending {
+    /// Whether this is the item with the thread's folder and the date.
+    fn is_environment(&self) -> bool {
+        matches!(&self.record, Record::User(item) if record::is_environment(item.get()))
+    }
+
     /// The background command whose exit this record says the model was told of.
     fn told(&self) -> Option<&str> {
         match &self.record {
@@ -1314,6 +1333,10 @@ impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn emit(&self, event: Event<'_>) {
+        // Its updates carry the turn's id, and a fork may start from each id the client has.
+        if !matches!(event, Event::TurnStarted { .. }) {
+            self.shown.set(true);
+        }
         self.sink.event(event);
     }
 
@@ -1469,7 +1492,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
+                    let is_environment = |pending: &mut Pending| pending.is_environment();
+                    let environment: Vec<Pending> = (self.pending.borrow_mut())
+                        .extract_if(.., is_environment)
+                        .collect();
                     self.drop_pending().await;
+                    // No prompt brought it, and a steering prompt that waits needs it.
+                    self.pending.borrow_mut().extend(environment);
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1573,7 +1602,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn lock_log(&self) -> Result<bool, Failure> {
         let resumed = self.thread.resumed.get();
         match self.unless_stopped_for_long(self.thread.lock_log()).await {
-            Some(Ok(())) => Ok(true),
+            Some(Ok(replaced)) => {
+                if replaced && !self.thread.told_replaced.get() {
+                    self.emit(Event::Notice {
+                        title: "Something else replaced the thread's log",
+                        description: &format!(
+                            "Another program deleted or replaced {}. The thread goes on, but cielR can no longer save it: what comes after that is gone once cielR ends.",
+                            self.thread.paths.log().display()
+                        ),
+                    });
+                }
+                self.thread.told_replaced.set(replaced);
+                Ok(true)
+            }
             Some(Err(failure)) if !self.cancel.is_cancelled() => Err(failure),
             _ => {
                 if resumed {
@@ -1596,9 +1637,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything.
+    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it.
     async fn end(&self) -> Result<(), Failure> {
-        if !self.wrote.get() {
+        if !self.wrote.get() && !self.shown.get() {
             return Ok(());
         }
         let end = {
@@ -1696,7 +1737,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         thread.mcp.offer(in_prefix);
         thread.state.borrow_mut().logged = logged;
         if let Some((title, description)) = notice {
-            self.sink.event(Event::Notice {
+            self.emit(Event::Notice {
                 title,
                 description: &description,
             });
@@ -1752,7 +1793,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let dropped = mem::take(&mut prompt.dropped);
         let mut asked = prompt.asked.take();
         let started = (self.pending.borrow().iter())
-            .any(|pending| matches!(pending.record, Record::User(_)))
+            .any(|pending| matches!(pending.record, Record::User(_)) && !pending.is_environment())
             || (lock(&self.thread.log).history.entries().iter())
                 .any(|entry| matches!(entry.record, Record::User(_)));
         if let (true, Some(asked)) = (started, &mut asked) {
@@ -1895,18 +1936,28 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Reads what the turn needs from the items of the log before its first request: the tools the
-    /// thread was offered, and the calls to repair. Returns the JSON of the thread's prefix, for
-    /// `front`, or nothing when the user interrupted.
+    /// thread was offered, and the calls to repair. Fails when the thread has tools but its folder
+    /// is gone. Returns the JSON of the thread's prefix, for `front`, or nothing when the user
+    /// interrupted.
     async fn catch_up(&self) -> Result<Option<Option<Box<RawValue>>>, Failure> {
-        let offers = |history: &History| {
+        let thread = self.thread;
+        let has_tools = thread.settings().tools != ToolSet::None;
+        let cwd = has_tools.then(|| thread.context.cwd.clone());
+        // The folder may be on a mount that hangs, so nothing else may wait for this look at it.
+        let read = thread.read_log(move |history| {
+            let missing = cwd.filter(|cwd| !cwd.is_dir());
             let prefix = history.read_prefix()?;
-            Ok((logged_offers(history, prefix.as_deref())?, prefix))
-        };
-        let Some(read) = self.uninterrupted(self.thread.read_log(offers)).await else {
+            Ok((logged_offers(history, prefix.as_deref())?, prefix, missing))
+        });
+        let Some(read) = self.uninterrupted(read).await else {
             return Ok(None);
         };
-        let (offers, prefix) = read?;
-        self.thread.mcp.restore(offers);
+        let (offers, prefix, missing) = read?;
+        if let Some(cwd) = missing {
+            let missing = format!("The thread's folder {} is missing.", cwd.display());
+            return Err(Failure::internal(missing));
+        }
+        thread.mcp.restore(offers);
         Ok(self.repair_history().await?.then_some(prefix))
     }
 

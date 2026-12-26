@@ -349,6 +349,7 @@ fn answer_lines(questions: Value, values: &[&str], by_user: bool) -> String {
     let reply = user::Reply {
         order: 1,
         by_user,
+        by_other: false,
         answers: values.iter().map(|text| vec![(*text).to_owned()]).collect(),
     };
     let action = input("bash", json!({"command": "git push"}));

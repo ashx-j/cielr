@@ -788,7 +788,7 @@ pub fn image_names(item: &str) -> Vec<String> {
 }
 
 /// Whether a message is an environment item (`prompt::environment`).
-fn is_environment(message: &str) -> bool {
+pub fn is_environment(message: &str) -> bool {
     const START: &str = "<environment>";
     // These quotes unescaped cannot be inside a text.
     message.contains("\"developer\"")
@@ -994,6 +994,15 @@ pub(super) fn start_kind(line: &[u8]) -> Option<&[u8]> {
     let kind = rest[digits.count()..].strip_prefix(b",\"")?;
     let end = (kind.iter()).position(|byte| matches!(byte, b'"' | b'\\'))?;
     (kind[end] == b'"').then(|| &kind[..end])
+}
+
+/// Whether this version has the kind of `line`, a line that `Peek` reads but `Entry` does not.
+pub(super) fn is_known_kind(line: &[u8]) -> bool {
+    // serde has no list of the kinds, but it reads the kind before the body.
+    match serde_json::from_slice::<Entry<&RawValue>>(line) {
+        Ok(_) => true,
+        Err(error) => !error.to_string().starts_with("unknown variant"),
+    }
 }
 
 impl Peek {

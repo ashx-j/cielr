@@ -53,6 +53,8 @@ pub fn build(
     let mut dropped = Vec::new();
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
+    // Text after it, which `/compact` has no use for.
+    let mut more_text = false;
     let (mut typed, mut added) = (Vec::new(), Vec::new());
     // The client leaves the text out when the reviewer must not see the message.
     let hidden = matches!(&sent, Some(sent) if sent.from == Sender::Other && sent.text.is_empty());
@@ -77,6 +79,10 @@ pub fn build(
                 );
                 if command_block.is_none() && !one_block {
                     command_block = Some(parts.len());
+                } else {
+                    let blocks = repeats::leading_blocks(&text);
+                    let words = blocks.last().map_or(&*text, |last| &text[last.end..]);
+                    more_text |= !words.trim().is_empty();
                 }
                 parts.push(Part::Text(checked.text.into_owned()));
             }
@@ -107,7 +113,7 @@ pub fn build(
     {
         match catalog.expand(command) {
             Expanded::Plain => {}
-            Expanded::Compact(instructions) if !attachments => {
+            Expanded::Compact(instructions) if !attachments && !more_text => {
                 let instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
                 return Ok(Built::Compact(instructions));
             }
@@ -285,6 +291,17 @@ mod tests {
             &catalog,
         );
         assert!(matches!(built, Ok(Built::Compact(Some(text))) if text == "keep names"));
+        let after = |more: &'static str| {
+            let content = vec![text("/compact"), text(more)];
+            build(3, content, None, Latest::new(), &catalog).unwrap()
+        };
+        assert_eq!(
+            texts(after("Then fix the parser.")),
+            ["/compact", "Then fix the parser."]
+        );
+        for more in ["", "<app_context>a</app_context>"] {
+            assert!(matches!(after(more), Built::Compact(None)), "{more}");
+        }
     }
 
     #[test]

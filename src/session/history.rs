@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, start_kind,
+    ToolResult, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -148,28 +148,43 @@ impl LogFile {
         );
         #[cfg(windows)]
         {
-            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
-            const LOCKED: i32 = 33;
-            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
-            let (mut buffer, mut at) = (buffer, at);
-            while !buffer.is_empty() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
-                    Ok(0) => return Err(self.has_changed()),
-                    Ok(read) => {
-                        buffer = &mut buffer[read..];
-                        at += read as u64;
+            let mut read = 0;
+            once_unlocked(|| {
+                while read < buffer.len() {
+                    let (rest, at) = (&mut buffer[read..], at + read as u64);
+                    match std::os::windows::fs::FileExt::seek_read(&self.file, rest, at) {
+                        Ok(0) => return Err(self.has_changed()),
+                        Ok(more) => read += more,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
-                        if Instant::now() >= give_up {
-                            return Err(io::Error::other("another program keeps it locked"));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(error) => return Err(error),
                 }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// Does `work` on a log. On Windows it does it again while another program, such as a backup, has
+/// the log open for itself or its bytes locked.
+fn once_unlocked<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(not(windows))]
+    return work();
+    #[cfg(windows)]
+    {
+        /// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION, which std gives no kind.
+        const LOCKED: [Option<i32>; 2] = [Some(32), Some(33)];
+        let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
+        loop {
+            match work() {
+                Err(error) if LOCKED.contains(&error.raw_os_error()) => {
+                    if Instant::now() >= give_up {
+                        return Err(io::Error::other("another program keeps it locked"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
             }
-            Ok(())
         }
     }
 }
@@ -231,8 +246,11 @@ fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
 type Stamp = (u64, SystemTime);
 
 fn stamp(file: &File) -> io::Result<Stamp> {
-    let metadata = file.metadata()?;
-    Ok((metadata.len(), metadata.modified()?))
+    stamp_of(&file.metadata()?)
+}
+
+fn stamp_of(log: &fs::Metadata) -> io::Result<Stamp> {
+    Ok((log.len(), log.modified()?))
 }
 
 /// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
@@ -371,7 +389,11 @@ impl<B: Body> History<B> {
                     }
                 }
                 None => {
-                    unreadable_record.get_or_insert(reader.bad_line());
+                    let error = match is_known_kind(line) {
+                        true => reader.bad_line(),
+                        false => bad(&reader.path, "was written by a newer cielR"),
+                    };
+                    unreadable_record.get_or_insert(error);
                 }
             }
         }
@@ -577,6 +599,22 @@ impl<B: Body> History<B> {
         Ok(writer.has_place(len)? && self.is_unchanged())
     }
 
+    /// Whether something else deleted the log that `writer` writes to, or put another file in its
+    /// place. What `writer` writes is gone then once cielR closes the file.
+    pub fn is_replaced(&self, writer: &LogWriter) -> bool {
+        let named = fs::metadata(self.paths.log());
+        match named.and_then(|named| Ok((stamp_of(&named)?, stamp(&writer.log.file)?))) {
+            Ok((named, written)) => named != written,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Gives up the lock that `writer` holds. The next `lock` reads the log again only if something
+    /// else wrote to it since.
+    pub(super) fn unlock(&mut self, writer: LogWriter) {
+        (self.seen, self.whole_len) = (stamp(&writer.log.file).ok(), writer.committed);
+    }
+
     /// Whether the log still has every item of the history, and the lines of its changed files.
     fn is_unchanged(&self) -> bool {
         self.entries.iter().all(|entry| {
@@ -598,7 +636,8 @@ impl<B: Body> History<B> {
     }
 
     fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
-        let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
+        let open = || private_file().read(true).write(true).open(self.paths.log());
+        let mut file = match once_unlocked(open) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(&self.paths));
             }
@@ -606,7 +645,7 @@ impl<B: Body> History<B> {
         };
         let path = self.paths.log();
         let replaced = self.seen != Some(stamp(&file)?);
-        if replaced || appended_since(&mut file, self.whole_len)? {
+        if replaced || once_unlocked(|| appended_since(&mut file, self.whole_len))? {
             file.rewind()?;
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
@@ -1043,7 +1082,7 @@ impl LogReader {
     /// Opens the log and reads its header.
     pub(super) fn open(paths: &Paths) -> Result<(LogReader, Header), Error> {
         let path = paths.log();
-        let file = match File::open(&path) {
+        let file = match once_unlocked(|| File::open(&path)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(paths));
             }
@@ -1155,7 +1194,11 @@ impl LogReader {
         loop {
             let held = self.buffer.len();
             let more = (stop - at - held as u64).min((LOG_READ_BYTES - held) as u64);
-            let read = (&self.file).take(more).read_to_end(&mut self.buffer)? as u64;
+            once_unlocked(|| {
+                let left = more - (self.buffer.len() - held) as u64;
+                (&self.file).take(left).read_to_end(&mut self.buffer)
+            })?;
+            let read = (self.buffer.len() - held) as u64;
             let last = read < more || at + self.buffer.len() as u64 == stop;
             // The kind of a line that this piece cuts off is whole in the next one.
             let len = match last {
@@ -1274,7 +1317,7 @@ impl LogReader {
         // The start of the next line moves to the front, so no more than a piece.
         let end = self.buffer.len().min(self.filled + LOG_READ_BYTES);
         let read = loop {
-            match self.file.read(&mut self.buffer[self.filled..end]) {
+            match once_unlocked(|| self.file.read(&mut self.buffer[self.filled..end])) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 read => break read?,
             }
