@@ -2468,12 +2468,16 @@ fn a_new_session_without_models_names_the_sign_in_or_the_reason() {
 }
 
 #[test]
-fn a_second_initialize_fails_and_the_client_stays_who_it_was() {
+fn a_connection_has_1_initialize_before_anything_else() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let server = FakeServer::start(vec![]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         acp.client = "zed";
+        acp.send(&[json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": []}})])
+            .await;
+        assert_eq!(acp.next().await["error"]["code"], -32600);
         acp.new_session(&scratch).await;
         acp.send(&[
             json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {

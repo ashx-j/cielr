@@ -60,9 +60,8 @@ pub struct Agent<E: Engine> {
     closed: Notify,
     /// The session the last `session/new` made, until it has a prompt. A fork drops it.
     unprompted: RefCell<Option<String>>,
-    /// A request arrived, so an `initialize` comes too late: what it says would change the open
-    /// sessions.
-    begun: Cell<bool>,
+    /// The client said who it is. No session opens before, and nothing changes it after.
+    initialized: Cell<bool>,
 }
 
 impl<E: Engine + 'static> Agent<E> {
@@ -84,7 +83,7 @@ impl<E: Engine + 'static> Agent<E> {
             closes: Cell::new(0),
             closed: Notify::new(),
             unprompted: RefCell::new(None),
-            begun: Cell::new(false),
+            initialized: Cell::new(false),
         }
     }
 
@@ -187,15 +186,18 @@ impl<E: Engine + 'static> Agent<E> {
     fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
         let agent = self.clone();
         let from_ciel = self.peer.client.get().ciel;
-        let first = !self.begun.replace(true);
+        let initialized = self.initialized.get();
         match request {
-            ClientRequest::Initialize(_) if !first => {
-                let text =
-                    "initialize has to be the first request of a connection, and comes once.";
-                self.peer
-                    .fail(Some(id), RpcError::InvalidRequest(text.into()));
+            ClientRequest::Initialize(_) if initialized => {
+                let error = RpcError::InvalidRequest("The connection is initialized.".into());
+                self.peer.fail(Some(id), error);
+            }
+            _ if !initialized && !matches!(request, ClientRequest::Initialize(_)) => {
+                let error = RpcError::InvalidRequest("The connection needs an initialize.".into());
+                self.peer.fail(Some(id), error);
             }
             ClientRequest::Initialize(initialize) => {
+                self.initialized.set(true);
                 self.peer.client.set(initialize.client());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
