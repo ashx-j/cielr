@@ -13,7 +13,7 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
-use crate::engine::compaction::{asked_before, cut_middle};
+use crate::engine::compaction::{asked_before, cut_middle, estimate_after};
 use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
 use crate::identity::DISPLAY_NAME;
@@ -444,17 +444,26 @@ fn last_exchange(entries: &[Entry]) -> usize {
     }
 }
 
-/// The tokens in the context window after `history`'s last model request or compaction. 0 in a
-/// `turn_end` is a turn that ended before its first answer.
+/// The tokens in the context window after `history`'s last model request or compaction.
 pub fn used(history: &History) -> u64 {
-    let entries = history.entries().iter().rev();
-    let mut reported = entries.filter_map(|entry| match &entry.record {
-        Record::TurnEnd(end) => end.used,
+    reported(history).map_or(0, |(used, _)| used)
+}
+
+/// `used` and an estimate of what came after it.
+pub fn context_size(history: &History) -> u64 {
+    let size = |(used, seq)| used + estimate_after(history.entries(), seq);
+    reported(history).map_or(0, size)
+}
+
+/// The last size of the context that `history` names, and the record that does. 0 in a `turn_end` is
+/// a turn that ended before its first answer.
+fn reported(history: &History) -> Option<(u64, u64)> {
+    let entries = history.entries();
+    let ended = entries.iter().rev().find_map(|entry| match &entry.record {
+        Record::TurnEnd(end) => Some((end.used.filter(|used| *used > 0)?, entry.seq)),
         _ => None,
     });
-    let reported = reported.find(|used| *used > 0);
-    let compacted = || CompactionInfo::read(history).map(|info| info.used);
-    reported.or_else(compacted).unwrap_or(0)
+    ended.or_else(|| Some((CompactionInfo::read(history)?.used, entries.first()?.seq)))
 }
 
 /// The `config` record of a line to go back to. It goes to the log right after the records of what
@@ -561,6 +570,9 @@ pub fn tool_result(call_id: &str, is_error: bool) -> Record {
             outcome: outcome.into(),
         }),
         interrupted: false,
+        // `item` says it.
+        failed: None,
+        raw_output: None,
     })
 }
 

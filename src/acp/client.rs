@@ -28,6 +28,9 @@ use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
 use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
+/// The name Ciel gives itself in `initialize`.
+const CIEL_CLIENT: &str = "t3-code";
+
 /// A request from the client, read by its method with `parse`.
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
@@ -42,6 +45,13 @@ pub enum ClientRequest {
     ForkSession(ForkSessionRequest),
     #[cfg_attr(test, serde(rename = "session/close"))]
     CloseSession(SessionRef),
+    /// This and the next 2 are not for Ciel.
+    #[cfg_attr(test, serde(rename = "session/list"))]
+    ListSessions(ListSessionsRequest),
+    #[cfg_attr(test, serde(rename = "session/delete"))]
+    DeleteSession(SessionRef),
+    #[cfg_attr(test, serde(rename = "session/load"))]
+    LoadSession(ResumeSessionRequest),
     #[cfg_attr(test, serde(rename = "session/prompt"))]
     Prompt(PromptRequest),
     #[cfg_attr(test, serde(rename = "session/set_config_option"))]
@@ -66,6 +76,9 @@ impl ClientRequest {
             "session/resume" => Self::ResumeSession(read(params)?),
             "session/fork" => Self::ForkSession(read(params)?),
             "session/close" => Self::CloseSession(read(params)?),
+            "session/list" => Self::ListSessions(read(params)?),
+            "session/delete" => Self::DeleteSession(read(params)?),
+            "session/load" => Self::LoadSession(read(params)?),
             "session/prompt" => Self::Prompt(read(params)?),
             "session/set_config_option" => Self::SetConfigOption(read(params)?),
             "_cielr/background_stop" => Self::BackgroundStop(read(params)?),
@@ -104,18 +117,78 @@ impl ClientNotification {
 #[serde(rename_all = "camelCase")]
 pub struct InitializeRequest {
     #[serde(default)]
-    pub client_capabilities: ClientCapabilities,
+    client_capabilities: ClientCapabilities,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    client_info: Option<ClientInfo>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct ClientInfo {
+    #[serde(default)]
+    name: String,
+}
+
+/// Who cielR talks to, by its `initialize`. Before that, a client that offers nothing.
+#[derive(Clone, Copy, Default)]
+pub struct Client {
+    /// Ciel. It decides only what "What only Ciel gets" in the contract lists. Everything else
+    /// goes by what the client offers.
+    pub ciel: bool,
+    /// cielR may ask questions with `elicitation/create`.
+    pub forms: bool,
+    /// cielR may send `compaction_update`.
+    pub compactions: bool,
+    /// cielR may send a `notice`.
+    pub notices: bool,
+    /// cielR may send a `plan_update`, which Ciel takes without offering it.
+    pub plans: bool,
+    /// The client runs cielR in a terminal for a sign-in.
+    pub terminal_sign_in: bool,
+}
+
+impl InitializeRequest {
+    pub fn client(&self) -> Client {
+        let offered = &self.client_capabilities;
+        let session = offered.session.as_ref();
+        let ciel = (self.client_info.as_ref()).is_some_and(|info| info.name == CIEL_CLIENT);
+        Client {
+            ciel,
+            forms: (offered.elicitation.as_ref()).is_some_and(|e| e.form.is_some()),
+            compactions: session.is_some_and(|s| s.compaction.is_some()),
+            notices: session.is_some_and(|s| s.notices.is_some()),
+            plans: ciel || offered.plan.is_some(),
+            terminal_sign_in: offered.auth.as_ref().is_some_and(|auth| auth.terminal),
+        }
+    }
 }
 
 /// The client capabilities cielR acts on. A capability is offered when its object is present.
 #[derive(Deserialize, Default)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
-pub struct ClientCapabilities {
+struct ClientCapabilities {
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     session: Option<ClientSessionCapabilities>,
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     elicitation: Option<ElicitationCapabilities>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    plan: Option<Empty>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    auth: Option<AuthCapabilities>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(default)]
+struct AuthCapabilities {
+    #[serde(deserialize_with = "is_true")]
+    terminal: bool,
+}
+
+/// Newer versions of ACP read a value of another type as `false`.
+fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(|value| value == true)
 }
 
 /// `clientCapabilities.session`.
@@ -138,25 +211,6 @@ struct ElicitationCapabilities {
     form: Option<Empty>,
 }
 
-impl ClientCapabilities {
-    /// Whether cielR may send `compaction_update`.
-    pub fn compaction(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.compaction.is_some())
-    }
-
-    /// Whether cielR may send a `notice`.
-    pub fn notices(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.notices.is_some())
-    }
-
-    /// Whether cielR may ask questions with `elicitation/create`.
-    pub fn forms(&self) -> bool {
-        self.elicitation.as_ref().is_some_and(|e| e.form.is_some())
-    }
-}
-
 /// `session/new`.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
@@ -176,6 +230,17 @@ pub struct ResumeSessionRequest {
     pub cwd: PathBuf,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
+}
+
+/// `session/list`. Both fields may be `null`.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsRequest {
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub cwd: Option<PathBuf>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub cursor: Option<String>,
 }
 
 /// `session/fork`. `session_id` is the source thread's.
@@ -209,17 +274,17 @@ impl ForkSessionRequest {
     }
 }
 
-/// An MCP server of an activation. cielR uses HTTP servers only. Any other kind (stdio, SSE)
-/// is kept by name for the warning cielR writes on stderr. An HTTP entry cielR cannot read
-/// fails the activation.
+/// An MCP server of an activation. Any other kind, such as SSE, is kept by name for the warning cielR
+/// writes on stderr. An entry of the 2 kinds that cielR cannot read fails the activation.
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(untagged))]
 pub enum McpServer {
     Http(HttpMcpServer),
+    /// ACP sends it without a `type`.
+    Stdio(StdioMcpServer),
     Other {
-        /// `None` for stdio, which ACP sends without a `type`.
         #[cfg_attr(test, serde(rename = "type"))]
-        kind: Option<String>,
+        kind: String,
         name: String,
     },
 }
@@ -229,19 +294,21 @@ impl<'de> Deserialize<'de> for McpServer {
         #[derive(Deserialize)]
         struct Other {
             #[serde(rename = "type")]
-            kind: Option<String>,
+            kind: String,
             name: String,
         }
 
         // Activations are rare, so reading the entry twice through a `Value` costs nothing.
         let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("type").and_then(|kind| kind.as_str()) == Some("http") {
-            return serde_json::from_value(value)
-                .map(Self::Http)
-                .map_err(D::Error::custom);
+        let kind = value.get("type").and_then(|kind| kind.as_str());
+        match kind {
+            Some("http") => serde_json::from_value(value).map(Self::Http),
+            None | Some("stdio") => serde_json::from_value(value).map(Self::Stdio),
+            Some(_) => {
+                serde_json::from_value(value).map(|Other { kind, name }| Self::Other { kind, name })
+            }
         }
-        let Other { kind, name } = serde_json::from_value(value).map_err(D::Error::custom)?;
-        Ok(Self::Other { kind, name })
+        .map_err(D::Error::custom)
     }
 }
 
@@ -254,8 +321,26 @@ pub struct HttpMcpServer {
     pub name: String,
     pub url: String,
     /// Sent unchanged with every request to the server, and never stored.
-    #[serde(default)]
-    pub headers: Vec<HttpHeader>,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub headers: Vec<NamedValue>,
+}
+
+/// An MCP server cielR starts.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct StdioMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub env: Vec<NamedValue>,
+}
+
+fn null_is_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// `"type": "http"`.
@@ -266,10 +351,10 @@ enum HttpKind {
     Http,
 }
 
-/// One header of an HTTP MCP server.
+/// One header of an HTTP MCP server, or a variable of a stdio one.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-pub struct HttpHeader {
+pub struct NamedValue {
     pub name: String,
     pub value: String,
 }
@@ -461,7 +546,8 @@ pub struct SetConfigOptionRequest {
     pub value: String,
 }
 
-/// Params that name a session only: `session/close`, `session/cancel`, `_cielr/prewarm`.
+/// Params that name a session only: `session/close`, `session/delete`, `session/cancel`,
+/// `_cielr/prewarm`.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -549,7 +635,7 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{McpServer, PromptRequest, take_images, uncut};
+    use super::{InitializeRequest, McpServer, PromptRequest, take_images, uncut};
     use crate::acp::jsonrpc::Envelope;
     use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
@@ -567,6 +653,38 @@ mod tests {
             serde_json::from_str(envelope.params.unwrap().get()).unwrap();
         prompt.put_images(images);
         (serde_json::to_value(prompt).unwrap(), count)
+    }
+
+    #[test]
+    fn null_is_an_empty_list_and_no_sign_in() {
+        for (server, field) in [
+            (
+                r#"{"name":"a","command":"b","args":null,"env":null}"#,
+                "env",
+            ),
+            (
+                r#"{"type":"http","name":"a","url":"b","headers":null}"#,
+                "headers",
+            ),
+        ] {
+            let server: McpServer = serde_json::from_str(server).unwrap();
+            assert_eq!(
+                serde_json::to_value(server).unwrap()[field],
+                serde_json::json!([])
+            );
+        }
+        for (terminal, offered) in [
+            ("true", true),
+            ("false", false),
+            ("null", false),
+            ("{}", false),
+        ] {
+            let line = format!(
+                r#"{{"protocolVersion":1,"clientCapabilities":{{"auth":{{"terminal":{terminal}}}}}}}"#
+            );
+            let request: InitializeRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.client().terminal_sign_in, offered, "{terminal}");
+        }
     }
 
     #[test]
@@ -612,12 +730,12 @@ mod tests {
     }
 
     #[test]
-    fn mcp_servers_other_than_http_are_kept_by_name_and_a_bad_http_entry_fails() {
-        let stdio = r#"{"name": "files", "command": "mcp-files", "args": [], "env": []}"#;
-        let Ok(McpServer::Other { kind: None, name }) = serde_json::from_str(stdio) else {
-            panic!("a stdio server is not Other");
+    fn mcp_servers_of_an_unknown_kind_are_kept_by_name_and_a_bad_http_entry_fails() {
+        let sse = r#"{"type": "sse", "name": "files", "url": "http://a.example/", "headers": []}"#;
+        let Ok(McpServer::Other { kind, name }) = serde_json::from_str(sse) else {
+            panic!("an SSE server is not Other");
         };
-        assert_eq!(name, "files");
+        assert_eq!((kind.as_str(), name.as_str()), ("sse", "files"));
         let no_url = r#"{"type": "http", "name": "ciel", "headers": []}"#;
         assert!(serde_json::from_str::<McpServer>(no_url).is_err());
     }

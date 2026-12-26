@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use super::others::printed;
 use super::*;
 use crate::identity::{
     CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, TEST_ANTHROPIC_URL_ENV, TEST_CLAUDE_WARM_ENV,
@@ -477,6 +478,25 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
 }
 
 #[test]
+fn a_running_command_shows_the_end_of_its_output_to_another_client_only() {
+    with_claude(1, async |binary| {
+        let shown = "```\nlistening\n```";
+        for (client, expected) in [("zed", &[shown][..]), ("t3-code", &[])] {
+            let scratch = Scratch::new();
+            let replies = vec![bash("echo listening; sleep 1.5"), say("Done.")];
+            let server = FakeServer::start(replies).await;
+            let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+            cielr.acp.client = client;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.acp.set_option(1, &session, "mode", "full").await;
+            let lines = cielr.turn(2, &session, "Run it.").await;
+            assert_eq!(printed(&lines), expected, "{client}");
+            cielr.end().await;
+        }
+    });
+}
+
+#[test]
 fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
@@ -929,6 +949,30 @@ fn a_mode_changed_during_a_turn_survives_a_kill_right_after_its_answer() {
 
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         assert_eq!(mode_of(&cielr.acp.resume(4, &session).await), "plan");
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn a_thread_resumed_after_a_crash_has_a_size_with_what_the_crashed_turn_logged() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![say("Yes."), bash("sleep 30")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.client = "zed";
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "Hello.").await;
+        let long = prompt_request(2, &session, &"x".repeat(40_000));
+        cielr.acp.send(&[long]).await;
+        cielr.acp.next_where(asks_permission).await;
+        cielr.acp.child.kill().await.unwrap();
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.client = "zed";
+        cielr.acp.resume(3, &session).await;
+        let usage = cielr.acp.next_where(|line| kind(line) == "usage_update");
+        let used = usage.await["params"]["update"]["used"].as_u64().unwrap();
+        assert!((10_100..10_700).contains(&used), "{used}");
         cielr.end().await;
     });
 }

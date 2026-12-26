@@ -22,20 +22,24 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+use tokio::sync::{MutexGuard, Notify};
+use tokio::time::timeout;
 
 use super::agent::{
     self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
-    ConfigOption, ConfigValue, ErrorData, NoticeSeverity, PermissionOption, PermissionOptionKind,
-    PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse, ProposedPlan,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
+    ConfigOption, ConfigValue, ErrorClass, ErrorData, NoticeSeverity, PermissionOption,
+    PermissionOptionKind, PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse,
+    ProposedPlan, RequestPermissionRequest, ResultBlock, SessionNotification, SessionUpdate,
+    StopReason, TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
 use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
+use super::json::LongText;
 use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::{Peer, Received};
@@ -46,7 +50,9 @@ use crate::engine::{
     CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
     ToolCall, new_id,
 };
-use crate::limits::TITLE_FILES;
+use crate::identity::DISPLAY_NAME;
+use crate::limits::{CONTEXT_SIZE_WAIT, TITLE_FILES};
+use crate::mcp::toolbox::Servers;
 use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
@@ -67,10 +73,6 @@ pub struct Session<T> {
     pub thread: T,
     catalog: Arc<Catalog>,
     models: RefCell<Models>,
-    /// The client takes `compaction_update`.
-    compaction: bool,
-    /// The client takes `notice`.
-    notices: bool,
     mode: Cell<Mode>,
     answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
@@ -269,10 +271,26 @@ pub struct Activation<T> {
     pub thread: T,
     pub catalog: Arc<Catalog>,
     pub models: Models,
-    /// The client offered the `session.compaction` capability.
-    pub compaction: bool,
-    /// The client offered the `session.notices` capability.
-    pub notices: bool,
+}
+
+/// How full the context of `thread` is, for a client that opens it. 0 is unknown, also for Ciel, which
+/// does not get it.
+pub async fn context_size(thread: &impl Thread, ciel: bool) -> u64 {
+    match ciel {
+        true => 0,
+        false => (timeout(CONTEXT_SIZE_WAIT, thread.context_size()).await).unwrap_or(0),
+    }
+}
+
+/// Makes `models` offer the model of `thread`, whose level that model may not offer any more.
+fn fit(models: &mut Models, thread: &impl Thread) {
+    let settings = thread.settings();
+    models.include(&settings.model);
+    if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
+        && model.efforts.is_some()
+    {
+        thread.set_effort(models::kept_effort(model, effort));
+    }
 }
 
 impl<T: Thread + 'static> Session<T> {
@@ -282,24 +300,14 @@ impl<T: Thread + 'static> Session<T> {
             thread,
             catalog,
             mut models,
-            compaction,
-            notices,
         } = activation;
         let settings = thread.settings();
-        models.include(&settings.model);
-        // The model may not offer the level the thread's log holds any more.
-        if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
-            && model.efforts.is_some()
-        {
-            thread.set_effort(models::kept_effort(model, effort));
-        }
+        fit(&mut models, &thread);
         Session {
             peer,
             id: thread.id().to_owned(),
             catalog,
             models: RefCell::new(models),
-            compaction,
-            notices,
             mode: Cell::new(settings.mode),
             thread,
             answers: RefCell::new(Answers::default()),
@@ -318,9 +326,32 @@ impl<T: Thread + 'static> Session<T> {
         &self.id
     }
 
-    /// Drops every `allow_always`, for a `session/resume` of the open session.
-    pub fn forget_allows(&self) {
-        self.answers.take();
+    /// Offers `models` from now on, and tells the client when that changes the options. Ciel reads
+    /// the list from `cielr status`, so it hears nothing, and the thread keeps a thinking level that
+    /// Ciel still shows.
+    pub fn offer(&self, mut models: Models) {
+        if self.peer.client.get().ciel {
+            models.include(&self.thread.settings().model);
+            *self.models.borrow_mut() = models;
+            return;
+        }
+        let before = self.config_options();
+        fit(&mut models, &self.thread);
+        *self.models.borrow_mut() = models;
+        let config_options = self.config_options();
+        if config_options != before {
+            self.send(SessionUpdate::ConfigOptionUpdate { config_options }, None);
+        }
+    }
+
+    /// Takes what a resume or a load sent. When the session `was_open` before, every `allow_always`
+    /// ends.
+    pub fn activated(&self, was_open: bool, servers: Servers) {
+        if was_open {
+            self.answers.take();
+            self.thread.resumed();
+        }
+        self.thread.set_mcp_servers(servers);
     }
 
     /// Sends `available_commands_update`, once per activation.
@@ -331,6 +362,23 @@ impl<T: Thread + 'static> Session<T> {
             },
             None,
         );
+    }
+
+    /// `context_size` of its thread.
+    pub async fn context_size(&self) -> u64 {
+        context_size(&self.thread, self.peer.client.get().ciel).await
+    }
+
+    /// Sends a `context_size`, once cielR knows it and the model's window.
+    pub fn send_usage(&self, used: u64) {
+        if used == 0 {
+            return;
+        }
+        let models = self.models.borrow();
+        let model = models.get(&self.thread.settings().model);
+        if let Some(size) = model.and_then(|model| model.context_window) {
+            self.send(SessionUpdate::UsageUpdate { used, size }, None);
+        }
     }
 
     /// The `configOptions` of activation and `session/set_config_option` answers.
@@ -348,6 +396,12 @@ impl<T: Thread + 'static> Session<T> {
         let value = |value: &str, name: &str| ConfigValue {
             value: value.to_owned(),
             name: name.to_owned(),
+            description: None,
+        };
+        let details = !self.peer.client.get().ciel;
+        let mode = |mode: &Mode| ConfigValue {
+            description: details.then(|| mode.description().to_owned()),
+            ..value(mode.id(), mode.label())
         };
         let mut options = vec![select(
             "model",
@@ -373,7 +427,7 @@ impl<T: Thread + 'static> Session<T> {
             "Mode",
             ConfigCategory::Mode,
             self.mode.get().id(),
-            Mode::ALL.iter().map(|m| value(m.id(), m.label())).collect(),
+            Mode::ALL.iter().map(mode).collect(),
         ));
         options
     }
@@ -540,6 +594,34 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
+    /// What `replay` needs: while it is held no turn starts, and a prompt waits. Fails while a turn or
+    /// another replay runs.
+    pub fn quiet(&self) -> Result<Quiet<'_>, Failure> {
+        match self.delivery.try_lock() {
+            Ok(delivery) if self.live.borrow().is_empty() => Ok(Quiet(delivery)),
+            _ => Err(Failure {
+                class: ErrorClass::SessionBusy,
+                message: "The thread is open here, and a turn or another load of it runs. Load it \
+                          afterwards."
+                    .into(),
+                retryable: true,
+                reset_at: None,
+            }),
+        }
+    }
+
+    /// Sends the whole thread for `session/load`, without turn ids. Returns its `context_size`.
+    pub async fn replay(&self, _quiet: Quiet<'_>) -> Result<u64, Failure> {
+        let view = View::new(false);
+        let sink = TurnSink::new(self, &view, false);
+        let logged = self.thread.replay(&sink).await?;
+        Ok(match self.context_size().await {
+            // Another process has gone on with the thread since this one read it.
+            0 => logged,
+            used => used,
+        })
+    }
+
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
     /// for a wake.
     fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
@@ -600,10 +682,7 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
-        let sink = TurnSink {
-            session: &self,
-            view: &view,
-        };
+        let sink = TurnSink::new(&self, &view, matches!(work, Work::Compact(_)));
         let ended = match work {
             Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
             Work::Wake => self.thread.wake(&sink).await,
@@ -617,7 +696,10 @@ impl<T: Thread + 'static> Session<T> {
     /// Sends the marker of `view`'s turn when none was sent and the turn was seen or is a wake
     /// that failed.
     fn end(&self, view: &View, result: Result<Stop, &Failure>) {
-        let error = result.err().filter(|_| view.wake).map(error_data);
+        let error = result
+            .err()
+            .filter(|_| view.wake)
+            .map(|failure| *error_data(failure));
         if (view.named.get() || error.is_some()) && !view.ended.get() {
             let marker = SessionUpdate::UsageUpdate {
                 used: self.thread.used(),
@@ -684,7 +766,10 @@ impl<T: Thread + 'static> Session<T> {
     pub async fn stop_command(&self, task_id: &str) -> Result<(), RpcError> {
         let exit = self.thread.stop_command(task_id).await;
         if let Some(exit) = exit.map_err(RpcError::InvalidParams)? {
-            let exited = SessionUpdate::ToolCallUpdate(cards::background_exited(&exit));
+            let exited = SessionUpdate::ToolCallUpdate(cards::background_exited(
+                &exit,
+                self.fences_output(),
+            ));
             let running = (self.live.borrow().iter())
                 .find(|view| view.id.borrow().is_some() && !view.ended.get())
                 .cloned();
@@ -699,7 +784,7 @@ impl<T: Thread + 'static> Session<T> {
     /// Stops the thread's background commands and sends their final updates, outside any turn.
     pub async fn stop_commands(&self) {
         for exit in self.thread.stop_commands().await {
-            let exited = cards::background_exited(&exit);
+            let exited = cards::background_exited(&exit, self.fences_output());
             self.send(SessionUpdate::ToolCallUpdate(exited), None);
         }
     }
@@ -755,7 +840,20 @@ impl<T: Thread + 'static> Session<T> {
         self.send_marked(view, update, false, None);
     }
 
-    /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed.
+    /// Whether the client shows a tool's output as markdown.
+    fn fences_output(&self) -> bool {
+        !self.peer.client.get().ciel
+    }
+
+    /// Shows `text` as a paragraph of the answer, for what the client has no update for.
+    fn tell(&self, view: &View, text: &str) {
+        let text = Cow::Owned(format!("\n\n{text}\n\n"));
+        let content = ContentBlock::Text { text };
+        self.update(view, SessionUpdate::AgentMessageChunk { content });
+    }
+
+    /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed. Only
+    /// Ciel takes a size of 0 as unknown.
     fn send_marked(
         &self,
         view: &View,
@@ -765,6 +863,11 @@ impl<T: Thread + 'static> Session<T> {
     ) {
         view.named.set(true);
         view.ended.set(view.ended.get() || turn_end);
+        if matches!(update, SessionUpdate::UsageUpdate { size: 0, .. })
+            && !self.peer.client.get().ciel
+        {
+            return;
+        }
         let id = view.id.borrow();
         let mark = id.as_deref().map(|id| CielrMeta {
             cielr: TurnMark {
@@ -774,6 +877,13 @@ impl<T: Thread + 'static> Session<T> {
             },
         });
         self.send(update, mark);
+    }
+
+    fn card<'a>(&self, call: &ToolCall<'a>) -> agent::ToolCall<'a> {
+        match self.peer.client.get().ciel {
+            true => cards::tool_call(call),
+            false => cards::detailed_tool_call(call),
+        }
     }
 
     fn send(&self, update: SessionUpdate<'_>, meta: Option<CielrMeta<TurnMark<'_>>>) {
@@ -832,7 +942,10 @@ impl<T: Thread + 'static> Session<T> {
             name: name.to_owned(),
             kind,
         };
-        let mut tool_call = cards::tool_call(call);
+        let mut tool_call = self.card(call);
+        if !self.peer.client.get().ciel {
+            tool_call.content = cards::asked_change(call).await;
+        }
         let title = tool_call.title.to_mut();
         let changed = self.answers.borrow().changed_since(mode, call);
         if !changed.is_empty() {
@@ -908,12 +1021,13 @@ impl<T: Thread + 'static> Session<T> {
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
     async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
-        if view.cancelled.get().is_some() || !self.peer.forms.get() {
+        let client = self.peer.client.get();
+        if view.cancelled.get().is_some() || !client.forms {
             return None;
         }
-        let form = questions::request(&self.id, call_id, questions);
+        let form = questions::request(&self.id, call_id, questions, client.ciel);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
-        questions::answers(&answer, questions).filter(|_| !view.too_late(&answer))
+        questions::answers(&answer, questions, client.ciel).filter(|_| !view.too_late(&answer))
     }
 }
 
@@ -929,21 +1043,69 @@ fn first_names<T: AsRef<str>>(names: &[T]) -> String {
 }
 
 /// The error data of a failure, without the prompt's `kept` and `turnId`.
-pub fn error_data(failure: &Failure) -> ErrorData {
-    ErrorData {
+pub fn error_data(failure: &Failure) -> Box<ErrorData> {
+    Box::new(ErrorData {
         class: failure.class,
         message: failure.message.clone(),
+        details: None,
         retryable: failure.retryable,
         kept: None,
         turn_id: None,
         reset_at: failure.reset_at.clone(),
-    }
+        resets_at: None,
+        session_id: None,
+    })
 }
 
-/// The `Sink` of one turn.
+/// Holds off every turn of a session.
+pub struct Quiet<'s>(#[expect(dead_code)] MutexGuard<'s, ()>);
+
+/// The `Sink` of one turn, or of a replay.
 struct TurnSink<'s, T> {
     session: &'s Session<T>,
     view: &'s View,
+    /// The turn is a `/compact`.
+    compact: bool,
+    /// The user's message a replay sends, from its next image on.
+    message: RefCell<Message>,
+}
+
+#[derive(Default)]
+struct Message {
+    id: String,
+    /// As `prompt::shown`.
+    parts: VecDeque<Option<String>>,
+}
+
+impl<'s, T: Thread + 'static> TurnSink<'s, T> {
+    fn new(session: &'s Session<T>, view: &'s View, compact: bool) -> TurnSink<'s, T> {
+        TurnSink {
+            session,
+            view,
+            compact,
+            message: RefCell::default(),
+        }
+    }
+
+    fn send_part(&self, content: ResultBlock<'_>) {
+        let chunk = SessionUpdate::UserMessageChunk {
+            message_id: Cow::Borrowed(&self.message.borrow().id),
+            content,
+        };
+        self.session.update(self.view, chunk);
+    }
+
+    /// Sends the texts of the message up to its next image.
+    fn send_texts(&self) {
+        while let Some(text) = {
+            let mut message = self.message.borrow_mut();
+            message.parts.pop_front_if(|part| part.is_some()).flatten()
+        } {
+            self.send_part(ResultBlock::Text {
+                text: LongText(text.into()),
+            });
+        }
+    }
 }
 
 impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
@@ -966,6 +1128,22 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 // A cancel that came before the turn had started.
                 if view.cancelled.get().is_some() {
                     session.thread.interrupt();
+                }
+            }
+            Event::UserMessage { parts, asked, old } => {
+                let parts = prompt::shown(parts, asked, old).into_iter();
+                *self.message.borrow_mut() = Message {
+                    id: new_id(),
+                    parts: parts.map(|part| part.map(str::to_owned)).collect(),
+                };
+                self.send_texts();
+            }
+            Event::UserImage(image) => {
+                let next = self.message.borrow_mut().parts.pop_front();
+                // None left when the message is not shown.
+                if next.is_some() {
+                    self.send_part(cards::block(image));
+                    self.send_texts();
                 }
             }
             Event::Text(delta) => {
@@ -992,22 +1170,34 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.answer_kept(view);
             }
             Event::ToolCall(call) => {
-                session.update(view, SessionUpdate::ToolCall(cards::tool_call(&call)));
+                session.update(view, SessionUpdate::ToolCall(session.card(&call)));
             }
             Event::ToolRunning { call_id } => {
                 let running = SessionUpdate::ToolCallUpdate(cards::running(call_id));
                 session.update(view, running);
             }
+            Event::ToolOutput { call_id, text } => {
+                let output = cards::printed(call_id, text, session.fences_output());
+                session.update(view, SessionUpdate::ToolCallUpdate(output));
+            }
             Event::ToolDone { call_id, output } => {
-                let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
+                let done = SessionUpdate::ToolCallUpdate(cards::done(
+                    call_id,
+                    output,
+                    session.fences_output(),
+                ));
                 session.update(view, done);
+            }
+            Event::ToolResult { call_id, output } => {
+                let result = cards::result(call_id, output, session.fences_output());
+                session.update(view, SessionUpdate::ToolCallUpdate(result));
             }
             Event::BackgroundStarted { call_id, task_id } => {
                 let started = cards::background_started(call_id, task_id);
                 session.update(view, SessionUpdate::ToolCallUpdate(started));
             }
             Event::BackgroundExited(exit) => {
-                let exited = cards::background_exited(exit);
+                let exited = cards::background_exited(exit, session.fences_output());
                 session.update(view, SessionUpdate::ToolCallUpdate(exited));
             }
             Event::Todos(todos) => {
@@ -1023,6 +1213,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     })
                     .collect();
                 session.update(view, SessionUpdate::Plan { entries });
+            }
+            Event::PlanProposed { plan } if !session.peer.client.get().plans => {
+                session.tell(view, plan);
             }
             Event::PlanProposed { plan } => {
                 let plan = ProposedPlan::Markdown {
@@ -1052,8 +1245,8 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.models.borrow_mut().learn_window(model, tokens);
             }
             Event::Notice { title, description } => {
-                if !session.notices {
-                    return;
+                if !session.peer.client.get().notices {
+                    return session.tell(view, &format!("[{DISPLAY_NAME}] {title}. {description}"));
                 }
                 let notice = SessionUpdate::Notice {
                     severity: NoticeSeverity::Warning,
@@ -1063,7 +1256,12 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.update(view, notice);
             }
             Event::Compaction { id, state } => {
-                if !session.compaction {
+                if !session.peer.client.get().compactions {
+                    // The turn of a `/compact` has nothing else to show.
+                    if self.compact && matches!(state, CompactionState::Completed { .. }) {
+                        let told = format!("[{DISPLAY_NAME}] The conversation is compacted.");
+                        session.tell(view, &told);
+                    }
                     return;
                 }
                 let (status, summary, error) = match state {
@@ -1109,6 +1307,20 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
 
     async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
         self.session.ask(self.view, call_id, questions).await
+    }
+
+    fn shows_questions(&self) -> bool {
+        let client = self.session.peer.client.get();
+        // Without forms Ciel's user leaves the questions unanswered.
+        client.forms || client.ciel
+    }
+
+    fn shows_output(&self) -> bool {
+        !self.session.peer.client.get().ciel
+    }
+
+    fn approves_for_good(&self) -> bool {
+        self.session.peer.client.get().ciel
     }
 
     fn window(&self) -> u64 {

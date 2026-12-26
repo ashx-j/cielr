@@ -266,7 +266,11 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
     let seen_event = match event {
         Event::TurnStarted { .. } => Seen::Started,
         Event::Text(text) => Seen::Text((*text).to_owned()),
-        Event::Thinking(_)
+        Event::UserMessage { .. }
+        | Event::UserImage(_)
+        | Event::ToolResult { .. }
+        | Event::ToolOutput { .. }
+        | Event::Thinking(_)
         | Event::TextLost { .. }
         | Event::AnswerLost { .. }
         | Event::Todos(_)
@@ -2408,6 +2412,10 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
+    fn shows_questions(&self) -> bool {
+        true
+    }
+
     async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<user::Reply> {
         if self.cancel {
             self.thread.interrupt();
@@ -2416,7 +2424,10 @@ impl Sink for Answering<'_> {
             order: 1,
             by_user: true,
             by_other: false,
-            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+            answers: questions
+                .iter()
+                .map(|_| vec![user::Given::Chosen("jest".to_owned())])
+                .collect(),
         })
     }
 }

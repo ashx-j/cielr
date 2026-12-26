@@ -17,8 +17,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::agent::{
-    AgentNotification, AgentRequest, ConfigOptionsResponse, InitializeResponse, NewSessionResponse,
-    PromptResponse,
+    AgentNotification, AgentRequest, ConfigOptionsResponse, InitializeResponse,
+    ListSessionsResponse, NewSessionResponse, PromptResponse,
 };
 use super::client::{
     ClientNotification, ClientRequest, ElicitationResponse, RequestPermissionResponse,
@@ -32,21 +32,28 @@ use super::wire_match::{self, Bindings};
 
 type Check<T = ()> = Result<T, Box<dyn Error>>;
 
+/// Ciel's exchanges, and the folder of the other clients'.
 const WIRE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/reference/wire");
+const PLAIN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/reference/wire/plain");
 
 /// The first id of Ciel's requests in each process. cielR's start at 0.
 const CIEL_FIRST_ID: i64 = 1 << 30;
 
-/// Keys of Ciel's `initialize` that cielR ignores on purpose: the version 2 fields and the
+/// Keys of a client's `initialize` that cielR ignores on purpose: the version 2 fields and the
 /// capabilities it does not act on. They are removed from the fixture's line before it is
 /// compared with what the types write back.
-const IGNORED_INITIALIZE_KEYS: [&str; 6] = [
+const IGNORED_INITIALIZE_KEYS: [&str; 11] = [
     "/params/protocolVersion",
     "/params/info",
     "/params/capabilities",
-    "/params/clientInfo",
+    "/params/clientInfo/version",
+    "/params/clientInfo/title",
     "/params/clientCapabilities/fs",
     "/params/clientCapabilities/terminal",
+    "/params/clientCapabilities/subagents",
+    "/params/clientCapabilities/_meta",
+    "/params/clientCapabilities/session/configOptions",
+    "/params/clientCapabilities/elicitation/url",
 ];
 
 /// One fixture line.
@@ -67,19 +74,28 @@ enum Side {
 
 #[test]
 fn wire_fixtures_replay() {
-    let mut paths: Vec<_> = fs::read_dir(WIRE_DIR)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
-        .collect();
-    paths.sort();
-    assert!(!paths.is_empty(), "no fixtures in {WIRE_DIR}");
+    let fixtures = |dir, first_id| {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+            .map(|path| (path, first_id))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "no fixtures in {dir}");
+        paths
+    };
+    let mut paths = fixtures(WIRE_DIR, Some(CIEL_FIRST_ID));
+    paths.extend(fixtures(PLAIN_DIR, None));
 
     let mut failures = Vec::new();
-    for path in &paths {
+    for (path, first_id) in &paths {
         let name = path.file_name().unwrap().to_string_lossy();
         let mut bindings = Bindings::default();
-        let mut exchange = Exchange::default();
+        let mut exchange = Exchange {
+            first_id: *first_id,
+            ..Exchange::default()
+        };
         for (index, line) in fs::read_to_string(path).unwrap().lines().enumerate() {
             let errors = replay(line, &mut exchange, &mut bindings);
             failures.extend(errors.map(|error| format!("{name}:{}: {error}", index + 1)));
@@ -166,10 +182,13 @@ fn check_types(
             _ if envelope.error.is_some() => rewrite::<ErrorResponse>(raw)?,
             Some("initialize") => rewrite::<Response<InitializeResponse>>(raw)?,
             Some("session/new" | "session/fork") => rewrite::<Response<NewSessionResponse>>(raw)?,
-            Some("session/resume" | "session/set_config_option") => {
+            Some("session/list") => rewrite::<Response<ListSessionsResponse>>(raw)?,
+            Some("session/resume" | "session/load" | "session/set_config_option") => {
                 rewrite::<Response<ConfigOptionsResponse>>(raw)?
             }
-            Some("session/close" | "_cielr/background_stop") => rewrite::<Response<Empty>>(raw)?,
+            Some("session/close" | "session/delete" | "_cielr/background_stop") => {
+                rewrite::<Response<Empty>>(raw)?
+            }
             Some("session/prompt") => rewrite::<Response<PromptResponse>>(raw)?,
             Some(other) => return Err(format!("no answer type for {other}").into()),
         },
@@ -199,6 +218,8 @@ fn written(message: &impl Serialize) -> Check<Value> {
 /// replay can run it on the lines the binary wrote.
 #[derive(Default)]
 struct Exchange {
+    /// The first id of the client's requests in each process, when it counts them.
+    first_id: Option<i64>,
     /// Every cielR process of the file, the current one last.
     processes: Vec<Process>,
     /// Each session's open turn.
@@ -243,16 +264,22 @@ struct Requests {
 }
 
 impl Requests {
-    /// Opens request `id`, which must not be open and must be the side's next id: `first`
-    /// plus the requests sent before it.
-    fn open(&mut self, first: i64, id: RequestId, method: &str, session: Option<String>) -> Check {
-        let expected = RequestId::Number(first + self.count);
+    /// Opens request `id`, which must not be open. For a side that counts, it must be the next id:
+    /// `first` plus the requests sent before it.
+    fn open(
+        &mut self,
+        first: Option<i64>,
+        id: RequestId,
+        method: &str,
+        session: Option<String>,
+    ) -> Check {
+        let expected = first.map(|first| RequestId::Number(first + self.count));
         self.count += 1;
         let open = (method.to_owned(), session);
         if self.open.insert(id.clone(), open).is_some() {
             return Err(format!("request {id} is already open").into());
         }
-        if id != expected {
+        if let Some(expected) = expected.filter(|expected| id != *expected) {
             return Err(format!("request {id} should be {expected}").into());
         }
         Ok(())
@@ -293,9 +320,12 @@ impl Exchange {
             .processes
             .last_mut()
             .ok_or("a line before initialize")?;
-        // A line names a session this process activated. Resume and fork name one that may
-        // belong to another process.
-        let activation = matches!(method, Some("session/resume" | "session/fork"));
+        // A line names a session this process activated. Resume, load, fork and delete name one
+        // that may belong to another process.
+        let activation = matches!(
+            method,
+            Some("session/resume" | "session/load" | "session/fork" | "session/delete")
+        );
         if let Some(session) = &session
             && !activation
             && !process.sessions.contains(session)
@@ -311,13 +341,17 @@ impl Exchange {
                     };
                     process.prompts.insert(id.clone(), turn);
                 }
-                process.client.open(CIEL_FIRST_ID, id, method, session)?;
+                // The thread's history comes before the answer.
+                if method == "session/load" {
+                    process.sessions.extend(session.clone());
+                }
+                process.client.open(self.first_id, id, method, session)?;
             }
             (Side::Agent, Some(method), Some(id)) => {
                 let in_turn = session
                     .as_ref()
                     .is_some_and(|s| self.open_turns.contains_key(s));
-                process.agent.open(0, id, method, session)?;
+                process.agent.open(Some(0), id, method, session)?;
                 if !in_turn {
                     return Err(format!("{method} outside a turn").into());
                 }

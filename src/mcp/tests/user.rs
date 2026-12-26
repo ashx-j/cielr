@@ -16,11 +16,17 @@ use crate::http;
 use crate::limits::{MCP_ANSWERS_AT_ONCE, MCP_QUESTION_MAX_CHARS, MCP_SERVERS_MAX};
 use crate::mcp::config::{Entry, Target, read};
 use crate::mcp::testkit::{GIVEN_ENV, SIGNED_OUT_ENV, starts, stdio_entry};
-use crate::mcp::toolbox::{Call, SEARCH, Toolbox};
+use crate::mcp::toolbox::{Call, Found, SEARCH, Toolbox};
 use crate::mcp::user::{FIND_TOOLS, Folders};
 use crate::tools::test_support::Scratch;
-use crate::tools::user::{Question, Reply};
+use crate::tools::user::{Given, Question, Reply};
 use crate::tools::{CancelSignal, ToolOutput};
+
+const USER_TOOL: Found = Found {
+    owner: Owner::UserMcp,
+    read_only: false,
+    connected: true,
+};
 
 /// A cielR home and a project next to each other.
 struct Place(Scratch);
@@ -55,7 +61,7 @@ impl Place {
 
     fn read(&self) -> Vec<Entry> {
         let variable = |name: &str| (name == "SET").then(|| "value".to_owned());
-        read(&self.home(), &self.project(), &variable)
+        read(&self.home(), &self.project(), Vec::new(), &variable)
     }
 
     /// A new session's toolbox, after its first `connect`.
@@ -81,6 +87,7 @@ async fn call(toolbox: &Toolbox, namespace: &str, name: &str) -> ToolOutput {
         namespace,
         name,
         arguments: r#"{"query": "echo"}"#,
+        found: USER_TOOL,
         grant: None,
     };
     let cancel = CancelSignal::default();
@@ -106,10 +113,10 @@ async fn answer_form(toolbox: &Toolbox, answer: &str, by_user: bool, by_other: b
             order: 0,
             by_user,
             by_other,
-            answers: vec![vec![answer.to_owned()]],
+            answers: vec![vec![Given::Chosen(answer.to_owned())]],
         })
     };
-    let _ = toolbox.approve(SEARCH, ask).await;
+    let _ = toolbox.approve(SEARCH, true, ask).await;
     asked.get()
 }
 
@@ -220,6 +227,7 @@ fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_start
                 namespace: "files",
                 name: "echo",
                 arguments: "{}",
+                found: USER_TOOL,
                 grant: Some(grant),
             };
             let cancel = CancelSignal::default();
@@ -260,6 +268,7 @@ async fn covered(toolbox: &Toolbox, name: &str, grant: &str) -> String {
         namespace: "files",
         name,
         arguments: "{}",
+        found: USER_TOOL,
         grant: Some(grant),
     };
     let cancel = CancelSignal::default();
@@ -470,6 +479,7 @@ fn a_server_that_dies_floods_or_hangs_costs_only_its_own_call() {
             namespace: "bad",
             name: "hang",
             arguments: "{}",
+            found: USER_TOOL,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&hang, Path::new(""), &cancel), async {

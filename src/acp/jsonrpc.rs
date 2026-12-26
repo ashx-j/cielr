@@ -8,10 +8,21 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use super::agent::ErrorData;
+use super::agent::{ErrorClass, ErrorData};
 
-/// Code of every failed request, with `ErrorData` saying why.
+/// Code of every failed request to Ciel, with `ErrorData` saying why. ACP and every other client take
+/// it for a missing sign-in.
 pub const REQUEST_FAILED: i32 = -32000;
+
+/// ACP's code for a session that is not there. `data.sessionId` names it.
+const NOT_FOUND: i32 = -32002;
+
+/// The codes of ACP's drafts for a reached limit, with `data.resetsAt`, and for a provider that takes
+/// no more requests now.
+const QUOTA_EXCEEDED: i32 = -32003;
+const OVERLOADED: i32 = -32004;
+
+const INTERNAL_ERROR: i32 = -32603;
 
 /// Code for a value a config option does not offer, and for params cielR cannot read.
 pub const INVALID_PARAMS: i32 = -32602;
@@ -104,10 +115,6 @@ pub struct Envelope<'a> {
     #[serde(borrow)]
     pub result: Option<&'a RawValue>,
     /// cielR reads an error answer as one with no result.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the fixture test reads it")
-    )]
     #[serde(borrow)]
     pub error: Option<&'a RawValue>,
 }
@@ -151,12 +158,13 @@ pub struct ErrorResponse {
     pub error: RpcError,
 }
 
-/// The `error` of a failed request. Each variant has its code, and only `Failed` carries
-/// `data`, so a `-32000` without the contract's data, or data on another code, cannot be
-/// written. `Failed`'s message is `data.message`.
+/// The `error` of a failed request. Each variant has its code and its `data`, so a `-32000`
+/// without the contract's data cannot be written. `Failed`'s message is `data.message`.
 pub enum RpcError {
     /// `-32000`, for every failure of "ACP: errors".
-    Failed(ErrorData),
+    Failed(Box<ErrorData>),
+    /// `Failed` to a client other than Ciel, with the code ACP has for it.
+    Coded(Box<ErrorData>),
     /// `-32602`: a value a config option does not offer, a background command that does not run,
     /// or params cielR cannot read.
     InvalidParams(String),
@@ -166,12 +174,56 @@ pub enum RpcError {
     InvalidRequest(String),
     /// `-32700`.
     ParseError(String),
+    /// One of the last 4 to a client other than Ciel, with its message also in `data.details`.
+    Detailed(i32, String),
+}
+
+/// The `data` of an `RpcError`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Data<'a> {
+    Failure(&'a ErrorData),
+    Details { details: &'a str },
+}
+
+impl ErrorData {
+    fn code(&self) -> i32 {
+        match self.class {
+            _ if self.session_id.is_some() => NOT_FOUND,
+            ErrorClass::SessionMissing => NOT_FOUND,
+            ErrorClass::Auth => REQUEST_FAILED,
+            ErrorClass::UsageLimit => QUOTA_EXCEEDED,
+            ErrorClass::RateLimit | ErrorClass::Overloaded => OVERLOADED,
+            ErrorClass::SessionBusy
+            | ErrorClass::ContextOverflow
+            | ErrorClass::ClaudeUnavailable
+            | ErrorClass::Internal => INTERNAL_ERROR,
+        }
+    }
 }
 
 impl RpcError {
-    fn parts(&self) -> (i32, &str, Option<&ErrorData>) {
+    /// The error for a client other than Ciel.
+    pub fn for_others(self) -> RpcError {
         match self {
-            Self::Failed(data) => (REQUEST_FAILED, &data.message, Some(data)),
+            Self::Failed(mut data) => {
+                data.details = Some(data.message.clone());
+                data.resets_at.clone_from(&data.reset_at);
+                Self::Coded(data)
+            }
+            Self::Coded(_) | Self::Detailed(..) => self,
+            Self::InvalidParams(message) => Self::Detailed(INVALID_PARAMS, message),
+            Self::MethodNotFound(message) => Self::Detailed(METHOD_NOT_FOUND, message),
+            Self::InvalidRequest(message) => Self::Detailed(INVALID_REQUEST, message),
+            Self::ParseError(message) => Self::Detailed(PARSE_ERROR, message),
+        }
+    }
+
+    fn parts(&self) -> (i32, &str, Option<Data<'_>>) {
+        match self {
+            Self::Failed(data) => (REQUEST_FAILED, &data.message, Some(Data::Failure(data))),
+            Self::Coded(data) => (data.code(), &data.message, Some(Data::Failure(data))),
+            Self::Detailed(code, details) => (*code, details, Some(Data::Details { details })),
             Self::InvalidParams(message) => (INVALID_PARAMS, message, None),
             Self::MethodNotFound(message) => (METHOD_NOT_FOUND, message, None),
             Self::InvalidRequest(message) => (INVALID_REQUEST, message, None),
@@ -187,7 +239,7 @@ impl Serialize for RpcError {
         error.serialize_field("code", &code)?;
         error.serialize_field("message", message)?;
         if let Some(data) = data {
-            error.serialize_field("data", data)?;
+            error.serialize_field("data", &data)?;
         }
         error.end()
     }
@@ -205,7 +257,20 @@ impl<'de> Deserialize<'de> for RpcError {
         struct Wire {
             code: i32,
             message: String,
-            data: Option<ErrorData>,
+            data: Option<WireData>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireData {
+            Failure(Box<ErrorData>),
+            Details(WireDetails),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireDetails {
+            details: String,
         }
 
         let Wire {
@@ -213,8 +278,27 @@ impl<'de> Deserialize<'de> for RpcError {
             message,
             data,
         } = Wire::deserialize(deserializer)?;
+        let data = match data {
+            Some(WireData::Details(WireDetails { details })) => {
+                let codes = [
+                    INVALID_PARAMS,
+                    METHOD_NOT_FOUND,
+                    INVALID_REQUEST,
+                    PARSE_ERROR,
+                ];
+                return match codes.contains(&code) && details == message {
+                    true => Ok(Self::Detailed(code, message)),
+                    false => Err(D::Error::custom(format!("{code} with details"))),
+                };
+            }
+            Some(WireData::Failure(data)) => Some(data),
+            None => None,
+        };
         match (code, data) {
             (REQUEST_FAILED, Some(data)) if data.message == message => Ok(Self::Failed(data)),
+            (_, Some(data)) if data.message == message && data.code() == code => {
+                Ok(Self::Coded(data))
+            }
             (REQUEST_FAILED, Some(_)) => Err(D::Error::custom("message differs from data.message")),
             (REQUEST_FAILED, None) => Err(D::Error::custom("-32000 without data")),
             (_, Some(_)) => Err(D::Error::custom(format!("{code} with data"))),

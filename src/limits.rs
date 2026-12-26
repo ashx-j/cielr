@@ -141,6 +141,19 @@ pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
 /// message does not push out every older one.
 pub const CLAUDE_RECOVERED_MESSAGE_MAX_CHARS: usize = 20_000;
 
+/// Threads on one page of `session/list`.
+pub const SESSIONS_PAGE: usize = 50;
+
+/// How much of the end of a thread's log `session/list` reads, for the end of its last turn. What
+/// comes after that, such as a changed setting, is short.
+pub const SESSION_END_READ_BYTES: u64 = 8 * KIB as u64;
+
+/// Characters of a thread's title.
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+/// How much of a thread's log `session/load` reads at once.
+pub const REPLAY_READ_BYTES: usize = 256 * KIB;
+
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -194,6 +207,11 @@ pub const LS_DEFAULT_ENTRIES: usize = 500;
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How often the output of a running `bash` call goes to a client that wants it, and the bytes of its
+/// end that go.
+pub const LIVE_OUTPUT_EVERY: Duration = Duration::from_secs(1);
+pub const LIVE_OUTPUT_BYTES: usize = 2 * KIB;
+
 /// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
 /// fails the call.
 pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
@@ -201,6 +219,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// How long a prompt waits for a session lock another process holds before it fails with
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the answer to a client that opens a thread waits for the size of its context, which other
+/// work on the log may hold up.
+pub const CONTEXT_SIZE_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a read of the session log waits on Windows while another program has the bytes locked.
 #[cfg(windows)]
@@ -273,8 +295,19 @@ pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 /// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
 pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
 
-/// How long a status refresh past its deadline still waits until a token refresh saved its tokens.
+/// The same in a process that serves a native route. A `session/new` without a list of models waits
+/// for it.
+pub const MODELS_REFRESH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long `cielr status --refresh` past its deadline still waits until a token refresh saved its
+/// tokens.
 pub const STATUS_TOKEN_SAVE_WAIT: Duration = Duration::from_secs(5);
+
+/// A native route's list of models older than this is asked for again when a thread opens.
+pub const MODELS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The largest file whose text the permission request of a `write` or `edit` shows.
+pub const ASKED_OLD_TEXT_MAX_BYTES: u64 = 256 * KIB as u64;
 
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
@@ -552,6 +585,10 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// One skill or command file that a prompt loads with `/<name>` or `$<name>`: a skill's text
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
+
+/// The text of 1 file or selection that a client attached to a prompt. Past it the text is cut, and
+/// the prompt says so.
+pub const ATTACHED_TEXT_MAX_BYTES: usize = 64 * KIB;
 
 /// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;

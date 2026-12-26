@@ -3,6 +3,9 @@
 //! title.
 
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{ErrorKind, Read as _};
+use std::path::Path;
 
 use serde_json::value::to_raw_value;
 
@@ -11,12 +14,14 @@ use super::agent::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use super::common::ToolCallId;
-use super::json::ImageBytes;
+use super::json::{ImageBytes, LongText};
 use crate::approvals::{json_string, path_text};
 use crate::engine;
+use crate::limits::ASKED_OLD_TEXT_MAX_BYTES;
 use crate::session::record;
+use crate::tasks;
 use crate::tools::background::Exit;
-use crate::tools::{Content, Input, ToolOutput, same_path};
+use crate::tools::{Content, Input, Private, ToolOutput, open_unwaiting, same_path};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
 /// request. With the call's `target`, the title says when it is outside the project or hidden.
@@ -24,6 +29,7 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
     ToolCall {
         tool_call_id: ToolCallId(Cow::Borrowed(call.call_id)),
         title: Cow::Owned(title(call) + &target_note(call)),
+        name: None,
         kind: match (call.tool, call.namespace, call.name) {
             (Some(tool), _, _) => kind(tool.kind),
             // Claude Code's own.
@@ -37,7 +43,111 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
             .into_iter()
             .collect(),
         raw_input: Cow::Owned(to_raw_value(call.input).expect("arguments always serialize")),
+        content: Vec::new(),
     }
+}
+
+/// `tool_call` with the tool's name and the line a `read` starts at.
+pub fn detailed_tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
+    let mut card = tool_call(call);
+    card.name = Some(match (call.tool, call.namespace) {
+        (None, Some(namespace)) => format!("{namespace}.{}", call.name).into(),
+        _ => call.name.into(),
+    });
+    if let (Input::Read(args), [location]) = (call.input, card.locations.as_mut_slice()) {
+        let offset = args.offset.as_ref().and_then(|offset| offset.as_u64());
+        location.line = offset.filter(|line| *line > 0);
+    }
+    card
+}
+
+/// The change a `write` or `edit` asks for, which a client that shows no `rawInput` needs in the
+/// permission request: always 1 `diff`, because some clients show only the first one. It holds the
+/// whole file, or only the replacements of an `edit` that does not fit or whose file is not shown.
+pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallContent<'a>> {
+    let Some(path) = call.location else {
+        return Vec::new();
+    };
+    match call.input {
+        Input::Edit(args) => {
+            let present = present_text(path).await;
+            let unshown = present.is_err();
+            let whole = present.ok().flatten().and_then(|old| {
+                let new = args.applied(&old).ok()?;
+                Some((old, new))
+            });
+            let (old, new) = whole.unwrap_or_else(|| args.joined());
+            let mut content = vec![ToolCallContent::Diff {
+                path: path.to_string_lossy(),
+                old_text: Some(LongText(old.into())),
+                new_text: LongText(new.into()),
+            }];
+            if unshown {
+                content.push(note("This changes a file whose present text is not shown."));
+            }
+            content
+        }
+        Input::Write(args) => {
+            let (old_text, unshown) = match present_text(path).await {
+                Ok(old_text) => (old_text, false),
+                Err(()) => (None, true),
+            };
+            let mut content = vec![ToolCallContent::Diff {
+                path: path.to_string_lossy(),
+                old_text: old_text.map(|text| LongText(text.into())),
+                new_text: args.content.as_str().into(),
+            }];
+            if unshown {
+                content.push(note(
+                    "This replaces a file whose present text is not shown.",
+                ));
+            }
+            content
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn note(text: &str) -> ToolCallContent<'_> {
+    ToolCallContent::Content {
+        content: ResultBlock::Text { text: text.into() },
+    }
+}
+
+/// `old_text` on a thread that may block.
+async fn present_text(path: &Path) -> Result<Option<String>, ()> {
+    let path = path.to_owned();
+    let read = tasks::spawn_blocking(move || old_text(&path));
+    read.await.unwrap_or(Err(()))
+}
+
+/// The text of the file that a call to `path` changes, `None` without one. Fails for a file that
+/// cannot be shown, such as a private one, whose change fails after the question. A command may move
+/// the file or let it grow meanwhile, so it checks the open file, and what it reads. It blocks.
+fn old_text(path: &Path) -> Result<Option<String>, ()> {
+    let private = Private::of_prompt(&[]);
+    let file = match open_unwaiting(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound && !private.denies(path) => {
+            return Ok(None);
+        }
+        file => file.map_err(|_| ())?,
+    };
+    shown_text(file, path, &private).map(Some)
+}
+
+/// The text of `file`, which was opened at `path`.
+fn shown_text(file: File, path: &Path, private: &Private) -> Result<String, ()> {
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) || private.denies_open(&file, path) {
+        return Err(());
+    }
+    let mut text = Vec::new();
+    let read = file
+        .take(ASKED_OLD_TEXT_MAX_BYTES + 1)
+        .read_to_end(&mut text);
+    if read.map_err(|_| ())? as u64 > ASKED_OLD_TEXT_MAX_BYTES {
+        return Err(());
+    }
+    String::from_utf8(text).map_err(|_| ())
 }
 
 /// The `tool_call_update` that starts a call running.
@@ -47,6 +157,20 @@ pub fn running(call_id: &str) -> ToolCallUpdate<'_> {
         status: Some(ToolCallStatus::InProgress),
         content: None,
         raw_output: None,
+    }
+}
+
+/// The `tool_call_update` with what a running command printed last. `fenced` as in `output_text`.
+pub fn printed<'a>(call_id: &'a str, text: &'a str, fenced: bool) -> ToolCallUpdate<'a> {
+    let text = output_text(text, fenced);
+    ToolCallUpdate {
+        status: None,
+        content: Some(vec![ToolCallContent::Content {
+            content: ResultBlock::Text {
+                text: LongText(text),
+            },
+        }]),
+        ..running(call_id)
     }
 }
 
@@ -60,14 +184,26 @@ pub fn background_started<'a>(call_id: &'a str, task_id: &'a str) -> ToolCallUpd
     }
 }
 
-/// The `tool_call_update` that ends the call of a background command.
-pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
+/// The text of a tool's output. A client that shows it as markdown gets it as a code block
+/// (`fenced`), whose fence is longer than each run of backticks in it.
+fn output_text(text: &str, fenced: bool) -> Cow<'_, str> {
+    if !fenced {
+        return Cow::Borrowed(text);
+    }
+    let runs = text.split(|c| c != '`').map(str::len);
+    let fence = "`".repeat(runs.max().unwrap_or(0).max(2) + 1);
+    let end = if text.ends_with('\n') { "" } else { "\n" };
+    Cow::Owned(format!("{fence}\n{text}{end}{fence}"))
+}
+
+/// The `tool_call_update` that ends the call of a background command. `fenced` as in `output_text`.
+pub fn background_exited(exit: &Exit, fenced: bool) -> ToolCallUpdate<'_> {
     let (reason, completed) = match exit.reason {
         record::ExitReason::Stopped | record::ExitReason::StoppedByUser => {
             (ExitReason::Stopped, true)
         }
         record::ExitReason::TimedOut => (ExitReason::TimedOut, false),
-        // A command of this process is never lost or a fork's.
+        // Only a replayed command is lost or the source thread's.
         record::ExitReason::Exited | record::ExitReason::Lost | record::ExitReason::Forked => {
             (ExitReason::Exited, exit.exit_code == Some(0))
         }
@@ -82,7 +218,7 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
             true => Vec::new(),
             false => vec![ToolCallContent::Content {
                 content: ResultBlock::Text {
-                    text: exit.output.as_str().into(),
+                    text: LongText(output_text(&exit.output, fenced)),
                 },
             }],
         }),
@@ -94,39 +230,54 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
     }
 }
 
+pub fn block(content: &Content) -> ResultBlock<'_> {
+    match content {
+        Content::Text(text) => ResultBlock::Text {
+            text: text.as_str().into(),
+        },
+        Content::Image { mime_type, data } => ResultBlock::Image {
+            data: ImageBytes(Cow::Borrowed(data)),
+            mime_type: Cow::Borrowed(mime_type),
+        },
+    }
+}
+
 /// The `tool_call_update` that ends a call: the file change of a `write` or `edit`, else the
-/// result's content, and a `bash` call's exit code.
-pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> {
-    let content = match &output.diff {
-        Some(diff) => vec![ToolCallContent::diff(
-            &diff.path,
-            diff.old_text.as_deref(),
-            &diff.new_text,
-        )],
-        None => output
-            .content
-            .iter()
-            .map(|content| ToolCallContent::Content {
-                content: match content {
-                    Content::Text(text) => ResultBlock::Text {
-                        text: text.as_str().into(),
-                    },
-                    Content::Image { mime_type, data } => ResultBlock::Image {
-                        data: ImageBytes(Cow::Borrowed(data)),
-                        mime_type: Cow::Borrowed(mime_type),
-                    },
-                },
-            })
-            .collect(),
-    };
+/// result's content, and a `bash` call's exit code. `fenced` as in `output_text`.
+pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolCallUpdate<'a> {
+    let diffs = output.diffs.iter();
+    let diffs = diffs
+        .map(|diff| ToolCallContent::diff(&diff.path, diff.old_text.as_deref(), &diff.new_text))
+        .collect::<Vec<_>>();
+    let mut update = result(call_id, output, fenced);
+    update.status = Some(match output.is_error {
+        true => ToolCallStatus::Failed,
+        false => ToolCallStatus::Completed,
+    });
+    if !diffs.is_empty() {
+        update.content = Some(diffs);
+    }
+    update.raw_output = output.raw_output.as_ref().map(command_output);
+    update
+}
+
+/// The `tool_call_update` with a call's output, for one of which no one knows how it ended. `fenced`
+/// as in `output_text`.
+pub fn result<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolCallUpdate<'a> {
+    let content = output.content.iter();
+    let content = content.map(|content| ToolCallContent::Content {
+        content: match content {
+            Content::Text(text) => ResultBlock::Text {
+                text: LongText(output_text(text, fenced)),
+            },
+            image => block(image),
+        },
+    });
     ToolCallUpdate {
         tool_call_id: ToolCallId(Cow::Borrowed(call_id)),
-        status: Some(match output.is_error {
-            true => ToolCallStatus::Failed,
-            false => ToolCallStatus::Completed,
-        }),
-        content: Some(content),
-        raw_output: output.raw_output.as_ref().map(command_output),
+        status: None,
+        content: Some(content.collect()),
+        raw_output: None,
     }
 }
 
@@ -216,17 +367,23 @@ pub fn quoted(json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use base64::Engine as _;
+    use serde_json::Value;
 
-    use super::{done, title, tool_call};
+    #[cfg(target_os = "linux")]
+    use super::{Private, shown_text};
+    use super::{done, output_text, title, tool_call};
     use crate::acp::agent::SessionUpdate;
     use crate::acp::json;
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
     use crate::image::BASE64;
+    use crate::tools::test_support::{Scratch, run_test};
     use crate::tools::{Content, Input, ToolOutput, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
@@ -260,6 +417,57 @@ mod tests {
         );
         assert_eq!(title_of("grep", r#"{"pattern":"fn main"}"#), "grep fn main");
         assert_eq!(title_of("web", "{}"), "cielr.web");
+    }
+
+    #[test]
+    fn a_write_that_is_asked_for_says_when_the_old_text_is_not_shown() {
+        let scratch = Scratch::new();
+        let asked = |path: &Path| {
+            let input = Input::parse(find("write"), r#"{"path":"a","content":"new"}"#);
+            let mut card_call = call("write", &input);
+            card_call.location = Some(path);
+            let content = run_test(Duration::from_secs(5), super::asked_change(&card_call));
+            serde_json::from_slice::<Value>(&json::to_vec(&content, &json::Long::default()))
+                .unwrap()
+        };
+        let new = asked(&scratch.path("new"));
+        assert_eq!((&new[0]["oldText"], new.get(1)), (&Value::Null, None));
+        fs::write(scratch.path("binary"), [0xff]).unwrap();
+        let binary = asked(&scratch.path("binary"));
+        assert_eq!(binary[0]["oldText"], Value::Null);
+        assert_eq!(binary[1]["content"]["type"], "text", "{binary}");
+    }
+
+    /// Linux says that this file has no bytes, and it has millions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_more_than_the_limit_of_an_old_text_is_read_whatever_size_the_file_says() {
+        assert!(super::old_text(Path::new("/proc/kallsyms")).is_err());
+    }
+
+    /// As when a command puts a link in the place of the file between the check and the open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_text_is_of_no_private_file_though_the_path_leads_to_another_one() {
+        let scratch = Scratch::new();
+        let path = scratch.path("plain");
+        fs::write(&path, "plain").unwrap();
+        let private = Private::of_prompt(&[]);
+        let shown = |file: &Path| shown_text(fs::File::open(file).unwrap(), &path, &private);
+        assert_eq!(shown(&path), Ok("plain".to_owned()));
+        assert!(shown(Path::new("/proc/self/environ")).is_err());
+    }
+
+    #[test]
+    fn a_fence_is_longer_than_the_backticks_in_the_output() {
+        for (text, fenced) in [
+            ("# a", "```\n# a\n```"),
+            ("a `b`\n", "```\na `b`\n```"),
+            ("````md\n```\n````\n", "`````\n````md\n```\n````\n`````"),
+        ] {
+            assert_eq!(output_text(text, true), fenced);
+            assert_eq!(output_text(text, false), text);
+        }
     }
 
     #[test]
@@ -333,7 +541,7 @@ mod tests {
                 r#"{{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{}]}}"#,
                 blocks.join(",")
             );
-            let update = SessionUpdate::ToolCallUpdate(done("call_1", &output));
+            let update = SessionUpdate::ToolCallUpdate(done("call_1", &output, false));
             let written = json::to_vec(&update, &update.long());
             assert_eq!(String::from_utf8(written).unwrap(), expected);
         }

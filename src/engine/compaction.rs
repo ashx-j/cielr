@@ -294,6 +294,12 @@ pub fn estimate<B: Body>(record: &Record<B>) -> u64 {
     item.bytes() as u64 / 4 + images * IMAGE_TOKENS
 }
 
+/// `estimate` of all of `entries` after `seq`.
+pub fn estimate_after<B: Body>(entries: &[record::Entry<B>], seq: u64) -> u64 {
+    let after = entries.iter().filter(|entry| entry.seq > seq);
+    after.map(|entry| estimate(&entry.record)).sum()
+}
+
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
 /// `cut` on are kept.
 #[derive(Debug, Default)]
@@ -610,7 +616,7 @@ fn previous_summary(history: &History) -> io::Result<Option<PreviousSummary>> {
 }
 
 /// The summary and the kept messages in a history's summary item.
-fn summary_in(body: &RawValue) -> Option<(Option<String>, Option<String>)> {
+pub fn summary_in(body: &RawValue) -> Option<(Option<String>, Option<String>)> {
     let item: TextItem = serde_json::from_str(body.get()).ok()?;
     let mut texts = item.content?.into_iter().filter_map(|part| part.text);
     let text = texts.next()?;
@@ -818,6 +824,8 @@ mod tests {
                 "o".repeat(size)
             )),
             interrupted: false,
+            failed: None,
+            raw_output: None,
         })
     }
 

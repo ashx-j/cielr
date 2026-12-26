@@ -61,6 +61,7 @@ mod bodies;
 mod change;
 mod compact;
 mod images;
+mod replay;
 mod review;
 
 use std::borrow::Cow;
@@ -70,6 +71,7 @@ use std::convert::Infallible;
 use std::future::{pending, poll_fn};
 use std::io;
 use std::mem;
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
@@ -96,8 +98,8 @@ use super::log::{
 };
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
-    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
-    restore, with_wait,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, compaction, lands_in, new_id, of_route,
+    on_heap, restore, with_wait,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -107,7 +109,7 @@ use crate::limits::{
 };
 use crate::mcp;
 use crate::mcp::client::HttpClients;
-use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{self, Found, Offers, Servers, Toolbox};
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
@@ -1080,8 +1082,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.resumed.set(true);
     }
 
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
-        self.mcp.set_servers(servers);
+    fn set_mcp_servers(&self, servers: Servers) {
+        self.mcp.activate(servers);
         self.mcp.use_folders(mcp::user::Folders {
             home: self.shared.config.home.clone(),
             cwd: self.context.cwd.clone(),
@@ -1154,6 +1156,30 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().used
     }
 
+    async fn context_size(&self) -> u64 {
+        let (used, used_seq) = {
+            let state = self.state.borrow();
+            if state.turn.is_some() || state.used == 0 {
+                return state.used;
+            }
+            (state.used, state.used_seq)
+        };
+        self.with_log(move |log| {
+            if !log.is_current() {
+                return 0;
+            }
+            // A change of the settings may have read a longer log since `used`.
+            let history = &log.history;
+            let (used, used_seq) = match LastUsed::reported(history) {
+                Some(last) if last.at > used_seq => (last.used, last.used_seq),
+                None if LastUsed::end(history) > used_seq => return 0,
+                _ => (used, used_seq),
+            };
+            used + compaction::estimate_after(history.entries(), used_seq)
+        })
+        .await
+    }
+
     fn latest(&self) -> Latest {
         self.state.borrow().latest.clone()
     }
@@ -1215,6 +1241,12 @@ impl<C: Credentials> Thread for NativeThread<C> {
     async fn stop_commands(&self) -> Vec<Exit> {
         self.end_commands().await;
         self.context.commands.unshown()
+    }
+
+    const REPLAYS: bool = true;
+
+    async fn replay(&self, sink: &impl Sink) -> Result<u64, Failure> {
+        replay::run(self, sink).await
     }
 
     async fn close(&self) -> Result<(), Failure> {
@@ -2433,6 +2465,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
+            Callee::Mcp(found) if !found.connected => toolbox::not_connected(&call.name),
             _ => match self.permitted(&call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
@@ -2445,7 +2478,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                             logged = ran.1;
                             ran.0
                         }
-                        _ => self.run_mcp(&call, granted.grant.as_deref()).await,
+                        Callee::Mcp(found) => {
+                            (self.run_mcp(&call, *found, granted.grant.as_deref())).await
+                        }
+                        Callee::Unknown => unreachable!("such a call ended above"),
                     }
                 }
             },
@@ -2522,8 +2558,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 ControlFlow::Continue(call) => call,
             };
             let is_write = matches!(input, Input::Write(_));
-            let context = &self.thread.context;
-            let run = tools::run(input, granted.may_change(), &call_id, context, &self.cancel);
+            let show = |text: &str| {
+                self.emit(Event::ToolOutput {
+                    call_id: &call_id,
+                    text,
+                })
+            };
+            let show = self.sink.shows_output().then_some(&show as &dyn Fn(&str));
+            let (may, context) = (granted.may_change(), &self.thread.context);
+            let run = tools::run(input, may, &call_id, context, &self.cancel, show);
             let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
@@ -2547,12 +2590,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         (output, None)
     }
 
-    async fn run_mcp(&self, call: &Call, grant: Option<&str>) -> ToolOutput {
+    async fn run_mcp(&self, call: &Call, found: Found, grant: Option<&str>) -> ToolOutput {
         let request = toolbox::Call {
             call_id: &call.call_id,
             namespace: call.namespace.as_deref().unwrap_or_default(),
             name: &call.name,
             arguments: &call.input.json(),
+            found,
             grant,
         };
         let output_dir = &self.thread.context.output_dir;
@@ -2591,7 +2635,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let questions = std::slice::from_ref(question);
                 self.sink.ask(&call.call_id, questions).await
             };
-            (self.uninterrupted(self.thread.mcp.approve(namespace, ask)))
+            let for_good = self.sink.approves_for_good();
+            (self.uninterrupted(self.thread.mcp.approve(namespace, for_good, ask)))
                 .await
                 .unwrap_or_else(|| Err("Operation aborted".to_owned()))?;
         }
@@ -2724,6 +2769,7 @@ fn turn_end(turn_id: String, used: u64, used_seq: u64) -> Record {
         turn_id,
         used: Some(used),
         used_seq: Some(used_seq),
+        at: NonZeroU64::new(record::milliseconds(SystemTime::now())),
         claude: None,
     })
 }

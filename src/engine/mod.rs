@@ -57,14 +57,14 @@ use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
-use crate::mcp::toolbox::HttpServer;
+use crate::mcp::toolbox::Servers;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::{Asked, Header, HeldBlock, Subject};
 use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
+use crate::tools::{Content, Input, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -152,7 +152,7 @@ pub trait Thread {
     /// Replaces the MCP servers the thread's tools come from with those of an activation, and
     /// lets the next turn read the user's own (`mcp::user`). Sends nothing: the next turn lists
     /// their tools. The thread keeps every tool it was offered.
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>);
+    fn set_mcp_servers(&self, servers: Servers);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
     /// resume restores them. While a turn runs it logs only the mode, since the turn logs the
@@ -168,6 +168,11 @@ pub trait Thread {
     /// The tokens in the context window after the thread's last model request, read from the
     /// log after a resume. 0 before any.
     fn used(&self) -> u64;
+
+    /// `used` for a client that opens the thread, with an estimate of what the log has after it, as
+    /// after a crash. 0 when it is unknown, also when another process has gone on with the thread:
+    /// it does not read the log.
+    async fn context_size(&self) -> u64;
 
     /// The latest instruction block of each tag name the thread holds, for the repeat check
     /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.
@@ -207,6 +212,17 @@ pub trait Thread {
     /// reported yet, for `session/close`, which reports them outside any turn. `close` stops the
     /// commands too.
     async fn stop_commands(&self) -> Vec<Exit>;
+
+    /// Whether `replay` works.
+    const REPLAYS: bool = false;
+
+    /// Reports the whole thread to `sink` (`session/load`), as the events its turns did, and the
+    /// user's messages as `Event::UserMessage`. No turn may run meanwhile. A tool call has no
+    /// `ToolRunning`, and an `edit` shows its replacements and not the whole file. Returns the
+    /// `context_size` the log tells, or 0.
+    async fn replay(&self, _sink: &impl Sink) -> Result<u64, Failure> {
+        Err(Failure::internal("This route has no text of its threads."))
+    }
 
     /// Ends the session (`session/close`): stops its background commands, syncs its log and
     /// releases its lock. The thread is not used afterwards.
@@ -400,6 +416,22 @@ pub trait Sink {
         None
     }
 
+    /// Whether a user can see what `ask` asks.
+    fn shows_questions(&self) -> bool {
+        false
+    }
+
+    /// Whether it wants `Event::ToolOutput`.
+    fn shows_output(&self) -> bool {
+        false
+    }
+
+    /// Whether the user may approve a project's MCP server for longer than the session. That approval
+    /// also counts in the other clients of this computer.
+    fn approves_for_good(&self) -> bool {
+        true
+    }
+
     /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
     /// below it.
     fn window(&self) -> u64 {
@@ -464,6 +496,23 @@ pub enum Event<'a> {
     TurnStarted {
         turn_id: &'a str,
     },
+    /// Only from `Thread::replay`, since the client knows what it sent: the parts of a message as the
+    /// model read them, and what the user asked for in it.
+    UserMessage {
+        /// `None` is an image, which comes after it as a `UserImage`.
+        parts: &'a [Option<&'a str>],
+        asked: Option<&'a Asked>,
+        /// An older cielR wrote it, which did not note what the user asked for.
+        old: bool,
+    },
+    /// The next image of the last `UserMessage`.
+    UserImage(&'a Content),
+    /// Only from `Thread::replay`: the output of a call in a log of an older cielR, which does not
+    /// say how the call ended.
+    ToolResult {
+        call_id: &'a str,
+        output: &'a ToolOutput,
+    },
     Text(&'a str),
     /// The connection broke in the middle of a text, and the model is asked again. The last
     /// `bytes` of the text so far are not part of the answer.
@@ -488,6 +537,12 @@ pub enum Event<'a> {
     /// The call started running (ACP `in_progress`).
     ToolRunning {
         call_id: &'a str,
+    },
+    /// The end of what a running `bash` call printed so far, only to a sink that `shows_output`. It
+    /// replaces the one before.
+    ToolOutput {
+        call_id: &'a str,
+        text: &'a str,
     },
     /// The call ended. `output.is_error` makes it `failed`.
     ToolDone {

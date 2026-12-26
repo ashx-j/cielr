@@ -84,6 +84,23 @@ impl Client {
         }
     }
 
+    /// Whether the client has read every line sent so far.
+    pub fn is_up_to_date(&self) -> bool {
+        self.unread_bytes.load(Ordering::SeqCst) == 0
+    }
+
+    /// Completes once at most `UNREAD_MAX_BYTES` are unread.
+    pub async fn few(&self) {
+        loop {
+            // Hears of every line read from here on.
+            let fewer = self.fewer.notified();
+            if self.unread_bytes.load(Ordering::SeqCst) <= UNREAD_MAX_BYTES {
+                return;
+            }
+            fewer.await;
+        }
+    }
+
     /// Before a call that changes a file, waits until at most `UNREAD_MAX_BYTES` are unread, since
     /// the call's own line holds the text of the whole file. The wait ends on `cancel` and after
     /// `UNREAD_WAIT`. After one that ran out there is no other until the client reads a line.
@@ -98,18 +115,8 @@ impl Client {
         if has_few() || stood_at == self.read_lines.load(Ordering::SeqCst) {
             return;
         }
-        let few = async {
-            loop {
-                // Hears of every line read from here on.
-                let fewer = self.fewer.notified();
-                if has_few() {
-                    return;
-                }
-                fewer.await;
-            }
-        };
         tokio::select! {
-            () = few => {}
+            () = self.few() => {}
             () = cancel.cancelled() => {}
             () = tokio::time::sleep(UNREAD_WAIT) => {
                 let read = self.read_lines.load(Ordering::SeqCst);

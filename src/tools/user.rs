@@ -12,8 +12,10 @@ use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
 use crate::session::record::Asked;
 
-/// What the model reads after a form the user declined, cancelled or never saw.
-pub const NOT_ANSWERED: &str = "The user did not answer.";
+/// What the model reads after a form the user declined or cancelled.
+const NOT_ANSWERED: &str = "The user did not answer.";
+
+const NOT_ASKED: &str = "The user did not see the questions, because they cannot be shown here. Ask in your answer instead, and end it there.";
 
 const TODOS_UPDATED: &str = "Todo list updated.";
 
@@ -56,7 +58,26 @@ pub struct Reply {
     /// The client said that someone else did, such as another agent.
     pub by_other: bool,
     /// One per question, or several where it takes several, and none for one left blank.
-    pub answers: Vec<Vec<String>>,
+    pub answers: Vec<Vec<Given>>,
+}
+
+/// One answer, by what the form says about where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Given {
+    /// The value of an option of the question.
+    Chosen(String),
+    /// Text of the user's own, also when it reads like the value of an option.
+    Typed(String),
+    /// The value of an option from a field that takes typed text too, so it may be either.
+    ChosenOrTyped(String),
+}
+
+impl Given {
+    pub fn text(&self) -> &str {
+        match self {
+            Given::Chosen(text) | Given::Typed(text) | Given::ChosenOrTyped(text) => text,
+        }
+    }
 }
 
 /// One option of a question: what the user sees, and what the answer holds.
@@ -113,6 +134,9 @@ pub async fn run(
         match input {
             Input::AskUser(AskArgs { questions }) => {
                 check(questions)?;
+                if !sink.shows_questions() {
+                    return Err(NOT_ASKED.into());
+                }
                 let reply = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
@@ -181,7 +205,7 @@ fn check(questions: &[Question]) -> Result<(), String> {
 
 /// The model's result: one `<header>: <answer>` line per question, or [`NOT_ANSWERED`] when
 /// the form got no answers.
-fn answer_text(questions: &[Question], answers: Option<&[Vec<String>]>) -> String {
+fn answer_text(questions: &[Question], answers: Option<&[Vec<Given>]>) -> String {
     let Some(answers) = answers else {
         return NOT_ANSWERED.to_owned();
     };
@@ -190,7 +214,10 @@ fn answer_text(questions: &[Question], answers: Option<&[Vec<String>]>) -> Strin
         .enumerate()
         .map(|(index, question)| {
             let answer = match answers.get(index) {
-                Some(values) if !values.is_empty() => values.join(", "),
+                Some(given) if !given.is_empty() => {
+                    let texts: Vec<&str> = given.iter().map(Given::text).collect();
+                    texts.join(", ")
+                }
                 _ => "(no answer)".to_owned(),
             };
             format!("{}: {answer}", question.header)

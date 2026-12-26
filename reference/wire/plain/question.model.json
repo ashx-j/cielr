@@ -1,0 +1,95 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "ask_user",
+          "arguments": {
+            "questions": [
+              {
+                "question": "Which test framework should I use?",
+                "header": "Framework",
+                "options": [
+                  {
+                    "label": "Vitest",
+                    "value": "vitest"
+                  },
+                  {
+                    "label": "Jest",
+                    "value": "jest"
+                  }
+                ],
+                "multiSelect": false,
+                "allowOther": true
+              },
+              {
+                "question": "Which packages should get tests?",
+                "header": "Packages",
+                "options": [
+                  {
+                    "label": "Server",
+                    "value": "server"
+                  },
+                  {
+                    "label": "Web",
+                    "value": "web"
+                  }
+                ],
+                "multiSelect": true,
+                "allowOther": true
+              },
+              {
+                "question": "Where should they run?",
+                "header": "CI",
+                "options": [
+                  {
+                    "label": "GitHub",
+                    "value": "github"
+                  },
+                  {
+                    "label": "GitLab",
+                    "value": "gitlab"
+                  }
+                ],
+                "multiSelect": false,
+                "allowOther": false
+              },
+              {
+                "question": "Anything else I should know?",
+                "header": "Notes",
+                "options": [],
+                "multiSelect": false,
+                "allowOther": true
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        200,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I'll set them up."
+      ],
+      "usage": [
+        9830,
+        9800,
+        30,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Framework: node:test\\nPackages: server, cli\\nCI: github"
+      ]
+    }
+  ]
+}
