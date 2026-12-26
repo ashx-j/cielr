@@ -96,9 +96,20 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
 
-    /// Runs `run`, a call that `is_write` or not. The log says beforehand that a file will hold
-    /// changes no review saw, and afterwards that an approved `write` replaced them.
+    /// Runs `run`, a call with `input`. The log says beforehand that a file will hold changes no
+    /// review saw, and afterwards that an approved `write` replaced them.
     async fn run_changing(
+        &self,
+        input: &Input,
+        granted: Granted,
+        run: impl Future<Output = ToolOutput>,
+    ) -> ToolOutput {
+        let is_write = matches!(input, Input::Write(_));
+        self.run_change(is_write, granted, run).await
+    }
+
+    /// The same without the input, which `run` may own.
+    async fn run_change(
         &self,
         is_write: bool,
         granted: Granted,

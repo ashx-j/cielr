@@ -65,8 +65,8 @@ impl Header {
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
 ///
 /// `B` is what stands for a request item: its JSON, or its `LogItem` in a native thread's `History`.
-/// A long thread has thousands of records, each as large as the largest kind, so the large ones that
-/// are rare are in boxes.
+/// A long thread has thousands of records, each as large as the largest kind, so `Acted`, which is
+/// rare, is in a box.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Record<B = Box<RawValue>> {
@@ -92,7 +92,7 @@ pub enum Record<B = Box<RawValue>> {
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
     /// the answers to an `ask_user` call, written when they come.
-    Asked(Box<Asked>),
+    Asked(Asked),
     /// The user rejected a call, or allowed that call later.
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
@@ -195,7 +195,7 @@ pub struct TurnEnd {
     pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude: Option<Box<ClaudeTurn>>,
+    pub claude: Option<ClaudeTurn>,
 }
 
 /// Where a turn ended inside Claude Code: what a Claude-route resume or fork needs.
@@ -702,7 +702,7 @@ impl Body for LogItem {
     }
 }
 
-const _: () = assert!(size_of::<Entry<LogItem>>() <= 88);
+const _: () = assert!(size_of::<Entry<LogItem>>() <= 128);
 
 /// Lines just written to the log, to find the places of their items in the order they have them.
 pub struct NewLines<'l> {

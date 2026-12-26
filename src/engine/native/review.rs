@@ -302,7 +302,7 @@ impl ReviewContext {
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
         let entries = history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some((asked.order, &**asked)),
+            Record::Asked(asked) => Some((asked.order, asked)),
             _ => None,
         });
         let queued = (queue.iter()).map(|asked| (order_base + asked.order, asked));

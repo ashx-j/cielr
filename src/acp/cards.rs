@@ -112,7 +112,7 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> 
                         text: text.as_str().into(),
                     },
                     Content::Image { mime_type, data } => ResultBlock::Image {
-                        data: ImageBytes(Cow::Borrowed(data)),
+                        data: ImageBytes(Cow::Borrowed(data.bytes())),
                         mime_type: Cow::Borrowed(mime_type),
                     },
                 },
@@ -320,7 +320,7 @@ mod tests {
                         let data = BASE64.encode(&text);
                         output.content.push(Content::Image {
                             mime_type: "image/png",
-                            data: Arc::new(text.into()),
+                            data: Arc::new(text.into_bytes().into()),
                         });
                         format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#)
                     }

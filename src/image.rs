@@ -1,9 +1,11 @@
 //! Images on their way to a provider: base64 in both directions, and the pieces of an image file.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::Simd;
@@ -38,6 +40,49 @@ pub fn decode(text: String) -> Option<Vec<u8>> {
     bytes.truncate(written);
     bytes.shrink_to_fit();
     Some(bytes)
+}
+
+/// The bytes of an image, which read as their base64 where a text is asked for. That is made at its
+/// first use, so it costs nothing where only the bytes are used.
+#[derive(Clone, Default)]
+pub struct Image {
+    bytes: Vec<u8>,
+    text: OnceLock<String>,
+}
+
+impl Image {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl From<Vec<u8>> for Image {
+    fn from(bytes: Vec<u8>) -> Image {
+        Image {
+            bytes,
+            text: OnceLock::new(),
+        }
+    }
+}
+
+impl Deref for Image {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.text.get_or_init(|| BASE64.encode(&self.bytes))
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Image) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Image({} bytes)", self.bytes.len())
+    }
 }
 
 /// The length of the base64 of `len` bytes.

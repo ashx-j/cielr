@@ -1867,7 +1867,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         pending.extend(asked.map(|asked| Pending {
-            record: Record::Asked(Box::new(asked)),
+            record: Record::Asked(asked),
             prompt: None,
             dropped: Vec::new(),
         }));
@@ -2458,7 +2458,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let _order = order;
             let store = lock(&log).writer()?.images().clone();
             let images = images.iter();
-            store.store(images.map(|(data, mime)| (data.as_slice(), extension(mime))))
+            store.store(images.map(|(data, mime)| (data.bytes(), extension(mime))))
         };
         blocking(move || Ok(store())).await?.map_err(log_failure)
     }
@@ -2485,8 +2485,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             let is_write = matches!(input, Input::Write(_));
             let context = &self.thread.context;
-            let run = tools::run(input, granted.may_change(), &call_id, context, &self.cancel);
-            let output = self.run_changing(is_write, granted, run).await;
+            let may = granted.may_change();
+            let run = tools::run_within(input, may, &call_id, context, &self.cancel);
+            let output = self.run_change(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
             }
@@ -2497,9 +2498,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
-            && let Err(failure) = self
-                .append(vec![Record::Asked(Box::new(asked))], false)
-                .await
+            && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
         {
             output = error_output(failure.message);
         }

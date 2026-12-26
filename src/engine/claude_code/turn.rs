@@ -55,7 +55,8 @@ use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_re
 use crate::engine::changed::{Changes, Granted, Writes};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
-    AFTER_PLAN, Event, Failure, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
+    AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in,
+    new_id,
 };
 use crate::identity::NAME;
 use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
@@ -70,8 +71,8 @@ use crate::session::record::{
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
-    self, Background, CancelSignal, Content, Input, Lane, MOVED, MayChange, Tool, ToolContext,
-    ToolId, ToolOutput, failure, user,
+    self, Background, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput,
+    failure, user,
 };
 
 /// The result of a call whose permission request the user cancelled.
@@ -650,11 +651,9 @@ impl<S: Sink> Turn<'_, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: None,
-                claude: point.filter(|_| state.in_step).map(|point| {
-                    Box::new(ClaudeTurn {
-                        resume_at: point.line.clone(),
-                        claude_session_id: point.session.clone(),
-                    })
+                claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
+                    resume_at: point.line.clone(),
+                    claude_session_id: point.session.clone(),
                 }),
             }
         };
@@ -745,7 +744,7 @@ impl<S: Sink> Turn<'_, S> {
             opening: None,
             ..asked
         });
-        records.extend(asked.map(Box::new).map(Record::Asked));
+        records.extend(asked.map(Record::Asked));
         let uuid = new_id();
         let before = before.map(|before| before.text);
         process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
@@ -1536,17 +1535,15 @@ impl<S: Sink> Turn<'_, S> {
                 if tool.id == ToolId::ProposePlan && !output.is_error {
                     self.proposed.set(true);
                 }
-                let asked = asked.map(Box::new).map(Record::Asked).into_iter().collect();
+                let asked = asked.map(Record::Asked).into_iter().collect();
                 match self.append(asked, false).await {
                     Ok(()) => output,
                     Err(broken) => failure(broken.message),
                 }
             } else {
                 let context = &self.thread.context;
-                let input = call.input.clone();
-                let run = tools::run(input, MayChange::Anything, call.call_id, context, cancel);
-                let is_write = matches!(call.input, Input::Write(_));
-                self.run_changing(is_write, granted, run).await
+                let run = tools::run(call.input.clone(), call.call_id, context, cancel);
+                self.run_changing(call.input, granted, run).await
             }
         };
         let lane = match callee {

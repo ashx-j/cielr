@@ -64,7 +64,7 @@ use crate::session;
 use crate::session::record::{Asked, Header, HeldBlock, Subject};
 use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
+use crate::tools::{Input, MOVED, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
