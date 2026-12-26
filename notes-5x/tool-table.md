@@ -44,7 +44,7 @@ The folders: cielR's own repository (280 files), rust-lang/rust 1.90.0 (55,075 f
 
 ## Where the time goes, on main
 
-Milliseconds of the traced plays, 1 warm call in `node`, the folder on the AMD runner:
+Milliseconds of the traced plays, 1 warm call in `node`. An AMD runner played all but `grep` and `find`, which an Intel one played:
 
 | Tool | parse | dispatch | wake | paths | work | command | log | sync | lines | request | cpu wait | All |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -55,7 +55,6 @@ Milliseconds of the traced plays, 1 warm call in `node`, the folder on the AMD r
 | write | 0.01 | 0.16 | 0.14 | 0.43 | 0.09 | 0.00 | 0.14 | 0.34 | 0.03 | 0.18 | 0.00 | 1.54 |
 | edit | 0.00 | 0.17 | 0.13 | 0.49 | 0.27 | 0.00 | 0.09 | 0.27 | 0.04 | 0.11 | 0.00 | 1.55 |
 | bash | 0.04 | 0.12 | 0.12 | 0.00 | 0.66 | 1.59 | 0.07 | 0.28 | 0.02 | 0.09 | 0.00 | 2.96 |
-
 
 - `grep` and `find` in a large folder: over 99% is the walk itself, on 1 of 4 CPUs. In `rust`, a `grep` opens 59,248 files and calls `fcntl`, `read` (about twice) and `close` on each. 4 greps in 1 answer each walk the whole folder again.
 - `read`: the file itself takes 0.05 ms of about 0.8 to 1.2 traced. The rest is path checks (0.12 to 0.23), the next request (0.14 to 0.18), handing work to the pool (0.10), the log (0.1) and waiting for woken threads.
