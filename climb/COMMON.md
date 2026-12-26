@@ -99,6 +99,10 @@ release's, also not by a little.
 - An idea about `ls`, `find` or `grep` shows in the scene `search`, a project with a `.git`, GitHub's `.gitignore` for Node, nested ones and
   a `~/.gitconfig`. The others search a plain folder, where none of that costs anything. `python3 climb/samesearch.py <old> <new> <folder>...`
   then compares what both binaries answer to random searches in real folders.
+- An idea about tool calls: `bash /tmp/run-<attempt>.sh tools <attempt> "main=<CI run>:<commit> new=<CI run>:<commit>" [read,edit]` plays
+  1 and 4 calls of each tool in 3 real folders, warm and cold. It prints time, CPU, system calls, switches and faults of a call, and which
+  step takes the time. `climb/folders.sh <where>` makes the folders, for other scripts too. The steps come from slower traced plays, so
+  take only their shares. Runners differ in their disks and in how fast they wake a thread, so compare binaries within 1 table.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--real] [--far] [--pace] [--seed n]` also runs on a laptop, once.
   `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
   needs a build with symbols and frame pointers and never goes into a pull request.

@@ -1,0 +1,64 @@
+name: climb tools
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Build each commit with symbols and frame pointers
+        run: |
+          set -- @BINARIES@; mkdir -p ~/traced; git worktree add -q ../src "${1##*:}"; cd ../src
+          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' .github/workflows/ci.yml)"
+          curl -fsSL --retry 5 -o ~/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $HOME/zig.tar.xz" | sha256sum -c
+          mkdir -p ~/.local/zig && tar -xf ~/zig.tar.xz -C ~/.local/zig --strip-components 1; export ZIG=$HOME/.local/zig/zig
+          rustup toolchain install
+          for b in "$@"; do
+            git checkout -q "${b##*:}"
+            CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target x86_64-unknown-linux-musl --config 'target.x86_64-unknown-linux-musl.rustflags=["-C","link-arg=--target=x86_64-unknown-linux-musl","-C","link-self-contained=no","-C","force-frame-pointers=yes"]'
+            cp target/x86_64-unknown-linux-musl/release/cielr ~/traced/"${b%%=*}"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: traced, path: ~/traced, retention-days: 7 }
+  play:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy: { fail-fast: false, matrix: { folder: [cielr, rust, node] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          for b in @BINARIES@; do shipped+=" ${b%:*}"; labels+=" ${b%%=*}"; done
+          bash climb/ci/fetch.sh "$shipped"; gh run download ${{ github.run_id }} -R ashx-j/cielr -n traced -D traced; chmod +x traced/*; mkdir out
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-tools-$(uname -r)" >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          f=${{ matrix.folder }}; { bash climb/folders.sh ~/folders $f; df -T ~/folders; uname -r; grep -m1 'model name' /proc/cpuinfo; } | tee out/about-$f.txt
+          cd climb; rustc -O --edition 2024 -o wakes wakes.rs; { ./wakes; echo "On 1 CPU:"; taskset -c 1 ./wakes; } > ../out/wakes-$f.txt
+          tools="@ONE@"; tools=${tools:-read,ls,write,edit,bash,find,grep}
+          all() { for l in $labels; do printf "$l=../$1/$l,"; done | sed 's/,$//'; }
+          play() { sudo -E python3 -B tool-table.py play "$(all $1)" ~/folders/$f "$2" --tools "$3" "${@:4}"; }
+          slow=$(tr , '\n' <<<"$tools" | grep -E 'find|grep' | paste -sd,) fast=$(tr , '\n' <<<"$tools" | grep -vE 'find|grep' | paste -sd,)
+          r=5; [ $f = cielr ] || r=1  # A search of a large folder leaves millions of events.
+          sudo mkdir /tmp/tr
+          [ -z "$fast" ] || { play bin ../out/$f.jsonl "$fast" --rounds 60 --cold 20; play traced /tmp/tr/t-$f.jsonl "$fast" --rounds 20 --cold 5 --trace /tmp/tr; }
+          [ -z "$slow" ] || { play bin ../out/$f.jsonl "$slow" --rounds 8 --cold 3; play traced /tmp/tr/t-$f.jsonl "$slow" --rounds $r --cold 1 --trace /tmp/tr; }
+          sudo chown -R "$USER" /tmp/tr; python3 -B tool-table.py steps /tmp/tr/t-$f.jsonl; cp /tmp/tr/t-$f.jsonl ../out/
+          python3 -B tool-table.py table ../out/$f.jsonl ../out/t-$f.jsonl > ../out/table-$f.md
+          python3 -B tool-table.py waits ../out/t-$f.jsonl > ../out/waits-$f.md
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "out-${{ matrix.folder }}", path: out, retention-days: 7 }
+  done:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"

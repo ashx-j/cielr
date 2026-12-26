@@ -9,6 +9,7 @@
 #   run.sh judge <name> <full commit id>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #   run.sh told <name> "main=51241728392 new=<run id>" [calls per tool and runner] [modes]
+#   run.sh tools <name> "main=<run id>:<full commit id> new=<run id>:<full commit id>" [read,ls,write,edit,bash,find,grep]
 #   run.sh win <name> "main=51241728392 new=<run id>" [rounds] [parts]
 #   run.sh win <name> "main=51241728392 new=<run id>" tools|files|differ [seeds per runner][:<cases>]
 #
@@ -37,6 +38,9 @@
 # `win` measures cielr.exe on 2 Windows runners: climb/win/winlab.py `rounds` (10) times, or some of its parts, such as start,turn,long,stream,fleet.
 #   `direct10` in place of `10` plays without a proxy.
 #   `tools` and `files` play climb/win/winplay.py there, `differ` those cases of differ.py that Windows can play, with climb/win/windiffer.py.
+# `tools` measures 1 and 4 calls of each tool in 3 real folders, warm and cold, and splits the time of a call into steps (tool-table.py).
+#   It builds every commit once more with symbols, 5 minutes each, and then plays about 25 minutes.
+#   `waits-<folder>.md` in the raw results names each wait for a woken thread, `wakes-<folder>.txt` what a trip to the pool costs there.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
@@ -66,5 +70,6 @@ out=$(mktemp -d); ask gh run download "$id" -R $repo -D "$out"
 # Its recorded sessions are up to 1 GB, and stay with the run on GitHub.
 [ "$mode" != differ ] || { cat "$out"/*/differ*.txt; rm -rf "$out"; echo "recorded sessions: gh run download $id -R $repo"; exit; }
 echo "raw results: $out"
+[ "$mode" != tools ] || { cat "$out"/*/{about,wakes,table}-*.*; exit; }
 [ "$mode" != checked ] || { cat "$out"/{tests/tests,differ/differ,limits/limits}.txt 2>/dev/null || true; exit; }
 cat "$out"/result/{result,judge}.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
