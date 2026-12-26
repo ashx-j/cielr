@@ -45,6 +45,14 @@ impl Args {
         let new_text = apply(text, &self.edits, &self.path)?;
         Ok(format!("{bom}{new_text}"))
     }
+
+    /// The old and the new text of all its replacements, to show them as one change without the file.
+    pub fn joined(&self) -> (String, String) {
+        let edits = self.edits.iter();
+        let (old, new): (Vec<_>, Vec<_>) =
+            edits.map(|edit| (&*edit.old_text, &*edit.new_text)).unzip();
+        (old.join("\n...\n"), new.join("\n...\n"))
+    }
 }
 
 fn split_bom(raw: &str) -> (&str, &str) {

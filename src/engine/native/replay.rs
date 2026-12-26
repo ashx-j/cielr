@@ -518,16 +518,17 @@ fn diffs(input: &Input, cwd: &Path) -> Vec<FileDiff> {
     let Some(path) = input.location(cwd) else {
         return Vec::new();
     };
-    let diff = |old_text, new_text: &str| FileDiff {
-        path: path.clone(),
+    let diff = |old_text, new_text| FileDiff {
+        path,
         old_text,
-        new_text: new_text.to_owned(),
+        new_text,
     };
     match input {
-        Input::Write(args) => vec![diff(None, &args.content)],
-        Input::Edit(args) => (args.edits.iter())
-            .map(|edit| diff(Some(edit.old_text.clone()), &edit.new_text))
-            .collect(),
+        Input::Write(args) => vec![diff(None, args.content.clone())],
+        Input::Edit(args) => {
+            let (old, new) = args.joined();
+            vec![diff(Some(old), new)]
+        }
         _ => Vec::new(),
     }
 }

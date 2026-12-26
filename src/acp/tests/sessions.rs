@@ -243,10 +243,8 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
             .find(|line| line["content"][0]["newText"] == "1\n2\n")
             .expect("the edit shows its change");
         let path = edited["content"][0]["path"].clone();
-        edited["content"] = json!([
-            {"type": "diff", "path": path, "oldText": "one", "newText": "1"},
-            {"type": "diff", "path": path, "oldText": "two", "newText": "2"},
-        ]);
+        edited["content"] = json!([{"type": "diff", "path": path,
+            "oldText": "one\n...\ntwo", "newText": "1\n...\n2"}]);
 
         let mut acp = Acp::start(&scratch, &server).await;
         (acp.client, acp.compactions) = ("zed", true);

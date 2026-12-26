@@ -70,24 +70,22 @@ pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallConten
     };
     match call.input {
         Input::Edit(args) => {
-            let old = present_text(path).await.ok().flatten();
-            if let Some(old) = old
-                && let Ok(new) = args.applied(&old)
-            {
-                return vec![ToolCallContent::Diff {
-                    path: path.to_string_lossy(),
-                    old_text: Some(LongText(old.into())),
-                    new_text: LongText(new.into()),
-                }];
-            }
-            let joined = |texts: Vec<&str>| LongText(texts.join("\n...\n").into());
-            let edits = args.edits.iter();
-            let (old, new) = edits.map(|edit| (&*edit.old_text, &*edit.new_text)).unzip();
-            vec![ToolCallContent::Diff {
+            let present = present_text(path).await;
+            let unshown = present.is_err();
+            let whole = present.ok().flatten().and_then(|old| {
+                let new = args.applied(&old).ok()?;
+                Some((old, new))
+            });
+            let (old, new) = whole.unwrap_or_else(|| args.joined());
+            let mut content = vec![ToolCallContent::Diff {
                 path: path.to_string_lossy(),
-                old_text: Some(joined(old)),
-                new_text: joined(new),
-            }]
+                old_text: Some(LongText(old.into())),
+                new_text: LongText(new.into()),
+            }];
+            if unshown {
+                content.push(note("This changes a file whose present text is not shown."));
+            }
+            content
         }
         Input::Write(args) => {
             let (old_text, unshown) = match present_text(path).await {
@@ -100,15 +98,19 @@ pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallConten
                 new_text: args.content.as_str().into(),
             }];
             if unshown {
-                content.push(ToolCallContent::Content {
-                    content: ResultBlock::Text {
-                        text: "This replaces a file whose present text is not shown.".into(),
-                    },
-                });
+                content.push(note(
+                    "This replaces a file whose present text is not shown.",
+                ));
             }
             content
         }
         _ => Vec::new(),
+    }
+}
+
+fn note(text: &str) -> ToolCallContent<'_> {
+    ToolCallContent::Content {
+        content: ResultBlock::Text { text: text.into() },
     }
 }
 
