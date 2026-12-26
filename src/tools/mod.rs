@@ -253,7 +253,10 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
 /// A path under `root` as the search tools print it: relative, with `/` between parts.
 fn relative(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
-    relative.to_string_lossy().replace('\\', "/")
+    match relative.to_str() {
+        Some(text) => text.replace('\\', "/"),
+        None => relative.to_string_lossy().replace('\\', "/"),
+    }
 }
 
 /// A glob with `/` between folders. On Windows a model also writes `\`, which elsewhere escapes

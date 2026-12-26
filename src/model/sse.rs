@@ -106,7 +106,7 @@ impl SseDecoder {
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
-                    Data::Line(from, to) => String::from_utf8_lossy(&self.buf[*from..*to]),
+                    Data::Line(from, to) => to_text(&self.buf[*from..*to]),
                     Data::Joined(text) => Cow::Borrowed(text.as_str()),
                     Data::None => unreachable!("checked above"),
                 });
@@ -126,14 +126,14 @@ impl SseDecoder {
             self.data = match std::mem::take(&mut self.data) {
                 Data::None => Data::Line(value_start, line_end),
                 Data::Line(from, to) => {
-                    let mut text = String::from_utf8_lossy(&self.buf[from..to]).into_owned();
+                    let mut text = to_text(&self.buf[from..to]).into_owned();
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&to_text(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
                 Data::Joined(mut text) => {
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&to_text(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
             };
@@ -141,9 +141,51 @@ impl SseDecoder {
     }
 }
 
+/// `String::from_utf8_lossy`, which looks at each byte alone. `from_utf8` takes 16 of ASCII at once.
+fn to_text(bytes: &[u8]) -> Cow<'_, str> {
+    str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_text_gives_what_from_utf8_lossy_gives() {
+        let mut state = 1u64;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        // Whole characters, their first bytes alone, and bytes that no text has.
+        let parts: [&[u8]; 9] = [
+            b"a",
+            b"data: {}",
+            "é".as_bytes(),
+            "日".as_bytes(),
+            "😀".as_bytes(),
+            b"\xe6\x97",
+            b"\xf0\x9f\x98",
+            b"\x80",
+            b"\xff",
+        ];
+        for round in 0..100_000 {
+            // Every second text is valid.
+            let kinds = if round % 2 == 0 { 5 } else { parts.len() };
+            let bytes: Vec<u8> = (0..random(40))
+                .flat_map(|_| parts[random(kinds)].to_vec())
+                .collect();
+            let text = to_text(&bytes);
+            assert_eq!(text, String::from_utf8_lossy(&bytes));
+            assert_eq!(
+                matches!(text, Cow::Borrowed(_)),
+                str::from_utf8(&bytes).is_ok()
+            );
+
+            let bytes: Vec<u8> = (0..random(12)).map(|_| random(256) as u8).collect();
+            assert_eq!(to_text(&bytes), String::from_utf8_lossy(&bytes));
+        }
+    }
 
     fn drain(decoder: &mut SseDecoder, out: &mut Vec<String>) {
         while let Some(data) = decoder.next_event() {
