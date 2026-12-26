@@ -19,6 +19,8 @@ winlab.certs = lab.certs = lambda: None; lab.CERTS = winlab.CERTS = ROOT / "cert
 TOOLS = "read", "ls", "grep", "find", "write", "edit", "bash"
 RUNNING = []
 
+FAR = float(os.environ.get("PC_FAR", "0")) / 1e3  # How long the server waits with its certificate, as one far away does.
+
 def scanner():
     """Cycles that Windows' virus scanner has used."""
     size = 1 << 21; buffer, need = ctypes.create_string_buffer(size), w.ULONG()
@@ -38,7 +40,7 @@ class Model(winlab.Model):
         class Seen:
             """Notes when a client connected, when its first bytes came, and when it had checked the certificate."""
             def wrap_socket(_, c, server_side):
-                at = {"connected": time.perf_counter()}; c.recv(1, socket.MSG_PEEK); at["hello"] = time.perf_counter(); model.shakes.append(at); done = inner.wrap_socket(c, server_side=True); at["checked"] = time.perf_counter(); return done
+                at = {"connected": time.perf_counter()}; c.recv(1, socket.MSG_PEEK); at["hello"] = time.perf_counter(); time.sleep(FAR); model.shakes.append(at); done = inner.wrap_socket(c, server_side=True); at["checked"] = time.perf_counter(); return done
         self.ctx = Seen()
         self.sock6 = socket.create_server(("::1", self.port), family=socket.AF_INET6); threading.Thread(target=self.accept6, daemon=True).start()
     def accept6(self):
