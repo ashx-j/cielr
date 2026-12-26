@@ -1,12 +1,17 @@
 //! The shell `bash` runs its commands in. On Windows that is Git Bash, and never the `bash.exe`
 //! Windows itself puts on `PATH`, which starts WSL: a Linux with other paths and other programs.
 
+#[cfg(windows)]
+mod launcher;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 #[cfg(windows)]
 use crate::identity::BASH_PATH_ENV;
+#[cfg(windows)]
+pub use launcher::check_when_idle;
 
 /// Turns on Python's UTF-8 mode, the default from Python 3.15 on. Without it Python reads and
 /// writes in the Windows code page, and fails on a character that page lacks.
@@ -52,7 +57,11 @@ pub async fn command(text: &str, output_path: &Path) -> Result<(Command, Command
     tokio::fs::write(&file.0, text).await.map_err(fail)?;
     let name = file.0.to_string_lossy();
     let name = name.replace('\\', "/").replace('\'', r"'\''");
-    let mut command = Command::new(bash);
+    let named = std::env::var_os(BASH_PATH_ENV).is_some_and(|set| !set.is_empty());
+    let mut command = match named {
+        true => Command::new(bash),
+        false => launcher::command(bash).await,
+    };
     command
         .arg("-c")
         .arg(format!("mapfile -d '' <'{name}' && eval \"$MAPFILE\""));
@@ -151,7 +160,7 @@ fn git_bash_on(mut folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
 }
 
 /// `bin\bash.exe` of the Git for Windows in `root`. It puts Git's own programs on `PATH`, which
-/// `usr\bin\bash.exe` does not. The DLL tells it from a folder with another `bash.exe`.
+/// `usr\bin\bash.exe` does not (`launcher`). The DLL tells it from a folder with another `bash.exe`.
 #[cfg(any(windows, test))]
 fn git_bash(root: &Path) -> Option<PathBuf> {
     let bash = root.join("bin").join("bash.exe");

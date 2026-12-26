@@ -612,6 +612,8 @@ impl<T: Thread + 'static> Session<T> {
             }
         };
         self.finish(&view, ended);
+        #[cfg(windows)]
+        crate::tools::check_when_idle();
     }
 
     /// Sends the marker of `view`'s turn when none was sent and the turn was seen or is a wake

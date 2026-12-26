@@ -194,6 +194,15 @@ pub const FIND_DEFAULT_RESULTS: usize = 1000;
 /// Default `limit` of the `ls` tool, in entries.
 pub const LS_DEFAULT_ENTRIES: usize = 500;
 
+/// How long 1 of the 6 starts may take with which cielR compares Git's launcher and its own way to
+/// start bash.
+#[cfg(windows)]
+pub const LAUNCHER_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Comparisons without a result, after which cielR leaves a launcher alone.
+#[cfg(windows)]
+pub const LAUNCHER_CHECK_TRIES: u32 = 3;
+
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
