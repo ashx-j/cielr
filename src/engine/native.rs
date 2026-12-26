@@ -366,6 +366,15 @@ impl<C: Credentials> Engine for Native<C> {
         };
         Ok(self.open(history, want))
     }
+
+    fn connect_ahead(&self, can_send: impl FnOnce() -> bool + Send + 'static) {
+        let http = &self.shared.http;
+        if let Ok(url) = Url::parse(&self.shared.config.url)
+            && !http.is_connected(&url)
+        {
+            http.open_to_keep(url, can_send);
+        }
+    }
 }
 
 /// One thread on a native route.
@@ -743,8 +752,8 @@ impl<C: Credentials> NativeThread<C> {
         (prompt, text)
     }
 
-    /// Opens the connection of a turn's first request, if there is none yet and `prewarm` opens
-    /// none. A sign-in that needs a refresh gets none, since the refresh may end the turn.
+    /// Opens the connection of a turn's first request, if there is none yet and neither the
+    /// activation nor `prewarm` opens one. A sign-in that needs a refresh gets none, since the refresh may end the turn.
     fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
         let url = Url::parse(&self.shared.config.url).ok()?;

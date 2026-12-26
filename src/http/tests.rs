@@ -403,6 +403,80 @@ fn a_tls_connection_opened_ahead_serves_the_first_request() {
 }
 
 #[test]
+fn a_connection_opened_to_keep_waits_among_the_idle_ones() {
+    // It accepts 1 connection only.
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        assert!(!client.is_connected(&url));
+        client.open_to_keep(url.clone(), || true);
+        assert!(client.is_connected(&url));
+        while client.0.idle().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(client.0.opening().is_empty());
+        for _ in 0..2 {
+            let get = Request::new("GET", url.clone());
+            let mut answer = client.send(get, b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        }
+        // The server is gone now.
+        while client.is_connected(&url) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_request_takes_a_connection_that_still_opens_to_be_kept() {
+    // It accepts 1 connection only.
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        client.open_to_keep(url.clone(), || true);
+        let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_connection_to_keep_that_fails_or_is_not_wanted_leaves_nothing() {
+    // Nobody listens on the port any more.
+    let (port, server) = serve(drop);
+    server.join().unwrap();
+    run(LIMIT, async {
+        let client = plain();
+        for wanted in [true, false] {
+            // The thread of the one before may not be gone yet.
+            while !client.is_connected(&get(port).url) {
+                client.open_to_keep(get(port).url, move || wanted);
+                tokio::task::yield_now().await;
+            }
+            while client.is_connected(&get(port).url) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(client.0.idle().is_empty());
+        }
+    });
+}
+
+#[test]
 fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
     let (port, server) = serve(|listener| {
         let mut silent = accept(&listener);

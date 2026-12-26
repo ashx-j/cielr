@@ -102,6 +102,12 @@ pub trait Engine {
         turn: Option<&str>,
         thread: NewThread,
     ) -> Result<Self::Thread, Failure>;
+
+    /// An activation began, so a prompt is likely soon: opens the connection to the provider that
+    /// its first request takes, unless there is one. Nothing waits for it. `can_send` says whether
+    /// the thread's sign-in can send that request now, and may block. Claude Code has connections
+    /// of its own.
+    fn connect_ahead(&self, _can_send: impl FnOnce() -> bool + Send + 'static) {}
 }
 
 /// One thread. Every method takes `&self`, so `steer` and `interrupt` can reach a running
