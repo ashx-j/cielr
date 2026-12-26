@@ -28,7 +28,8 @@
 
 pub mod fork;
 pub mod history;
-mod lock;
+pub mod list;
+pub mod lock;
 pub mod prune;
 pub mod record;
 #[cfg(target_arch = "x86_64")]

@@ -61,6 +61,7 @@ mod bodies;
 mod change;
 mod compact;
 mod images;
+mod replay;
 mod review;
 
 use std::borrow::Cow;
@@ -70,6 +71,7 @@ use std::convert::Infallible;
 use std::future::{pending, poll_fn};
 use std::io;
 use std::mem;
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
@@ -1215,6 +1217,12 @@ impl<C: Credentials> Thread for NativeThread<C> {
     async fn stop_commands(&self) -> Vec<Exit> {
         self.end_commands().await;
         self.context.commands.unshown()
+    }
+
+    const REPLAYS: bool = true;
+
+    async fn replay(&self, sink: &impl Sink) -> Result<(), Failure> {
+        replay::run(self, sink).await
     }
 
     async fn close(&self) -> Result<(), Failure> {
@@ -2737,6 +2745,7 @@ fn turn_end(turn_id: String, used: u64, used_seq: u64) -> Record {
         turn_id,
         used: Some(used),
         used_seq: Some(used_seq),
+        at: NonZeroU64::new(record::milliseconds(SystemTime::now())),
         claude: None,
     })
 }
