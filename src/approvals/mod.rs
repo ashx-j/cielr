@@ -217,7 +217,9 @@ impl Answers {
             return Decision::Allow;
         }
         let bash = call.tool.is_some_and(|tool| tool.id == ToolId::Bash);
-        if mode == Mode::Plan && (!bash || call.input.is_background()) {
+        // Claude Code's own `WebFetch`. Every other call has a namespace.
+        let fetch = call.tool.is_none() && call.namespace.is_none();
+        if mode == Mode::Plan && !fetch && (!bash || call.input.is_background()) {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);
