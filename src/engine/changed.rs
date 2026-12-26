@@ -49,7 +49,7 @@ pub(super) struct Writes {
 
 /// The numbers of the last writes of a file, or 0.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct LastWrites {
+pub(super) struct LastWrites {
     any: usize,
     /// The last one that no `allow_always` covered.
     uncovered: usize,
@@ -57,7 +57,7 @@ struct LastWrites {
 
 impl Writes {
     /// Counts a write of `path` and returns what `undo` needs.
-    fn add(&mut self, path: &Path, covered: bool) -> LastWrites {
+    pub fn add(&mut self, path: &Path, covered: bool) -> LastWrites {
         self.last += 1;
         let file = self.files.entry(path.to_owned()).or_default();
         let before = *file;
@@ -69,7 +69,7 @@ impl Writes {
     }
 
     /// Takes back the last write of `path`, which left the file as it was.
-    fn undo(&mut self, path: &Path, before: LastWrites) {
+    pub fn undo(&mut self, path: &Path, before: LastWrites) {
         self.files.insert(path.to_owned(), before);
     }
 
@@ -184,22 +184,11 @@ pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
             record,
         } = noted.await??;
         self.append(record.into_iter().collect()).await?;
-        Ok(self.count(path, covered, state, hash))
-    }
-
-    /// Counts a write of `path` that no review saw. The file had `state` and `hash` before.
-    fn count(
-        &self,
-        path: &Path,
-        covered: bool,
-        state: Option<ChangeState>,
-        hash: Option<FileHash>,
-    ) -> Earlier {
-        Earlier {
+        Ok(Earlier {
             state,
             hash,
             writes: self.writes().add(path, covered),
-        }
+        })
     }
 
     /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
@@ -315,9 +304,9 @@ impl Unseen {
 /// A file right before a call that changes it without a review.
 pub(super) struct Earlier {
     /// The state to go back to. `None` when the file had unseen changes already.
-    state: Option<ChangeState>,
-    hash: Option<FileHash>,
-    writes: LastWrites,
+    pub state: Option<ChangeState>,
+    pub hash: Option<FileHash>,
+    pub writes: LastWrites,
 }
 
 #[cfg(test)]

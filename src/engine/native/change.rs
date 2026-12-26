@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use super::bodies::output_record;
 use super::{Call, Place, Turn, lock, log_failure};
-use crate::engine::changed::{Changes, Granted, Unseen};
+use crate::engine::changed::{Changes, Earlier, Granted, Unseen};
 use crate::engine::log::{blocking, read_failure};
 use crate::engine::{Failure, Sink};
 use crate::model::{Credentials, Stored};
@@ -84,8 +84,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 logged: logged.map(|logged: io::Result<_>| logged.map_err(log_failure)),
             }))
         };
+        let writes = self.writes().add(&target.path, *covered);
         let ran = blocking(move || Ok(work())).await;
         drop(turn);
+        if !matches!(ran, Ok(Ok(Ok(_)))) {
+            self.writes().undo(&target.path, writes);
+        }
         let Ran {
             unseen,
             output,
@@ -97,8 +101,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Err(broken) => return ControlFlow::Break((failure(broken.message), None)),
         };
         self.wrote.set(true);
-        let earlier = self.count(&target.path, *covered, unseen.state, unseen.hash);
         if output.is_error {
+            let earlier = Earlier {
+                state: unseen.state,
+                hash: unseen.hash,
+                writes,
+            };
             // Without the line the file counts as changed.
             let _ = self.log_failed(&target.path, earlier).await;
         }
