@@ -10,8 +10,8 @@ use std::time::Duration;
 use std::{env, fs, io, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
-    MOST_WAITS, MOVED, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, HELD_CHECKS, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT,
+    MOST_KEPT, MOST_WAITS, MOVED, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -169,6 +169,7 @@ fn chunks(state: &Part) -> usize {
         chunk = head.next;
     }
     assert_eq!((kept, empty), (state.kept, state.empty));
+    assert!(state.least_owed <= state.owed);
     assert!(state.unneeded + state.owed <= kept && (state.locked || kept <= MOST_KEPT));
     chunks
 }
@@ -521,7 +522,8 @@ fn a_turn_keeps_its_pages_until_it_waits_and_then_has_what_it_would_without_hold
     // Part 1 is one that a thread moved to.
     MOVED.fetch_add(1, Relaxed);
     for part in [0, 1] {
-        for work in [0, 10, CHECK_EVERY, 2 * CHECK_EVERY, 3 * CHECK_EVERY, 1000] {
+        for checks in [0, 1, 2, 3, HELD_CHECKS - 1] {
+            let work = checks * CHECK_EVERY;
             let (heap, in_turn) = (Heap::new(), Heap::new());
             let rounds = |heap: &Heap| {
                 let mut state = heap.lock(part);
@@ -557,6 +559,41 @@ fn a_turn_keeps_its_pages_until_it_waits_and_then_has_what_it_would_without_hold
             );
         }
     }
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn a_long_answer_has_the_pages_it_would_without_a_hold() {
+    let kept = [false, true].map(|holds| {
+        let heap = Heap::new();
+        if holds {
+            heap.hold();
+        }
+        let mut state = heap.lock(0);
+        state.block(0);
+        piece(&mut state, &heap.holds);
+        small_work(&mut state, &heap.holds, (2 * HELD_CHECKS + 4) * CHECK_EVERY);
+        state.kept
+    });
+    assert_eq!(kept, [LEAST_KEPT; 2]);
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn a_turn_that_needs_a_few_pages_again_and_again_keeps_no_others() {
+    let heap = Heap::new();
+    heap.hold();
+    let mut state = heap.lock(0);
+    state.block(0);
+    piece(&mut state, &heap.holds);
+    for _ in 0..HELD_CHECKS {
+        let (start, _) = state.pages(12);
+        let (chunk, offset) = chunk_of(start);
+        unsafe { state.free_pages(chunk, offset / PAGE, 12) };
+        state.count_free(&heap.holds);
+        small_work(&mut state, &heap.holds, 4 * CHECK_EVERY);
+    }
+    assert_eq!(state.kept, 12);
 }
 
 #[cfg_attr(miri, ignore = "no page goes back")]

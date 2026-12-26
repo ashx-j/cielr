@@ -11,7 +11,8 @@
 //!   About the first `MOST_PASSED` of them are in the order of their addresses, the others are not.
 //! - A slab returns to its chunk with its last block. Linux gets back what no allocation needed for a
 //!   while, and never on a timer. While a turn works the heap holds that instead, since the next tool
-//!   call or request needs the same pages again. Linux gets it at `release`.
+//!   call or request needs the same pages again. Linux gets it at `release`, or once a long
+//!   answer needed none of it.
 //! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
 //!   a part of its own until that part rests. A block always goes back to the part its chunk is in.
@@ -51,6 +52,11 @@ const LEAST_KEPT: usize = 8;
 /// The allocations and the frees between 2 checks for kept pages that nothing needs. A write of a
 /// request's body takes and drops about 10 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
+/// The checks between 2 looks for held pages that nothing needed since the look before. So a page goes
+/// back after 1 to 2 times as many. The model's answer takes 1 check for about 60 characters. A short
+/// answer and its tool call are over before that, and next to the work of a long one the page faults of
+/// the next request cost little.
+const HELD_CHECKS: usize = 12;
 /// The first part, and 1 for each thread of tokio's pool.
 const PARTS: usize = 1 + BLOCKING_THREADS;
 // `Chunk::part` holds the number of a part in 1 byte.
@@ -210,6 +216,10 @@ struct Part {
     empty: usize,
     /// How many of the kept pages the heap holds, and would have given back otherwise.
     owed: usize,
+    /// The least that `owed` was since the last look for held pages that nothing needed.
+    least_owed: usize,
+    /// The checks since then.
+    held_checks: usize,
     /// The least that `kept` was since the last check, without what it owes.
     unneeded: usize,
     /// How many of the kept pages nothing needed between the 2 checks before.
@@ -402,6 +412,8 @@ impl Part {
             kept: 0,
             empty: 0,
             owed: 0,
+            least_owed: 0,
+            held_checks: 0,
             unneeded: 0,
             unneeded_before: 0,
             allocations: 0,
@@ -583,6 +595,7 @@ impl Part {
         };
         lower(&mut self.kept, kept);
         self.owed = self.owed.min(self.kept);
+        self.least_owed = self.least_owed.min(self.owed);
         self.unneeded = self.unneeded.min(self.kept - self.owed);
         kept
     }
@@ -613,8 +626,8 @@ impl Part {
 
     /// Notes that a block was freed, and gives back the kept pages that nothing needed since the
     /// check before the last one, except for `LEAST_KEPT`. While the heap holds them, it only counts
-    /// them as owed. A run of only frees or only allocations says nothing about what is needed. True
-    /// when it is time to look at the other parts.
+    /// them as owed, until nothing needed them for `HELD_CHECKS`. A run of only frees or only
+    /// allocations says nothing about what is needed. True when it is time to look at the other parts.
     fn count_free(&mut self, holds: &AtomicIsize) -> bool {
         self.frees += 1;
         if self.frees < CHECK_EVERY || self.allocations - self.checked < CHECK_EVERY {
@@ -623,8 +636,15 @@ impl Part {
         let count = self.unneeded.min(self.unneeded_before);
         self.unneeded_before = self.unneeded - count;
         self.owed += count.min((self.kept - self.owed).saturating_sub(LEAST_KEPT));
+        self.held_checks += 1;
         if holds.load(Relaxed) <= 0 {
             self.give_owed();
+        } else if self.held_checks >= HELD_CHECKS {
+            if self.least_owed > 0 {
+                self.give_back(self.least_owed, 1);
+            }
+            self.least_owed = self.owed;
+            self.held_checks = 0;
         }
         self.unneeded = self.kept - self.owed;
         self.checked = self.allocations;
@@ -634,6 +654,7 @@ impl Part {
 
     fn give_owed(&mut self) {
         let owed = mem::take(&mut self.owed);
+        self.least_owed = 0;
         if owed > 0 {
             self.give_back(owed, 1);
         }
@@ -695,6 +716,7 @@ impl Part {
             }
         }
         self.owed = self.owed.saturating_sub(before - self.kept);
+        self.least_owed = self.least_owed.min(self.owed);
         self.unneeded = self.unneeded.min(self.kept - self.owed);
     }
 }
