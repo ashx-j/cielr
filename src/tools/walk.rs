@@ -202,7 +202,13 @@ impl Walk {
     fn skips(&self, path: &Path, name: &OsString, kind: Kind) -> bool {
         self.is_ignored(path, kind.is_dir())
             || self.skip_git && name == GIT
-            || self.private.hides(path)
+            || self.private.hides(name, || self.real_path(path))
+    }
+
+    /// Where `path`, an entry of the walk, is. No link stands between the walked folder and it.
+    fn real_path(&self, path: &Path) -> PathBuf {
+        let inside = path.strip_prefix(&self.root).unwrap_or(path);
+        self.real_root.join(inside)
     }
 
     /// Whether the globs or the ignore files leave out `path`. Any `.ignore` counts before any
@@ -213,10 +219,7 @@ impl Walk {
         if !chosen.is_none() {
             return chosen.is_ignore();
         }
-        let real_path = LazyCell::new(|| {
-            let inside = path.strip_prefix(&self.root).unwrap_or(path);
-            self.real_root.join(inside)
-        });
+        let real_path = LazyCell::new(|| self.real_path(path));
         let matched = |rules: &Rules, file: &Gitignore| match (file.is_empty(), rules.depth) {
             (true, _) => Match::None,
             (false, 0) => file.matched(&*real_path, is_dir).map(|_| ()),
@@ -344,7 +347,7 @@ mod tests {
 
     use super::*;
     use crate::tools::real;
-    use crate::tools::test_support::{Scratch, write_file};
+    use crate::tools::test_support::{Scratch, link_folder, write_file};
 
     #[test]
     fn a_deep_walk_misses_nothing_and_keeps_few_folders_open() {
@@ -375,6 +378,38 @@ mod tests {
         let names = ["a.txt", "b.txt", "m.txt"];
         let all = (0..depth).flat_map(|level| names.map(|name| (level, name.into())));
         assert!(texts.into_iter().eq(all));
+    }
+
+    /// The walk goes on in the folder it opened, so what is private there counts, and not what is
+    /// private where the link leads by then.
+    #[test]
+    fn a_walk_through_a_link_that_moved_gives_nothing_private() {
+        let scratch = Scratch::new();
+        let [home, empty] = ["home", "empty"].map(|name| scratch.path(name));
+        for folder in [&home.join("private"), &home.join("z"), &empty] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        for name in ["a.txt", "private/b.txt", "private.json", "z/c.txt"] {
+            write_file(&home.join(name), "text");
+        }
+        for private in ["private", "private.json"] {
+            let link = scratch.path(&format!("{private}-link"));
+            link_folder(&home, &link);
+            let real_root = real(&link).unwrap();
+            let private_path = Private::only(home.join(private));
+            let mut walk = Walk::all(&link, &real_root, private_path, Override::empty());
+            assert_eq!(walk.next().unwrap().path, link.join("a.txt"));
+
+            fs::rename(&link, scratch.path(&format!("{private}-aside"))).unwrap();
+            link_folder(&empty, &link);
+            let paths: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
+            let left: &[&str] = match private {
+                "private" => &["private.json", "z", "z/c.txt"],
+                _ => &["private", "private/b.txt", "z", "z/c.txt"],
+            };
+            let left: Vec<PathBuf> = left.iter().map(|name| link.join(name)).collect();
+            assert_eq!(paths, left, "{private}");
+        }
     }
 
     /// Numbers that are the same in every run.

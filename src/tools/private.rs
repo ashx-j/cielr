@@ -126,14 +126,15 @@ impl Private {
         Ok((real, file))
     }
 
-    /// Whether a walk leaves out `path`, and everything under it. Only an entry named like a
-    /// private path, as configured or as resolved, is resolved, so most entries cost no
-    /// system call.
-    pub fn hides(&self, path: &Path) -> bool {
-        let Some(name) = path.file_name() else {
-            return false;
-        };
-        self.names.iter().any(|private| is_named(name, private)) && self.denies(path)
+    /// Whether a walk leaves out the entry `name` of a folder it opened, and everything under it.
+    /// `path` gives the entry's path from the resolved folder on. That path counts as it is, whatever
+    /// takes its place meanwhile, and so does where it leads. Only an entry named like a private
+    /// path, as configured or as resolved, is resolved, so most entries cost no system call.
+    pub fn hides(&self, name: &OsStr, path: impl FnOnce() -> PathBuf) -> bool {
+        self.names.iter().any(|private| is_named(name, private)) && {
+            let path = path();
+            self.holds(&path) || self.denies(&path)
+        }
     }
 
     /// Whether `path` is a private path or lies inside one, outside the allowed folders, or
@@ -788,6 +789,6 @@ mod tests {
         ] {
             assert!(private.check(Path::new(path), path).is_ok(), "{path}");
         }
-        assert!(private.hides(Path::new("/proc/self/environ")));
+        assert!(private.hides("environ".as_ref(), || "/proc/self/environ".into()));
     }
 }
