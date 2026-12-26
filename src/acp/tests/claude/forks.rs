@@ -1,5 +1,6 @@
 //! Forks on route `claude`: each runs in a cielR process of its own, as Ciel starts it.
 
+use super::super::background::wait_for;
 use super::compaction::assert_share_their_prefix;
 use super::*;
 
@@ -70,7 +71,6 @@ fn a_fork_while_the_source_runs_a_turn_holds_its_last_finished_turn_and_both_go_
     with_claude(2, async |binary| {
         let scratch = Scratch::new();
         scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
         let replies = [
             "Teal.",
             "In the fork.",
@@ -80,7 +80,7 @@ fn a_fork_while_the_source_runs_a_turn_holds_its_last_finished_turn_and_both_go_
         ]
         .map(say);
         let mut replies = Vec::from(replies);
-        replies.insert(1, bash(&hold));
+        replies.insert(1, bash(&wait_for("tool")));
         let server = FakeServer::start(replies).await;
         let mut source = Cielr::start(&scratch, &server, &binary, None).await;
         let session = source.acp.new_session(&scratch).await;
@@ -364,7 +364,7 @@ fn a_fork_into_another_folder_runs_there_with_the_instructions_of_that_folder() 
         let other = scratch.dir.join("other");
         let replies = vec![
             say("1"),
-            bash("pwd"),
+            bash(if cfg!(windows) { "pwd -W" } else { "pwd" }),
             say("2"),
             say("3"),
             say("4"),
@@ -383,9 +383,9 @@ fn a_fork_into_another_folder_runs_there_with_the_instructions_of_that_folder() 
         forked.turn(3, &fork, "Second prompt.").await;
         forked.end().await;
         let of_fork = requests(&server).split_off(1);
-        let folder = other.to_str().unwrap();
+        let folder = other.to_str().unwrap().replace('\\', "/");
         // Claude Code's own note of the folder, the call's result.
-        assert!(count(&of_fork[1], folder) > count(&of_fork[0], folder));
+        assert!(count(&of_fork[1], &folder) > count(&of_fork[0], &folder));
         assert_eq!(count(&of_fork[0], "First prompt."), 1);
 
         // The prompt cache holds the old file's text, so it stays until the next compaction.
