@@ -1036,9 +1036,8 @@ impl ImageStore {
                 names.push(name);
                 file.write_all(bytes)?;
                 file.sync_data()?;
-                sync_dir(&self.dir)?;
             }
-            Ok(())
+            sync_dir(&self.dir)
         };
         match write() {
             Ok(()) => Ok(names),
