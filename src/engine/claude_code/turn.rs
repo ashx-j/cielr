@@ -1882,7 +1882,7 @@ fn failed(result: ResultLine, live: &Live) -> Failure {
         ErrorClass::Auth
     } else if refused && (live.limit.is_some() || text.starts_with("You've hit your")) {
         ErrorClass::UsageLimit
-    } else if result.terminal_reason.as_deref() == Some("prompt_too_long") {
+    } else if let Some("prompt_too_long" | REFILLED) = result.terminal_reason.as_deref() {
         ErrorClass::ContextOverflow
     } else {
         match status {
