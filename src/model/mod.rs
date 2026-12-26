@@ -164,8 +164,8 @@ impl Api {
         }
     }
 
-    /// How often one request is sent again after the provider may have worked on it. A key pays
-    /// for both.
+    /// How often in a row an answer is asked for again after the provider may have worked on it. A
+    /// key pays for each.
     fn resends(self) -> u32 {
         match self {
             Api::ChatGpt => limits::MODEL_RETRIES,

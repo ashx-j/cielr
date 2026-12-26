@@ -9,14 +9,14 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, UNREADABLE_SIGN_IN, body, done, engine, engine_over, fast, input,
-    message, new_thread, new_thread_with, open, prompt, settings, turn,
+    CREATED, LIMIT, Scratch, UNREADABLE_SIGN_IN, body, broken_answer, done, engine, engine_on,
+    engine_over, fast, input, message, new_thread, new_thread_with, open, prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::engine::native::NativeThread;
 use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
-use crate::engine::{Thread, ToolCall};
+use crate::engine::{Settings, Thread, ToolCall};
 use crate::http;
 use crate::model::Api;
 use crate::model::testkit::{FakeServer, Reply, run};
@@ -292,6 +292,69 @@ fn a_context_overflow_compacts_and_retries_once() {
         assert!(!events.iter().any(|e| e.starts_with("kept")), "{events:?}");
         assert_eq!(server.seen().len(), 7);
     });
+}
+
+#[test]
+fn a_compaction_after_a_broken_answer_keeps_what_the_model_got() {
+    for (api, fails) in [
+        (Api::ChatGpt, false),
+        (Api::ChatGpt, true),
+        (Api::Anthropic, false),
+        (Api::Anthropic, true),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let says = |text: &str| match api {
+                Api::Anthropic => {
+                    Reply::blocks(&[json!({"type": "text", "text": text})], "end_turn")
+                }
+                _ => answer(text, 100),
+            };
+            let mut replies = vec![says("One."), says("Two."), broken_answer(api)];
+            replies.push(says("SUMMARY"));
+            replies.extend(fails.then(|| Reply::status(400, &[], "{}")));
+            replies.push(says("Done."));
+            let server = FakeServer::start(replies).await;
+            let engine = engine_on(&scratch, server.url(), api);
+            let model = match api {
+                Api::Anthropic => "claude-opus-5-6",
+                _ => "gpt-6.2",
+            };
+            let settings = Settings {
+                model: model.to_owned(),
+                ..settings(Some("medium"))
+            };
+            let thread = new_thread_with(&engine, &scratch, None, settings).await;
+            // Compacts past 15,000 tokens, and keeps the last 8,000.
+            let sink = Recorder::with(20_000, |event| {
+                if let Event::TextLost { .. } = event {
+                    let long = format!("in French {}", "x".repeat(64_000));
+                    assert!(thread.steer(prompt(2, &long)).is_ok());
+                }
+            });
+            let old = "o".repeat(40_000);
+            for text in [&*old, "second"] {
+                assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+            }
+            sink.take();
+            let ended = say(&thread, "greet me", &sink).await;
+            assert_eq!(ended.is_err(), fails, "{ended:?}");
+            let events = sink.take();
+            assert_eq!(compactions(&events), ["completed"]);
+            let kept: Vec<&String> = events.iter().filter(|e| e.starts_with("kept")).collect();
+            match fails {
+                true => {
+                    assert_eq!(kept, ["kept 1"]);
+                    assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+                }
+                false => assert_eq!(kept, ["kept 1", "kept 2"]),
+            }
+            let last = text_of(&server, server.seen().len() - 1);
+            assert!(last.contains("SUMMARY") && !last.contains(&old));
+            assert_eq!(last.matches("greet me").count(), 1);
+            assert_eq!(last.matches("in French").count(), usize::from(!fails));
+        });
+    }
 }
 
 #[test]
@@ -778,7 +841,7 @@ fn a_compaction_that_summarized_nothing_leaves_no_summary_to_preserve() {
     });
 }
 
-fn image_prompt(text: &str) -> Prompt {
+pub(super) fn image_prompt(text: &str) -> Prompt {
     let mut prompt = prompt(1, text);
     prompt.parts.push(crate::engine::Part::Image {
         data: vec![7; 30],

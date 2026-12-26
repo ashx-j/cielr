@@ -638,7 +638,8 @@ def everyday(start, work, write):
     ciel.ended(second)
 
     ciel.stopped("Rewrite it all.")
-    ciel.turn("Go on.", 503, ["Here it", "cut"], ends="error")
+    ciel.turn("Go on.", 503, ["Here it", "cut"], ["Here it is."])
+    ciel.turn("Go on.", 403, ends="error")
     ciel.turn("Go on.", ["Here it is."])
 
     ciel.background()
