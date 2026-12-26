@@ -31,6 +31,9 @@ jobs:
             run: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features fake-endpoint -- -D warnings && python3 -B scripts/judge/test_judge.py
           - name: test
             run: cargo test
+          # Checks the unsafe code of the heap. A fixed nightly, so that a new one cannot fail a PR.
+          - name: miri
+            run: 'rustup toolchain install nightly-2026-12-25 --profile minimal -c miri -c rust-src && MIRIFLAGS=-Zmiri-permissive-provenance cargo +nightly-2026-12-25 miri test --bin cielr heap::'
           # Whether the list of functions and constants build.rs orders the binary by still fits.
           # Ubuntu lets no program make a user namespace, which the sessions need.
           - name: layout
