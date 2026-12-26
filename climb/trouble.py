@@ -677,7 +677,7 @@ def client(a): cases(a, client_cases())
 def told_cases():
     """Turns of 24 rounds with 1 call each, for clients that read in several ways: how long they take, and how often the client got a
     call's last update only after the request with its result had begun. One case at a time, since both are about milliseconds.
-    The count sees a client that is behind. It does not see the race of a client that reads at once: 3f103b3c lost it in the exam, and shows 0 here."""
+    The count sees a client that is behind. It does not see the race of a client that reads at once: 7b9930b0 failed its exam by that, and 3f103b3c, also without the repair, shows 0 here."""
     rng = random.Random(5); paces = {"reads at once": None, "4 KB every 5 ms": lambda: (4096, .005), "100 bytes every ms": lambda: (100, .001), "200 bytes every 90 ms": lambda: (200, .09), "jerks": lambda: (rng.choice([1, 100, 4096, 1 << 16]), rng.choice([0, 0, 0, .001, .05, .3])), "never": "never", "closes stdout": "deaf"}
     def told(pace, size, beside=False):
         def case(w, note):
