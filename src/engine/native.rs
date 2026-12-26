@@ -1752,7 +1752,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             records.push(turn_end(turn_id, used, used_seq));
             log.append(records, true).map(|()| used_seq)
         };
-        // While the disk works, so that the client waits for nothing more.
+        // The write is a wait of its own, since a disk can take long for it and no request follows. The
+        // system calls that give pages back overlap with the sync.
         let appended = kept::waiting(self.thread.with_log(append)).await;
         let used_seq = appended.map_err(log_failure)?;
         self.wrote.set(true);
