@@ -3009,6 +3009,36 @@ fn what_a_client_cannot_show_comes_as_text() {
 }
 
 #[test]
+fn a_new_session_waits_for_the_first_list_of_models() {
+    run(LIMIT, async {
+        for client in ["zed", "t3-code"] {
+            let scratch = Scratch::new();
+            fs::remove_file(scratch.dir.join("home/status/chatgpt.json")).unwrap();
+            // Another refresh runs, whose list cielR takes.
+            let lock = fs::File::create(scratch.dir.join("home/status/chatgpt.lock")).unwrap();
+            lock.lock().unwrap();
+            let server = FakeServer::start(vec![]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = client;
+            acp.initialize().await;
+            let new = json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}});
+            acp.send(&[new]).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let mut cache = status_cache();
+            cache["builtAtMs"] = json!(now.as_millis() as u64 + 1000);
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            drop(lock);
+            let answer = acp.next().await;
+            assert!(answer["result"]["configOptions"].is_array(), "{answer}");
+            acp.next().await;
+            acp.end().await;
+        }
+    });
+}
+
+#[test]
 fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
     run(LIMIT, async {
         for client in ["zed", "t3-code"] {
