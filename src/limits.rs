@@ -167,6 +167,10 @@ pub const GREP_LINE_MAX_BYTES: usize = MIB;
 /// Most `context` lines `grep` shows around a match. A larger value is lowered to this.
 pub const GREP_MAX_CONTEXT_LINES: usize = 50;
 
+/// Bytes of 1 `.gitignore` or the like whose lines a search looks through for each entry. It compiles
+/// all rules of a larger file at once.
+pub const IGNORE_FILE_BYTES: usize = 16 * KIB;
+
 /// Default `limit` of the `find` tool, in paths.
 pub const FIND_DEFAULT_RESULTS: usize = 1000;
 
