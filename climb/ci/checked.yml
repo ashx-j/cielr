@@ -70,7 +70,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bash climb/ci/fetch.sh "main=51241728392 checked=${{ github.run_id }}/checked"
+          bash climb/ci/fetch.sh "main=${{ '@TWO@' || '51241728392' }} checked=${{ github.run_id }}/checked"
           bad=0
           play() { echo "##### $*"; timeout 2400 python3 "climb/$@" --keep kept > play.txt 2>&1; code=$?; tail -n 25 play.txt | cut -c1-400; echo "exit $code"; [ $code = 0 ] || bad=1; }
           {
@@ -103,7 +103,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           command -v strace || sudo apt-get install -yq strace
-          bash climb/ci/fetch.sh "main=51241728392 checked=${{ github.run_id }}/checked"
+          bash climb/ci/fetch.sh "main=${{ '@TWO@' || '51241728392' }} checked=${{ github.run_id }}/checked"
           timeout 2400 python3 climb/limits.py bin/main bin/checked --rounds 2 --seed 700 --out out.jsonl > all.txt 2>&1
           for scenario in fleet "stream --pace"; do timeout 600 python3 climb/lab.py bin/checked $scenario --seed 7 >> all.txt 2>&1 || echo "FAILED lab.py $scenario" >> all.txt; done
           { echo "##### limits.py and lab.py on the checked heap. Their numbers mean nothing here, since the checks cost memory and time."

@@ -5,7 +5,7 @@
 #   run.sh differ <name> "main=51241728392 new=<run id>" [seeds per runner] [cases]
 #   run.sh limits <name> "main=51241728392 new=<run id>" [rounds] [parts]
 #   run.sh claude <name> <full commit id>
-#   run.sh checked <name> <full commit id> ["tests differ limits"]
+#   run.sh checked <name> <full commit id> ["tests differ limits"] [CI run id]
 #   run.sh judge <name> <full commit id>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #   run.sh told <name> "main=51241728392 new=<run id>" [calls per tool and runner] [modes]
@@ -29,6 +29,7 @@
 #   errno, a write after a free or past a block's end, memory that is not zero, and a free with another size or alignment. It runs
 #   all tests with it, the Claude route's too, then differ.py, paths.py and blocked.py against main, and the plays of limits.py.
 #   Every candidate that has src/heap.rs needs 1 clean run of it: "reports of the checks: 0" in all 3 parts, and nothing different.
+#   A commit that changes behaviour differs from main. Name the CI run of the same commit, and only the checks make the difference.
 # `soak` plays the named parts of climb/ci/soak.sh, long lives and memory pressure, 1 runner for each and 4 at a time.
 #   `huge-always-1`, `huge-madvise-1` and `huge-never-1` count the huge pages of 1, 5 and 20 threads and say what they are in. Every level
 #   needs them: no row may hold more than main. Take several binaries, such as "main=... s1=... s2=...", and 2 seeds of `always`.
