@@ -234,6 +234,15 @@ static MOVED: AtomicUsize = AtomicUsize::new(0);
 // SAFETY: the pointers lead to chunks, which no thread owns.
 unsafe impl Send for Part {}
 
+/// Takes `by` from a count, which was wrong before when it is too small for that. The panic of a debug
+/// build would hang, since its message takes the lock. The release build checks no `-=`, so not this one.
+fn lower(count: &mut usize, by: usize) {
+    if cfg!(debug_assertions) && *count < by {
+        abort();
+    }
+    *count -= by;
+}
+
 /// The chunk of a block, and the block's offset in it.
 fn chunk_of(block: *mut u8) -> (*mut Chunk, usize) {
     let offset = block.addr() % CHUNK;
@@ -423,7 +432,7 @@ impl Part {
                 abort();
             }
             (*slab).free.set(at, 1);
-            (*slab).used -= 1;
+            lower(&mut (*slab).used, 1);
             if (*slab).used == 0 {
                 if !was_full {
                     self.unlist(class, slab);
@@ -487,7 +496,7 @@ impl Part {
             // The kept pages from `chunk` on. With too few of them, the first place serves.
             let mut kept = self.kept;
             while !chunk.is_null() && (found.is_none() || kept >= count) {
-                kept -= (*chunk).kept.count(0, PAGES);
+                lower(&mut kept, (*chunk).kept.count(0, PAGES));
                 if (*chunk).free_pages >= count {
                     if let Some(first) = (*chunk).kept.fit(count) {
                         found = Some((chunk, first));
@@ -525,14 +534,17 @@ impl Part {
     unsafe fn take_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) -> usize {
         // SAFETY: the caller's chunk is mapped, and only this part uses its head.
         let kept = unsafe {
-            self.empty -= usize::from((*chunk).free_pages == PAGES - HEAD);
+            lower(
+                &mut self.empty,
+                usize::from((*chunk).free_pages == PAGES - HEAD),
+            );
             (*chunk).free.clear(first, count);
-            (*chunk).free_pages -= count;
+            lower(&mut (*chunk).free_pages, count);
             let kept = (*chunk).kept.count(first, count);
             (*chunk).kept.clear(first, count);
             kept
         };
-        self.kept -= kept;
+        lower(&mut self.kept, kept);
         self.unneeded = self.unneeded.min(self.kept);
         kept
     }
@@ -599,11 +611,11 @@ impl Part {
             while !(*link).is_null() && (kept > 0 && !self.locked || self.empty > spare) {
                 let chunk = *link;
                 let here = (*chunk).kept.count(0, PAGES);
-                kept -= here;
+                lower(&mut kept, here);
                 if (*chunk).free_pages == PAGES - HEAD {
                     if passed == spare {
-                        self.kept -= here;
-                        self.empty -= 1;
+                        lower(&mut self.kept, here);
+                        lower(&mut self.empty, 1);
                         *link = (*chunk).next;
                         system::unmap(chunk.cast(), CHUNK, CHUNK);
                         continue;
@@ -623,7 +635,7 @@ impl Part {
                         self.locked = !system::empty(start, gone * PAGE);
                         if !self.locked {
                             (*chunk).kept.clear(first, gone);
-                            self.kept -= gone;
+                            lower(&mut self.kept, gone);
                         }
                     }
                 }
