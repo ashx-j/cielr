@@ -9,7 +9,7 @@
 
 use std::cell::{LazyCell, OnceCell};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, FileType, ReadDir};
+use std::fs::File;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,8 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
+use super::open::{self, Kind, Purpose};
+use crate::limits::{WALK_OPEN_FOLDERS, WALK_PATH_MAX};
 use crate::project::read_file;
 
 /// The files that say what a walk skips, and what makes a folder a repository.
@@ -46,7 +48,7 @@ pub struct Walk {
     /// The user's own git excludes, read when a path in a repository needs them.
     user_excludes: OnceCell<IgnoreFile>,
     /// The folder the last entry named, which comes next.
-    enter: Option<PathBuf>,
+    enter: Option<(OsString, PathBuf)>,
     /// The folder being read and the ones around it.
     open: Vec<Folder>,
 }
@@ -55,13 +57,15 @@ pub struct Walk {
 pub struct Entry {
     pub path: PathBuf,
     pub name: OsString,
-    pub kind: FileType,
+    pub kind: Kind,
 }
 
 struct Folder {
+    /// `None` once `WALK_OPEN_FOLDERS` others are open further in (`Walk::innermost`).
+    opened: Option<open::Folder>,
     path: PathBuf,
     /// The entries still to visit, the next one last.
-    entries: Vec<(OsString, FileType)>,
+    entries: Vec<(OsString, Kind)>,
 }
 
 /// What the ignore files of 1 folder say.
@@ -78,42 +82,73 @@ struct Rules {
 }
 
 impl Walk {
-    /// All of `root` but `.git` folders. `globs` decide before the ignore rules.
-    pub fn all(root: &Path, private: Private, globs: Override) -> Walk {
+    /// All of `root` but `.git` folders. `real_root` is where it leads (`private::real`), and
+    /// `globs` decide before the ignore rules.
+    pub fn all(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
+        let mut walk = Walk::new(root, real_root, private, globs);
+        let _ = walk.open_root();
+        walk
+    }
+
+    /// Only the entries of `root` itself. Fails when it cannot be read.
+    pub fn folder(root: &Path, real_root: &Path, private: Private) -> io::Result<Walk> {
+        let mut walk = Walk {
+            skip_git: false,
+            max_depth: 1,
+            ..Walk::new(root, real_root, private, Override::empty())
+        };
+        walk.open_root()?;
+        Ok(walk)
+    }
+
+    fn new(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
         Walk {
             private,
             globs,
             skip_git: true,
             max_depth: usize::MAX,
             root: root.to_owned(),
-            real_root: PathBuf::new(),
+            real_root: real_root.to_owned(),
             rules: Vec::new(),
             user_excludes: OnceCell::new(),
-            enter: Some(root.to_owned()),
+            enter: None,
             open: Vec::new(),
         }
     }
 
-    /// Only the entries of `root` itself. Fails when it cannot be read.
-    pub fn folder(root: &Path, private: Private) -> io::Result<Walk> {
-        let listing = fs::read_dir(root)?;
-        let mut walk = Walk {
-            skip_git: false,
-            max_depth: 1,
-            enter: None,
-            ..Walk::all(root, private, Override::empty())
-        };
-        walk.open(root.to_owned(), listing);
-        Ok(walk)
+    fn open_root(&mut self) -> io::Result<()> {
+        let folder = open::Folder::at(&self.real_root, Purpose::List)?;
+        self.open(folder, self.root.clone())
     }
 
-    fn open(&mut self, path: PathBuf, listing: ReadDir) {
-        let mut entries: Vec<(OsString, FileType)> = listing
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                Some((entry.file_name(), entry.file_type().ok()?))
-            })
-            .collect();
+    /// Opens the file `entry`, the last one that the walk gave.
+    pub fn open_file(&mut self, entry: &Entry) -> io::Result<File> {
+        self.innermost()?.read(&entry.name)
+    }
+
+    /// The folder being read. A deep walk closed it, and opens it again with those around it. It goes
+    /// from name to name, since the whole path can be longer than the system takes.
+    fn innermost(&mut self) -> io::Result<&open::Folder> {
+        let last = self.open.len().checked_sub(1);
+        let last = last.ok_or(io::ErrorKind::NotFound)?;
+        if self.open[last].opened.is_none() {
+            let mut folder = open::Folder::at(&self.real_root, Purpose::List)?;
+            for at in 1..=last {
+                let name = self.open[at].path.file_name();
+                let inner = folder.folder(name.ok_or(io::ErrorKind::NotFound)?)?;
+                let around = std::mem::replace(&mut folder, inner);
+                if at + WALK_OPEN_FOLDERS > last + 1 {
+                    self.open[at - 1].opened = Some(around);
+                }
+            }
+            self.open[last].opened = Some(folder);
+        }
+        let opened = self.open[last].opened.as_ref();
+        opened.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn open(&mut self, opened: open::Folder, path: PathBuf) -> io::Result<()> {
+        let mut entries = opened.entries()?;
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         // In any case, since Windows finds a file in any.
         let has = |name: &str| (entries.iter()).any(|(entry, _)| entry.eq_ignore_ascii_case(name));
@@ -124,14 +159,20 @@ impl Walk {
         let in_repository = is_repository || self.in_repository();
         let depth = self.open.len() + 1;
         self.add_rules(Rules::read(&path, depth, is_repository, in_repository, has));
-        self.open.push(Folder { path, entries });
+        if let Some(outer) = self.open.len().checked_sub(WALK_OPEN_FOLDERS - 1) {
+            self.open[outer].opened = None;
+        }
+        self.open.push(Folder {
+            opened: Some(opened),
+            path,
+            entries,
+        });
+        Ok(())
     }
 
     /// Reads the rules of the folders above `root`, which `is_repository` or not.
     fn read_rules_above(&mut self, is_repository: bool) {
-        let Ok(real_root) = self.root.canonicalize() else {
-            return;
-        };
+        let real_root = self.real_root.clone();
         let any = |_: &str| true;
         let above: Vec<&Path> = real_root.ancestors().skip(1).collect();
         // The nearest one is the one whose rules of git apply.
@@ -146,7 +187,6 @@ impl Walk {
             let is_repository = repository == Some(at);
             self.add_rules(Rules::read(folder, 0, is_repository, in_repository, any));
         }
-        self.real_root = real_root;
     }
 
     fn add_rules(&mut self, rules: Rules) {
@@ -160,10 +200,16 @@ impl Walk {
         self.rules.last().is_some_and(|rules| rules.in_repository)
     }
 
-    fn skips(&self, path: &Path, name: &OsString, kind: FileType) -> bool {
+    fn skips(&self, path: &Path, name: &OsString, kind: Kind) -> bool {
         self.is_ignored(path, name, kind.is_dir())
             || self.skip_git && name == GIT
-            || self.private.hides(path)
+            || self.private.hides(name, || self.real_path(path))
+    }
+
+    /// Where `path`, an entry of the walk, is. No link stands between the walked folder and it.
+    fn real_path(&self, path: &Path) -> PathBuf {
+        let inside = path.strip_prefix(&self.root).unwrap_or(path);
+        self.real_root.join(inside)
     }
 
     /// Whether the globs or the ignore files leave out `path`. Any `.ignore` counts before any
@@ -174,10 +220,7 @@ impl Walk {
         if !chosen.is_none() {
             return chosen.is_ignore();
         }
-        let real_path = LazyCell::new(|| {
-            let inside = path.strip_prefix(&self.root).unwrap_or(path);
-            self.real_root.join(inside)
-        });
+        let real_path = LazyCell::new(|| self.real_path(path));
         let (mut ignore, mut git_ignore, mut exclude) = (Match::None, Match::None, Match::None);
         let mut left_repository = false;
         for rules in self.rules.iter().rev() {
@@ -209,10 +252,10 @@ impl Iterator for Walk {
     type Item = Entry;
 
     fn next(&mut self) -> Option<Entry> {
-        if let Some(folder) = self.enter.take()
-            && let Ok(listing) = fs::read_dir(&folder)
+        if let Some((name, path)) = self.enter.take()
+            && let Ok(folder) = self.innermost().and_then(|around| around.folder(&name))
         {
-            self.open(folder, listing);
+            let _ = self.open(folder, path);
         }
         while let Some(folder) = self.open.last_mut() {
             let Some((name, kind)) = folder.entries.pop() else {
@@ -225,8 +268,8 @@ impl Iterator for Walk {
             if self.skips(&path, &name, kind) {
                 continue;
             }
-            if kind.is_dir() && self.open.len() < self.max_depth {
-                self.enter = Some(path.clone());
+            if kind.is_dir() && self.open.len() < self.max_depth && !is_too_long(&path) {
+                self.enter = Some((name.clone(), path.clone()));
             }
             return Some(Entry { path, name, kind });
         }
@@ -265,6 +308,12 @@ impl Rules {
     }
 }
 
+fn is_too_long(path: &Path) -> bool {
+    let units = || path.to_string_lossy().encode_utf16().count();
+    // A path has no more units than bytes.
+    path.as_os_str().len() > WALK_PATH_MAX && !(cfg!(windows) && units() <= WALK_PATH_MAX)
+}
+
 fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
     [GIT, JJ]
         .into_iter()
@@ -291,10 +340,95 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use ignore::overrides::OverrideBuilder;
 
     use super::*;
-    use crate::tools::test_support::{Numbers, Scratch, write_file};
+    use crate::tools::real;
+    use crate::tools::test_support::{Numbers, Scratch, link_folder, write_file};
+
+    #[test]
+    fn a_deep_walk_misses_nothing_and_keeps_few_folders_open() {
+        let scratch = Scratch::new();
+        let depth = 3 * WALK_OPEN_FOLDERS;
+        let mut folder = scratch.path("deep");
+        for level in 0..depth {
+            fs::create_dir_all(folder.join("z")).unwrap();
+            for name in ["a.txt", "m.txt", "z/b.txt"] {
+                write_file(&folder.join(name), level.to_string());
+            }
+            folder.push("d");
+        }
+        let root = scratch.path("deep");
+        let real_root = real(&root).unwrap();
+        let private = Private::only(scratch.path("private"));
+        let mut walk = Walk::all(&root, &real_root, private, Override::empty());
+        let mut texts = Vec::new();
+        while let Some(entry) = walk.next() {
+            if entry.kind.is_file() {
+                let text = io::read_to_string(walk.open_file(&entry).unwrap()).unwrap();
+                texts.push((text.parse::<usize>().unwrap(), entry.name));
+            }
+            let open = walk.open.iter().filter(|folder| folder.opened.is_some());
+            assert!(open.count() <= WALK_OPEN_FOLDERS);
+        }
+        texts.sort();
+        let names = ["a.txt", "b.txt", "m.txt"];
+        let all = (0..depth).flat_map(|level| names.map(|name| (level, name.into())));
+        assert!(texts.into_iter().eq(all));
+    }
+
+    /// Each folder is made in the one around it, since no call takes the whole path.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_ends_at_the_longest_path() {
+        let scratch = Scratch::new();
+        let root = real(&scratch.0).unwrap();
+        let mut folder = open::Folder::at(&root, Purpose::Reach).unwrap();
+        let name = "a".repeat(200);
+        for _ in 0..30 {
+            folder = folder.make_folder(name.as_ref()).unwrap();
+        }
+        let private = Private::only(root.join("private"));
+        let walk = Walk::all(&root, &root, private, Override::empty());
+        let lengths: Vec<usize> = walk.map(|entry| entry.path.as_os_str().len()).collect();
+        let (last, entered) = lengths.split_last().unwrap();
+        assert!(*last > WALK_PATH_MAX, "{lengths:?}");
+        assert!(entered.iter().all(|length| *length <= WALK_PATH_MAX));
+    }
+
+    /// The walk goes on in the folder it opened, so what is private there counts, and not what is
+    /// private where the link leads by then.
+    #[test]
+    fn a_walk_through_a_link_that_moved_gives_nothing_private() {
+        let scratch = Scratch::new();
+        let [home, empty] = ["home", "empty"].map(|name| scratch.path(name));
+        for folder in [&home.join("private"), &home.join("z"), &empty] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        for name in ["a.txt", "private/b.txt", "private.json", "z/c.txt"] {
+            write_file(&home.join(name), "text");
+        }
+        for private in ["private", "private.json"] {
+            let link = scratch.path(&format!("{private}-link"));
+            link_folder(&home, &link);
+            let real_root = real(&link).unwrap();
+            let private_path = Private::only(home.join(private));
+            let mut walk = Walk::all(&link, &real_root, private_path, Override::empty());
+            assert_eq!(walk.next().unwrap().path, link.join("a.txt"));
+
+            fs::rename(&link, scratch.path(&format!("{private}-aside"))).unwrap();
+            link_folder(&empty, &link);
+            let paths: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
+            let left: &[&str] = match private {
+                "private" => &["private.json", "z", "z/c.txt"],
+                _ => &["private", "private/b.txt", "z", "z/c.txt"],
+            };
+            let left: Vec<PathBuf> = left.iter().map(|name| link.join(name)).collect();
+            assert_eq!(paths, left, "{private}");
+        }
+    }
 
     /// Fills `folder` with folders and files that ignore some of each other, and some repositories.
     fn fill(folder: &Path, depth: usize, numbers: &mut Numbers) {
@@ -401,7 +535,12 @@ mod tests {
                         .filter_map(|entry| Some(entry.ok()?.into_path()))
                         .filter(|path| *path != root)
                         .collect();
-                    let walk = Walk::all(&root, Private::of_prompt(&[]), chosen);
+                    // A tool refuses such a link before the walk.
+                    let Some(real_root) = real(&root) else {
+                        assert!(expected.is_empty());
+                        continue;
+                    };
+                    let walk = Walk::all(&root, &real_root, Private::of_prompt(&[]), chosen);
                     let walked: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
                     assert_eq!(walked, expected, "{} {globs:?}", root.display());
                     seen += walked.len();
@@ -437,7 +576,9 @@ mod tests {
             write_file(&scratch.path(folder).join("a"), "");
             let root = scratch.path(folder);
             let names = in_time(move || {
-                let walk = Walk::all(&root, Private::of_prompt(&[]), Override::empty());
+                let real_root = real(&root).unwrap();
+                let private = Private::of_prompt(&[]);
+                let walk = Walk::all(&root, &real_root, private, Override::empty());
                 walk.map(|entry| entry.name).collect::<Vec<_>>()
             });
             assert!(names.contains(&"a".into()), "{folder}");

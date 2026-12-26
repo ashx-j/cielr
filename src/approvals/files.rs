@@ -96,14 +96,16 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
         },
         hash: None,
     })?;
-    let moved =
-        tools::real(path).is_none_or(|real| tools::file_key(&real) != tools::file_key(path));
-    // Looks where the path leads once more, since a command may put a link there at any time.
-    if !found.is_file() || moved || private.denies(path) {
+    if !found.is_file() {
+        return Err(unread());
+    }
+    let Ok((real, Ok(mut file))) = private.open(path, "") else {
+        return Err(unread());
+    };
+    if tools::file_key(&real) != tools::file_key(path) {
         return Err(unread());
     }
     let mut bytes = Vec::with_capacity(found.len().min(REVIEW_FILE_MAX_BYTES) as usize + 1);
-    let mut file = fs::File::open(path).map_err(|_| unread())?;
     let mut start = file.by_ref().take(REVIEW_FILE_MAX_BYTES + 1);
     start.read_to_end(&mut bytes).map_err(|_| unread())?;
     let long = bytes.len() as u64 > REVIEW_FILE_MAX_BYTES;
@@ -212,7 +214,8 @@ pub fn named(changed: &[PathBuf], command: &str, workspace: &Path) -> Vec<NamedC
         let targets = ends.iter().filter_map(|end| {
             let path = tools::from_git_bash(end).filter(|_| cfg!(windows));
             let path = workspace.join(path.unwrap_or_else(|| end.into()));
-            // `real` takes about 1 ms on Windows, and a long command has thousands of words.
+            // `real` opens a missing path once for each of its folders on Windows, and a long command
+            // has thousands of words.
             let skips = cfg!(windows) && is_missing(&path);
             (!skips).then(|| tools::real(&path)).flatten()
         });

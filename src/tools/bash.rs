@@ -304,7 +304,7 @@ mod tests {
 
     use super::PIPE_GRACE;
     use crate::tools::test_support::{Scratch, call, dead, in_shell, os_pid, run_test, text};
-    use crate::tools::{CancelSignal, Input, find, run};
+    use crate::tools::{CancelSignal, Input, MayChange, find, run};
 
     #[test]
     fn an_interrupt_kills_the_whole_process_group() {
@@ -320,7 +320,7 @@ mod tests {
             let cancel = CancelSignal::default();
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, MayChange::Nothing, "call_1", &ctx, &cancel);
             let interrupt = async {
                 while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -471,7 +471,7 @@ mod tests {
             );
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, MayChange::Nothing, "call_1", &ctx, &cancel);
             let interrupt = async {
                 shell_exited(&scratch.path("shell")).await;
                 // Windows tells cielR of the exit from another thread, so let it read on.

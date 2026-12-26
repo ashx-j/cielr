@@ -48,6 +48,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let (log, order) = (thread.log.clone(), thread.log_order.clone());
         let (context, cancel) = (thread.context.clone(), self.cancel.clone());
         let (result_of, path) = (round.calls[index].clone(), target.path.clone());
+        let may = granted.may_change();
         let turn = Arc::new(());
         let of_turn = Arc::downgrade(&turn);
         // Never waits, since the one that holds the log may need this thread of the pool. A later
@@ -70,7 +71,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     written.map_err(log_failure)?;
                 }
             }
-            let output = tools::change(call.input, &context, &cancel);
+            let output = tools::change(call.input, &may, &context, &cancel);
             let order = (is_next && !output.is_error).then(hold).flatten();
             let logged = order.map(|_order| {
                 let mut log = lock(&log);
