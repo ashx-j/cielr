@@ -1276,6 +1276,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.ask(self.view, call_id, questions).await
     }
 
+    fn shows_questions(&self) -> bool {
+        self.session.peer.client.get().forms
+    }
+
     fn shows_output(&self) -> bool {
         !self.session.peer.client.get().ciel
     }
