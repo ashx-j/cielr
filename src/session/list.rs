@@ -160,7 +160,7 @@ fn first_message(log: &Path) -> io::Result<Option<Title>> {
             return Ok(found.then_some(Title(None)));
         }
         match start_kind(&line) {
-            // The environment comes before the message, and its `asked` record after it.
+            // The environment too, which comes with the first message.
             Some(b"user" | b"held") => found = true,
             Some(b"asked") => {
                 if !line.ends_with(b"\n") {
@@ -169,7 +169,9 @@ fn first_message(log: &Path) -> io::Result<Option<Title>> {
                 return Ok(Some(Title(title(&line))));
             }
             None | Some(b"prefix" | b"config" | b"tools_offered") => {}
-            Some(_) => return Ok(Some(Title(None))),
+            Some(_) if found => return Ok(Some(Title(None))),
+            // A prompt that failed before the model answered leaves no message, but the end of its turn.
+            Some(_) => {}
         }
         if !line.ends_with(b"\n") {
             reader.skip_until(b'\n')?;

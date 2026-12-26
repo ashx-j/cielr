@@ -85,8 +85,6 @@ pub struct Session<T> {
     live: RefCell<Vec<Rc<View>>>,
     /// Signalled when the last live turn finished.
     idle: Notify,
-    /// Signalled by a cancel, which ends a `replay`.
-    replay_ended: Notify,
     /// The session is closing. Ends `wake_turns`.
     stopped: CancelSignal,
 }
@@ -305,7 +303,6 @@ impl<T: Thread + 'static> Session<T> {
             current: RefCell::new(None),
             live: RefCell::new(Vec::new()),
             idle: Notify::new(),
-            replay_ended: Notify::new(),
             stopped: CancelSignal::default(),
         }
     }
@@ -584,20 +581,11 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    /// Sends the whole thread for `session/load`, without turn ids. A cancel or a close ends it.
+    /// Sends the whole thread for `session/load`, without turn ids.
     pub async fn replay(&self, _quiet: Quiet<'_>) -> Result<(), Failure> {
         let view = View::new(false);
         let sink = TurnSink::new(self, &view, false);
-        tokio::select! {
-            biased;
-            () = self.replay_ended.notified() => Err(Failure {
-                class: ErrorClass::Internal,
-                message: "The load was cancelled.".into(),
-                retryable: true,
-                reset_at: None,
-            }),
-            replayed = self.thread.replay(&sink) => replayed,
-        }
+        self.thread.replay(&sink).await
     }
 
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
@@ -728,7 +716,6 @@ impl<T: Thread + 'static> Session<T> {
             view.cancelled.set(view.cancelled.get().or(Some(order)));
         }
         self.thread.interrupt();
-        self.replay_ended.notify_waiters();
     }
 
     /// Cancels every turn and waits until all have finished and every prompt is answered, for

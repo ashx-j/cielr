@@ -50,6 +50,7 @@ use crate::prompt::instructions::Homes;
 use crate::session::list::Cursor;
 use crate::session::{self, Paths, history, prune};
 use crate::status::{Route, Sources};
+use crate::tools::CancelSignal;
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
@@ -66,6 +67,8 @@ pub struct Agent<E: Engine> {
     reserved: RefCell<HashSet<String>>,
     /// Signalled when one of them is free again.
     freed: Notify,
+    /// Each load from its request on. An ended one stays until the next.
+    loads: RefCell<Vec<Rc<Load>>>,
     /// How many `session/close` requests run, whose sessions are no longer in `sessions`.
     closes: Cell<usize>,
     /// Signalled when one of them was answered.
@@ -94,6 +97,7 @@ impl<E: Engine + 'static> Agent<E> {
             sessions: RefCell::new(HashMap::new()),
             reserved: RefCell::default(),
             freed: Notify::new(),
+            loads: RefCell::default(),
             closes: Cell::new(0),
             closed: Notify::new(),
             unprompted: RefCell::new(None),
@@ -129,6 +133,10 @@ impl<E: Engine + 'static> Agent<E> {
         }
         // The requests of the last batch start only when the runtime turns to their tasks.
         tokio::task::yield_now().await;
+        self.loads
+            .take()
+            .iter()
+            .for_each(|load| load.ended.cancel());
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
             session.stop().await;
@@ -230,6 +238,7 @@ impl<E: Engine + 'static> Agent<E> {
                 spawn(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
+                self.end_loads(&close.session_id);
                 self.closes.set(self.closes.get() + 1);
                 spawn(async move {
                     agent.close(id, close.session_id).await;
@@ -258,7 +267,14 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::LoadSession(load) => {
                 let servers = mcp_servers(load.mcp_servers, from_ciel);
-                spawn(async move { agent.load(id, load.session_id, load.cwd, servers).await });
+                let running = Rc::new(Load {
+                    id: load.session_id,
+                    ended: CancelSignal::default(),
+                });
+                let mut loads = self.loads.borrow_mut();
+                loads.retain(|load| Rc::strong_count(load) > 1);
+                loads.push(running.clone());
+                spawn(async move { agent.load(id, &running, load.cwd, servers).await });
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
@@ -311,6 +327,9 @@ impl<E: Engine + 'static> Agent<E> {
     fn notification(&self, notification: ClientNotification) {
         let (ClientNotification::Cancel(target) | ClientNotification::Prewarm(target)) =
             &notification;
+        if matches!(notification, ClientNotification::Cancel(_)) {
+            self.end_loads(&target.session_id);
+        }
         let Some(session) = self
             .sessions
             .borrow()
@@ -322,6 +341,13 @@ impl<E: Engine + 'static> Agent<E> {
         match notification {
             ClientNotification::Cancel(_) => session.cancel(),
             ClientNotification::Prewarm(_) => session.thread.prewarm(),
+        }
+    }
+
+    /// Ends the loads of thread `id`, also those that have not opened it yet.
+    fn end_loads(&self, id: &SessionId) {
+        for load in self.loads.borrow().iter().filter(|load| load.id.0 == id.0) {
+            load.ended.cancel();
         }
     }
 
@@ -483,11 +509,11 @@ impl<E: Engine + 'static> Agent<E> {
     async fn load(
         self: Rc<Self>,
         request: RequestId,
-        id: SessionId<'static>,
+        Load { id, ended }: &Load,
         cwd: PathBuf,
         servers: Servers,
     ) {
-        let loaded = async {
+        let load = async {
             let reserved = self.reserve(&id.0).await;
             let own = self.folder(&id.0).await?;
             let folders = (own.clone(), cwd.clone());
@@ -501,7 +527,17 @@ impl<E: Engine + 'static> Agent<E> {
             session.replay(quiet).await?;
             Ok(session)
         };
-        match loaded.await {
+        let loaded = tokio::select! {
+            biased;
+            () = ended.cancelled() => Err(Unloaded::Failed(Failure {
+                class: ErrorClass::Internal,
+                message: "The load was cancelled.".into(),
+                retryable: true,
+                reset_at: None,
+            })),
+            loaded = load => loaded,
+        };
+        match loaded {
             Ok(session) => self.answer_activation(request, &session),
             Err(Unloaded::Failed(failure)) => self.fail_source(request, &id.0, &failure),
             Err(Unloaded::OtherFolder(own)) => {
@@ -594,11 +630,10 @@ impl<E: Engine + 'static> Agent<E> {
                 fs::symlink_metadata(log)
                     .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
             };
-            if log.map_or(true, is_missing) {
-                return Ok(());
-            }
             let other = match history::read_header(&home, &id.0) {
                 Ok(header) => header.route,
+                // An earlier delete that failed may have left its other files.
+                Err(_) if log.map_or(true, is_missing) => route.to_owned(),
                 Err(error) => {
                     let text = format!("cielR deletes no thread that it cannot read: {error}");
                     return Err(Failure::internal(text));
@@ -711,6 +746,13 @@ impl<E: Engine> Drop for Reserved<'_, E> {
         self.agent.reserved.borrow_mut().remove(&self.id);
         self.agent.freed.notify_waiters();
     }
+}
+
+/// A `session/load` that runs.
+struct Load {
+    id: SessionId<'static>,
+    /// The client cancelled it or closes the thread.
+    ended: CancelSignal,
 }
 
 /// Why a load failed.

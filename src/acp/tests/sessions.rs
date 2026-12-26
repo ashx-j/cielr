@@ -60,10 +60,13 @@ fn a_client_lists_the_threads_of_a_folder_and_deletes_one_that_is_closed() {
         let open = answer(&mut acp, "session/delete", named.clone()).await;
         assert_eq!(open["error"]["data"]["class"], "session_busy", "{open}");
         acp.close_session(3, &main).await;
-        // The second time there is nothing left to delete.
         for _ in 0..2 {
             let deleted = answer(&mut acp, "session/delete", named.clone()).await;
             assert_eq!(deleted["result"], json!({}), "{deleted}");
+            // Such as an earlier delete left that failed.
+            let image = format!("home/sessions/{main}.blobs/1.png");
+            assert!(!scratch.dir.join(&image).exists());
+            scratch.write(&image, "image");
         }
         let list = answer(&mut acp, "session/list", in_work).await;
         assert_eq!(list["result"], json!({"sessions": []}));
@@ -347,6 +350,27 @@ fn a_load_during_a_turn_fails_and_keeps_what_the_user_allowed() {
 }
 
 #[test]
+fn a_thread_whose_first_prompt_failed_is_listed_after_the_next_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let failed = json!({"status": 400, "body": {"error": {"message": "Bad field."}}});
+        let failed = reply(&serde_json::from_value(failed).unwrap(), 0);
+        let server = FakeServer::start(vec![failed, text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        let answered = acp.prompt(1, &session, "Fix it.").await;
+        assert!(answered.get("error").is_some(), "{answered}");
+        let list = answer(&mut acp, "session/list", json!({})).await;
+        assert_eq!(list["result"], json!({"sessions": []}));
+        acp.prompt(2, &session, "Fix it now.").await;
+        let list = answer(&mut acp, "session/list", json!({})).await;
+        assert_eq!(list["result"]["sessions"][0]["title"], "Fix it now.");
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_delete_waits_for_the_load_or_resume_before_it() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -379,7 +403,7 @@ fn a_delete_waits_for_the_load_or_resume_before_it() {
 }
 
 #[test]
-fn a_cancel_and_a_close_end_a_load_the_client_does_not_read() {
+fn a_cancel_and_a_close_end_a_load_at_any_time() {
     let scratch = Scratch::new();
     let id = new_id();
     let header = json!({"version": 1, "sessionId": id, "cwd": scratch.work(), "route": "chatgpt"});
@@ -395,25 +419,40 @@ fn a_cancel_and_a_close_end_a_load_the_client_does_not_read() {
         let mut acp = Acp::start(&scratch, &server).await;
         acp.client = "zed";
         acp.initialize().await;
-        for end in ["session/cancel", "session/close"] {
-            acp.send(
-                &[json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
-                "params": named(&scratch, &id)})],
-            )
-            .await;
-            acp.next().await;
-            let mut request = json!({"jsonrpc": "2.0", "method": end, "params": {"sessionId": id}});
-            if end == "session/close" {
-                request["id"] = json!(2);
+        let load = json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": named(&scratch, &id)});
+        // While the client does not read, and before cielR opened the thread.
+        for replays in [true, false] {
+            for end in ["session/cancel", "session/close"] {
+                let mut request =
+                    json!({"jsonrpc": "2.0", "method": end, "params": {"sessionId": id}});
+                if end == "session/close" {
+                    request["id"] = json!(2);
+                }
+                if replays {
+                    acp.send(std::slice::from_ref(&load)).await;
+                    acp.next().await;
+                    acp.send(&[request]).await;
+                } else {
+                    acp.send(&[load.clone(), request]).await;
+                }
+                let mut open = 1 + usize::from(end == "session/close");
+                while open > 0 {
+                    let line = acp.next().await;
+                    match line["id"].as_u64() {
+                        Some(1) => {
+                            assert_eq!(line["error"]["data"]["retryable"], true, "{end}: {line}");
+                        }
+                        Some(_) => assert_eq!(line["result"], json!({})),
+                        None => continue,
+                    }
+                    open -= 1;
+                }
             }
-            acp.send(&[request]).await;
-            let loaded = acp.next_where(|line| line["id"] == 1).await;
-            assert_eq!(
-                loaded["error"]["data"]["retryable"], true,
-                "{end}: {loaded}"
-            );
         }
-        assert_eq!(acp.next().await["result"], json!({}));
+        // It is not open.
+        let deleted = answer(&mut acp, "session/delete", json!({"sessionId": id})).await;
+        assert_eq!(deleted["result"], json!({}), "{deleted}");
         acp.end().await;
     });
 }
