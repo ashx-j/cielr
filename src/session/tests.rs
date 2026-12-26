@@ -1245,10 +1245,10 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         turn_id: turn.to_owned(),
         used: None,
         used_seq: None,
-        claude: Some(ClaudeTurn {
+        claude: Some(Box::new(ClaudeTurn {
             resume_at: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),
-        }),
+        })),
     })
 }
 
