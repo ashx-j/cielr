@@ -15,12 +15,11 @@ use std::ffi::OsString;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -998,7 +997,7 @@ pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
     let mut command = Command::new(executable(claude));
     environment(&mut command, claude);
     command.arg("--version").stdin(Stdio::null());
-    let printed = command.into_std().output().ok()?;
+    let printed = command.output().ok()?;
     match supported(Some(&String::from_utf8_lossy(&printed.stdout))) {
         Err(StartError::Refused(_, failure)) => Some(failure.message),
         _ => None,
@@ -1006,11 +1005,11 @@ pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
 }
 
 /// The command of Claude Code's own `claude auth <action>`, for a terminal.
-pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
+pub fn auth_command(action: &str, claude: &ClaudeEnv) -> Command {
     let mut command = Command::new(executable(claude));
     environment(&mut command, claude);
     command.args(["auth", action]);
-    command.into_std()
+    command
 }
 
 /// The failure when this process has one of `CONFLICTING_ENV`.
