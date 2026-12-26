@@ -354,7 +354,7 @@ mod tests {
         for level in 0..depth {
             fs::create_dir_all(folder.join("z")).unwrap();
             for name in ["a.txt", "m.txt", "z/b.txt"] {
-                write_file(&folder.join(name), &level.to_string());
+                write_file(&folder.join(name), level.to_string());
             }
             folder.push("d");
         }

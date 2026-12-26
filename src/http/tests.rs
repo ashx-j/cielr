@@ -502,19 +502,16 @@ fn cancelled_requests_leave_1_certificate_check_behind() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (port, server) = serve(|listener| {
-        let cancelled: Vec<_> = (0..4).map(|_| accept(&listener)).collect();
-        let answering = cancelled.into_iter().map(|stream| {
+        let streams = (0..4).map(|_| {
+            let mut stream = secured(accept(&listener));
             std::thread::spawn(move || {
-                let mut stream = secured(stream);
-                let mut head = [0; 1000];
-                let asked = stream.read(&mut head).is_ok_and(|read| read > 0);
-                if asked {
+                if stream.read(&mut [0; 1000]).is_ok_and(|read| read > 0) {
                     stream.write_all(OK).unwrap();
                     stream.flush().unwrap();
                 }
             })
         });
-        for answering in answering.collect::<Vec<_>>() {
+        for answering in streams.collect::<Vec<_>>() {
             answering.join().unwrap();
         }
     });
@@ -528,7 +525,9 @@ fn cancelled_requests_leave_1_certificate_check_behind() {
         Ok(())
     });
     run(LIMIT, async {
-        let get = || Request::new("GET", url(format!("https://localhost:{port}/")));
+        // Not `localhost`, which Windows looks for at another address first, and that takes longer than
+        // these requests live.
+        let get = || Request::new("GET", url(format!("https://127.0.0.1:{port}/")));
         for _ in 0..3 {
             let cancelled = Duration::from_millis(300);
             let cancelled = tokio::time::timeout(cancelled, client.send(get(), b"")).await;

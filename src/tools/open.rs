@@ -910,28 +910,31 @@ mod tests {
         let folder = scratch.path("project/folder");
         let aside = scratch.path("aside");
         fs::create_dir_all(&folder).unwrap();
-        write_file(&folder.join("a.txt"), "x");
+        // A long text takes a while between its read and its save.
+        write_file(
+            &folder.join("a.txt"),
+            "x".to_owned() + &"line\n".repeat(100_000),
+        );
         let made_again = std::sync::atomic::AtomicUsize::new(0);
         let move_away = || {
             // Windows refuses while the file is open.
             if fs::rename(&folder, &aside).is_err() {
                 return false;
             }
-            for _ in 0..50 {
-                std::thread::yield_now();
-            }
+            // Longer than an edit takes, so one that began before ends in here.
+            std::thread::sleep(Duration::from_millis(10));
             if folder.exists() {
                 made_again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = fs::remove_dir_all(&folder);
             }
             while fs::rename(&aside, &folder).is_err() {
                 let _ = fs::remove_dir_all(&folder);
             }
+            std::thread::sleep(Duration::from_millis(2));
             true
         };
         let (mut changed, mut failed) = (0, 0);
         while_moved(move_away, |_| {
-            let edits = json!([{"oldText": "x", "newText": "x"}]);
+            let edits = json!([{"oldText": "x", "newText": "x "}]);
             let arguments = json!({"path": folder.join("a.txt").to_str(), "edits": edits});
             let input = Input::parse(find("edit"), &arguments.to_string());
             match change(input, None, &ctx, &CancelSignal::default()).is_error {
@@ -939,7 +942,10 @@ mod tests {
                 false => changed += 1,
             }
         });
-        assert!(failed > 0, "{changed} changed, {failed} failed");
+        assert!(
+            changed > 0 && failed > 0,
+            "{changed} changed, {failed} failed"
+        );
         assert_eq!(made_again.into_inner(), 0);
     }
 
