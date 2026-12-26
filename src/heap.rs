@@ -36,9 +36,9 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
-/// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
-/// back and fault them in again.
+/// The most free pages that hold memory. Each write of a request's body takes and drops about 20
+/// pages, 4 buffers of 5 for TLS. With less than that, every write would give pages back and fault
+/// them in again.
 const MOST_KEPT: usize = 96;
 /// The kept pages that stay when there are more than `MOST_KEPT`. The others go back together, since
 /// pages next to each other take 1 call.
@@ -46,8 +46,8 @@ const KEPT_LEFT: usize = 64;
 /// The kept pages that stay although nothing needs them. The next turn takes them again, so with none
 /// a turn of text would fault in more pages than the C library's malloc does.
 const LEAST_KEPT: usize = 8;
-/// The allocations and the frees between 2 checks for kept pages that nothing needs. A piece of a
-/// request takes and drops about 17 blocks, so the pages of an upload stay until it ends.
+/// The allocations and the frees between 2 checks for kept pages that nothing needs. A write of a
+/// request's body takes and drops about 10 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
 /// The first part, and 1 for each thread of tokio's pool.
 const PARTS: usize = 1 + BLOCKING_THREADS;
