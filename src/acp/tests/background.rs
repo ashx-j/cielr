@@ -898,6 +898,7 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
             api: Api::ChatGpt,
             url: server.url(),
             timing: Timing::default(),
+            websocket: crate::identity::uses_websocket(),
         };
         let engine = Native::new(config, http, move |id| sign_in.credentials(id));
         let settings = Settings {

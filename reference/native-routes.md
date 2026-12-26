@@ -272,19 +272,33 @@ Port `packages/coding-agent/src/core/compaction/compaction.ts` at lunR `4b03013b
 
 The Claude subscription route does not use this. Claude Code compacts its own threads.
 
-## WebSocket inside a turn
+## WebSocket
 
-A turn with many tool rounds uploads its whole history on every round over HTTP: about 1 MB a request on the 150,000 token fixture, plus 2.8 MB when it holds 2 images. OpenAI's WebSocket mode removes that (<https://developers.openai.com/api/docs/guides/websocket-mode>). cielR uses it for the rounds of one turn, after the SSE path works.
+Over HTTP a turn with many tool rounds sends its whole history in every round. OpenAI's WebSocket mode takes only what is new (<https://developers.openai.com/api/docs/guides/websocket-mode>). `CIELR_WEBSOCKET=on` has route `chatgpt` use it. It is off without that variable (`WEBSOCKET_DEFAULT` in `src/identity.rs`), until a week of real use has shown how often it falls back. The code is `src/model/responses/socket.rs`, and `src/http/socket.rs` for the frames.
 
-- The client sends a `response.create` event whose payload is the normal request body without `stream`. The server's events are the same as on SSE.
-- The first request of a turn sends the full input. Every later request of the turn sends `previous_response_id` and only the new items: the tool outputs and any steering message.
-- This works with `store: false`. The server keeps recent responses in a cache that belongs to the connection. On the plan route, "WebSocket continuation can reference only responses from the same authenticated connection".
-- **The socket lives for one turn.** cielR opens it at the turn's first request and closes it when the turn ends, so an idle thread holds no connection and wakes for nothing. A connection lasts 60 minutes at most.
-- **When a delta is allowed.** cielR sends `previous_response_id` only when the request is the committed history of the last finished response plus new items at its end, with the same model and tools. After a compaction, a rebuilt prefix, a token refresh or a new socket, it sends the full input.
-- **Fallback.** On `previous_response_not_found`, or a socket that fails or drops before the first output event of a response, cielR sends the full input again, over a new socket or over SSE, and the turn goes on. A socket that drops after output began fails the request like a broken SSE stream: nothing is replayed, and tool results already written stay in the log.
-- One response at a time on the socket.
-- The socket's address is the API base with `/responses` over `wss`, with the same bearer token (the official `openai` SDK builds it that way, in `src/resources/responses/internal-base.ts` and `ws-base.ts`). Confirm it against the SDK's source before writing code.
-- The guide's warm-up request (`generate: false`) is left out until a measurement shows it helps.
-- OpenAI reports up to about 40% faster end to end on runs with 20 or more tool calls. That is their number for their workload. cielR keeps WebSocket turns only if phase 5's measurement shows a gain on the fixture, and SSE stays as the fallback either way.
+- **Which requests.** The turn's own ones (`send_signed`). Reviews and compactions go over HTTP, and so does a request that comes while another one is on the socket. A thread has 1 socket at most.
+- **When it opens.** In the background, once the provider begins to answer a request over HTTP. No request waits for it: until it is open they go over HTTP, and the first one on it is whole. The provider took 1.3 to 1.4 s to accept the first socket of a process and 0.3 s for the ones after it, in 3 measured runs. So a thread sends its history once more than with a wait, at its start and after a long pause.
+- **When it closes.** At the first ping of the server after 5 minutes without a request (`SOCKET_IDLE`), so there is no timer. OpenAI pings every 20 s and closes a socket that does not answer. In a test it left 3 quiet ones open for 6 minutes.
+- **What goes out.** A `response.create` event with the fields of the HTTP body but `stream`. It has every item, or `previous_response_id` and the items after that response. The events that come back are those of SSE.
+- **When only new items go out.** The provider keeps the last response of a socket. The next request may name it when it has the same front, starts with the same items as the last request and its answer, and adds some. cielR compares checksums of what it sent and received, not of what it wrote to the log. A new thinking level or found tools go out in a whole request, and the request after that names its response.
+- **The log.** A request that sends only new items reads no old ones, so it cannot see that something else changed them. Before each such request, and before each write of its own, cielR looks at the length and the times of the file. When they are not as it left them, all goes out, and that reads and checks every item. "ACP: sessions" in the contract names what this misses.
+- **Before a request on a quiet socket.** When the server said nothing for 10 s (`SOCKET_QUIET`), or since the handshake, cielR sends a ping and waits up to 2 s for the answer. The ping goes out when the prompt arrives, so most of that wait is over when the request is ready. OpenAI answers one in 50 to 120 ms. The quiet time counts by the clock on the wall, which goes on while a laptop sleeps.
+- **Age.** No request goes out on a socket older than 45 minutes, because OpenAI closes them after 60.
 
-The OpenAI key route uses the same code. lunR master has a WebSocket variant for its own route (`openai-codex-responses.ts:1333`), which is a reference for the delta logic and not for the wire format.
+### When a socket fails
+
+A request tries 1 socket. What happens then depends on how far it got:
+
+| What happened | What cielR does | Why it is no second answer |
+|---|---|---|
+| The server closed the quiet socket, or does not answer a ping within 2 s | Sends the request over HTTP | The provider has no part of it |
+| The connection broke before the last byte was handed over | Sends it over HTTP | The provider has no whole request |
+| It broke after that, or nothing came for 120 s, and no `response.created` | Sends it over HTTP, and counts it as one of the 3 resends | The rule of HTTP for the same case |
+| An error before `response.created` | Sends it over HTTP, whose answer is what the user sees, also about the sign-in and the usage limit | The provider said that it does not work on it |
+| `previous_response_not_found` | Sends all on the same socket, once | The provider said that it does not work on it |
+| Any failure after `response.created` | As for SSE: goes out again before any output, over HTTP, and fails the turn after it | The rule of HTTP for the same case |
+
+- **Reuse.** Only `response.completed` and `previous_response_not_found` leave a socket open for the next request. Everything else closes it, a cancel too. The first event of an answer has to be `response.created`, and its last one has to name the same response, so late events of one answer never become part of the next.
+- **Pause.** A socket opens only while HTTP works. When it does not open then, no thread of the process tries again for 1 minute. That is so without a connection, without a `101` within 3 s, and without an answer to its first ping. Each such pause in a row is twice as long, up to 1 hour, until a socket gives a whole answer. 2 sockets in a row that broke before their first whole answer count the same. A socket that worked before and then broke causes none, and neither does one that the server closed while it was quiet.
+- **Numbers.** Each request that a socket failed, each failure during an answer and each pause is 1 line on stderr that starts with `cielr: WebSocket:`. It has no header, token or text.
+- **Request ids.** An error on a socket names the id its event has, or says `request id unknown` with the id of the response.

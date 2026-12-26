@@ -112,6 +112,7 @@ async fn serve_native(api: Api, home: PathBuf, homes: Homes) -> Result<(), Strin
         api,
         url: responses::url(api)?,
         timing: Timing::default(),
+        websocket: identity::uses_websocket(),
     };
     let threads = sign_in.clone();
     let engine = Native::new(config, http, move |registration| {

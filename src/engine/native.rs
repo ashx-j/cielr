@@ -98,7 +98,7 @@ use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
-    self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
+    self, Client, Finished, ItemView, Pause, Request, Status, StreamEvent, Timing,
 };
 use crate::model::{Api, Credentials, Stored};
 use crate::prompt::environment::environment;
@@ -150,6 +150,8 @@ pub struct Config {
     /// The API's endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
+    /// Whether route `chatgpt` sends the requests of a turn over a WebSocket.
+    pub websocket: bool,
 }
 
 /// The native engine of one process. Its threads share its HTTP client and its tool scheduler.
@@ -166,6 +168,7 @@ struct Shared<C> {
     mcp: HttpClients,
     credentials: CredentialsFor<C>,
     scheduler: Scheduler,
+    sockets_pause: Pause,
 }
 
 impl<C: Credentials> Native<C> {
@@ -185,6 +188,7 @@ impl<C: Credentials> Native<C> {
                 mcp: HttpClients::default(),
                 credentials: Box::new(credentials),
                 scheduler: Scheduler::default(),
+                sockets_pause: Pause::default(),
             }),
         }
     }
@@ -202,6 +206,10 @@ impl<C: Credentials> Native<C> {
         )
         .on(config.api)
         .for_session(header.cache_session());
+        let client = match config.websocket && config.api == Api::ChatGpt {
+            true => client.over_websocket(self.shared.sockets_pause.clone()),
+            false => client,
+        };
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
@@ -741,7 +749,7 @@ impl<C: Credentials> NativeThread<C> {
     fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
         let url = Url::parse(&self.shared.config.url).ok()?;
-        if warming || self.shared.http.is_connected(&url) {
+        if self.client.asks_socket() || warming || self.shared.http.is_connected(&url) {
             return None;
         }
         let read = self.client.stored_sign_in();
@@ -1020,7 +1028,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     /// which carries no credentials. Does nothing while a turn runs or an earlier prewarm still
     /// connects.
     fn prewarm(&self) {
-        if self.state.borrow().turn.is_some() {
+        if self.state.borrow().turn.is_some() || self.client.asks_socket() {
             return;
         }
         let mut warming = self.warming.borrow_mut();
@@ -1760,7 +1768,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let takes = |level: &str| has_level && takes_level(efforts, level);
             let blobs = self.thread.paths.blobs();
             let api = self.thread.shared.config.api;
-            let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
+            let (mut items, file) = {
+                let history = &lock(&self.thread.log).history;
+                (Items::of(history, api, takes), history.file())
+            };
+            if self.thread.client.uses_socket() {
+                let unchanged = match file.never_waits() {
+                    true => file.is_as_left(),
+                    false => reading(move || Ok(file.is_as_left())).await?,
+                };
+                if !unchanged {
+                    items.settled = usize::MAX;
+                }
+            }
             let read = self.thread.client.in_time(items.read_images(&blobs));
             let Some(read) = self.uninterrupted(read).await else {
                 return Ok(None);
@@ -1771,7 +1791,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &items.list,
             };
-            let send = self.thread.client.send_signed(sign_in, &request, |event| {
+            let settled = items.settled;
+            let send = (self.thread.client).send_signed(sign_in, &request, settled, |event| {
                 output_began.set(true);
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {

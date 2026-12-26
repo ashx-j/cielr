@@ -7,6 +7,7 @@
 - HTTP/1.1 over TCP and TLS 1.2 or 1.3, direct or through a proxy.
 - It reads the answer while the request still goes out. The model's request body is written while it is sent, at most 4 pieces of 16 KiB ahead of the socket.
 - It keeps idle connections until their server closes them, and opens one ahead of a turn's first request.
+- It turns a connection into a WebSocket (`socket.rs`), whose messages go out while they are written, like the body of a request.
 - It sends each request once. Retries, deadlines and what an error means belong to the caller.
 
 It has no HTTP/2, no redirects, no cookies, no compressed answers and no SOCKS. It bounds what it reads from a server, for example the head of an answer at 408 KiB. The limits are the `HTTP_*` constants in `src/limits.rs`.
