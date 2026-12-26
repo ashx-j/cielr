@@ -66,9 +66,10 @@ LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
-# The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then what
-# each tool adds, so a thread holds little of the tools that it does not call. Longer threads come last.
-SIMPLE = ["answered", *TOOLS, "returned", "everyday", "project", "claude"]
+# The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then the
+# rest of a long thread, because many stay open after 1 turn. Then comes what each tool adds, so a thread
+# holds little of the tools that it does not call, and then what longer work adds.
+SIMPLE = ["answered", "resumed", *TOOLS, "returned", "everyday", "project", "claude"]
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
@@ -278,7 +279,7 @@ def constant_groups(used, places, before):
     # Neighbours of a constant that fills whole pieces of 64 KiB gain nothing from it, and it pushes them apart.
     small = {name for _, size, name in places if size < PIECE}
     order = sorted(steady(dict.fromkeys(name for names in used.values() for name in names if name in small), before),
-                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "returned", "everyday", "project", "claude"]])
+                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "resumed", "returned", "everyday", "project", "claude"]])
     common = {name for play in [*STARTS, "answered"] for name in used[play]}
     return [COMMON, *(name for name in order if name in common), READ, *(name for name in order if name not in common)]
 
