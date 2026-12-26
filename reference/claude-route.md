@@ -322,7 +322,7 @@ Claude Code's auto mode has a safety check that runs at Anthropic. The model req
 
 - The `PreToolUse` hook lets every call of cielR's tools through. Claude Code then sends the `tools/call` at once, in every mode.
 - cielR holds each call until the answer has ended anyway, because the contract wants the usage first. The check's result is there by then, and it is the verdict of the review.
-- For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed.
+- For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed. In `ask` it waits for the user when they rejected the same fetch before, and in `full` and `plan` for nobody.
 - An allow rule for cielR's tools (`--allowedTools mcp__cielr`) would do without the hook, but Claude Code sends its rules to the check, which could take one for the user's approval.
 
 - Each result has a `type`: `evaluated`, `skipped` or `unavailable`. Only `evaluated` has an outcome, so cielR takes nothing else for an approval. An approval also never replaces an earlier result of the same call.
