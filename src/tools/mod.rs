@@ -50,9 +50,9 @@ use crate::tasks;
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 
-#[cfg(windows)]
-pub use shell::remove_command_files;
 pub use shell::shell;
+#[cfg(windows)]
+pub use shell::{check_when_idle, remove_command_files};
 
 pub use input::Input;
 
