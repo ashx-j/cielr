@@ -11,12 +11,13 @@
 //! - `refresh_changed` does the same after a sign-in or sign-out, and never reuses a cache.
 //! - `update` changes the cache from a running thread on the Claude route.
 //! - `read` and `Cache::model` are how the engine finds a model's effort levels, context
-//!   window and image input.
+//!   window and image input. `read_any_version` also takes a cache another version built.
 //!
 //! The cache is `<cielR home>/status/<route>.json`, mode 0600, written to a temp file and
 //! renamed into place. It records the cielR version and, on the Claude route, the
 //! `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` it was built with. A cache another
-//! version or other Claude settings built counts as none.
+//! version or other Claude settings built counts as none, except for the models that a native
+//! route's threads offer.
 
 use std::cell::OnceCell;
 use std::ffi::OsString;
@@ -44,7 +45,8 @@ mod key;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// The cache file's own format. A cache in another format counts as none.
+/// The cache file's own format. A cache in another format counts as none. Raise it when a field gets
+/// another meaning, because threads use the models that another version cached.
 const FORMAT: u32 = 1;
 
 /// The folder under cielR's home that holds each route's cache and lock.
@@ -313,6 +315,12 @@ pub fn document(home: &Path, route: Route, claude: &ClaudeEnv) -> String {
 /// route) other Claude settings built it. The size and kind are checked before the file is
 /// opened, so a FIFO or a huge file at the path costs nothing.
 pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
+    read_any_version(home, route, claude).filter(|cache| cache.version == identity::VERSION)
+}
+
+/// `read`, also of a cache that another cielR version built, when this version writes its models
+/// with the same fields.
+pub fn read_any_version(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
     let path = cache_path(home, route);
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > limits::STATUS_CACHE_MAX_BYTES {
@@ -320,13 +328,25 @@ pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
     }
     let bytes = fs::read(&path).ok()?;
     let mut cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    if cache.version != identity::VERSION && !has_same_fields(&bytes, &cache.models) {
+        return None;
+    }
     // A cache may have been written before cielR left these levels out.
     (cache.models.iter_mut()).for_each(ModelInfo::drop_local_levels);
     let usable = cache.format == FORMAT
-        && cache.version == identity::VERSION
         && cache.route == route.id()
         && (route != Route::Claude || cache.claude == *claude);
     usable.then_some(cache)
+}
+
+/// Whether the cache file `bytes` holds nothing about its models that `models`, read from it, lacks.
+fn has_same_fields(bytes: &[u8], models: &[ModelInfo]) -> bool {
+    #[derive(Deserialize)]
+    struct Rows {
+        models: serde_json::Value,
+    }
+    let rows = serde_json::from_slice(bytes).map(|Rows { models }| models);
+    matches!((rows, serde_json::to_value(models)), (Ok(rows), Ok(models)) if rows == models)
 }
 
 /// Rebuilds the cache of `route` and returns it, within `STATUS_REFRESH_DEADLINE`. Waits for a
