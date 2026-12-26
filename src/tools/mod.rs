@@ -42,6 +42,9 @@ use std::sync::Arc;
 use serde_json::Number;
 use tokio::sync::watch;
 
+use crate::engine::on_heap;
+use crate::tasks;
+
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 
@@ -162,8 +165,9 @@ pub async fn run(
             Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
             Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
             Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
-            Input::BashOutput(args) => ctx.commands.output(args).await,
-            Input::BashStop(args) => ctx.commands.stop(args).await,
+            // Not a part of the code that every other call runs.
+            Input::BashOutput(args) => on_heap(ctx.commands.output(args)).await,
+            Input::BashStop(args) => on_heap(ctx.commands.stop(args)).await,
             input @ (Input::Write(_) | Input::Edit(_)) => {
                 blocking(move || Ok(change(input, &ctx, &cancel))).await
             }
@@ -335,7 +339,7 @@ fn is_windows_device(path: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    tasks::spawn_blocking(work)
         .await
         .map_err(|e| format!("Tool task failed: {e}"))?
 }

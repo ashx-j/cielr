@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::truncate::{format_size, head};
 use crate::limits::{TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 use crate::session;
+use crate::tasks;
 
 /// Where a call's whole output goes: a file named after the call, only ASCII letters, digits,
 /// `-` and `_` of it.
@@ -41,7 +42,7 @@ pub async fn cut_result(text: String, call_id: &str, output_dir: &Path) -> Strin
     );
     let path = output_path(output_dir, call_id);
     let (dir, file) = (output_dir.to_owned(), path.clone());
-    let saved = tokio::task::spawn_blocking(move || {
+    let saved = tasks::spawn_blocking(move || {
         session::private_dir(&dir)?;
         let mut options = session::private_file();
         options.write(true).create(true).truncate(true);
