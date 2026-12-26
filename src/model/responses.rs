@@ -41,6 +41,7 @@ use crate::http::{
     self, Answer, BadUrl, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url,
 };
 use crate::image::{self, ImageFile};
+use crate::kept::Waiting;
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
     MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_LONG_ATTEMPT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE,
@@ -1840,11 +1841,13 @@ impl<C: Credentials> Client<C> {
                     if let Some(limited) = way.limited.filter(|_| asks) {
                         limited.set(true);
                     }
+                    let _waiting = Waiting::begin();
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
                 }
                 Next::RetryAtOnce if retries < self.timing.max_retries => {
                     if retries > 0 {
+                        let _waiting = Waiting::begin();
                         sleep(self.timing.delay(retries, None)).await;
                     }
                     retries += 1;
@@ -1853,6 +1856,7 @@ impl<C: Credentials> Client<C> {
                     if retries < self.timing.max_retries
                         && self.takes_resend(&failure.error, resent) =>
                 {
+                    let _waiting = Waiting::begin();
                     sleep(self.timing.delay(retries, None)).await;
                     retries += 1;
                 }

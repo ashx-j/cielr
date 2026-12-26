@@ -79,7 +79,7 @@ Memory of the cielR process, read from `/proc/<pid>/smaps_rollup`, in MiB of pri
 | cielR on the Claude route, next to Claude Code | 4 |
 
 - The request body is written to the connection as it is built, with each image read from its file in pieces, so the peak does not grow with the images.
-- On Linux, cielR's own heap (`heap.rs`) gives most of the memory a peak leaves free back while the thread works on. Nothing has to ask for it at the end of a turn.
+- On Linux, cielR's own heap (`heap.rs`) gives most of the memory a peak leaves free back while the thread works on. During a turn of a native route it holds that back for the next request, until the turn ends or waits for anything but the model or local files (`kept.rs`).
 
 Claude Code processes, on the Claude route:
 

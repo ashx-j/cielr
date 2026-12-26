@@ -14,6 +14,7 @@ use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
 use super::stdio::Out;
+use crate::kept::Waiting;
 use crate::session::record::arrived;
 
 pub struct Peer {
@@ -87,6 +88,7 @@ impl Peer {
         // The waiter may be dropped first, such as a permission request a cancel settled. Its
         // answer then finds no one and is ignored.
         let _forget = Forget(self, id);
+        let _waiting = Waiting::begin();
         answer.await.ok().flatten()
     }
 

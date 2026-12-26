@@ -1,16 +1,17 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::hint::black_box;
 use std::process::{Command, ExitStatus};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, fs, io, slice, thread};
 
 use super::{
     Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
-    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
+    MOST_WAITS, MOVED, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -114,6 +115,15 @@ impl Random {
     }
 }
 
+/// Has the heap hold pages or release them, now and then. Either may come first.
+fn hold_or_release(heap: &Heap, random: &mut Random) {
+    match random.below(16) {
+        0 => heap.hold(),
+        1 => heap.release(),
+        _ => {}
+    }
+}
+
 /// Takes, resizes and frees blocks at random, and checks that each keeps its bytes.
 fn churn(heap: &Heap, seed: u64) {
     let mut random = Random(seed);
@@ -139,6 +149,7 @@ fn churn(heap: &Heap, seed: u64) {
             }
             _ => blocks.swap_remove(random.below(blocks.len())).free(heap),
         }
+        hold_or_release(heap, &mut random);
     }
     for block in blocks {
         block.free(heap);
@@ -158,7 +169,7 @@ fn chunks(state: &Part) -> usize {
         chunk = head.next;
     }
     assert_eq!((kept, empty), (state.kept, state.empty));
-    assert!(state.unneeded <= kept && (state.locked || kept <= MOST_KEPT));
+    assert!(state.unneeded + state.owed <= kept && (state.locked || kept <= MOST_KEPT));
     chunks
 }
 
@@ -195,6 +206,8 @@ fn threads_share_a_heap_and_leave_it_empty() {
 
 #[test]
 fn threads_free_each_others_blocks() {
+    // Threads are in other parts too, so `release` has to look there.
+    MOVED.fetch_add(1, Relaxed);
     let heap = Heap::new();
     let (mut senders, mut receivers): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::channel()).unzip();
     senders.rotate_left(1);
@@ -217,6 +230,7 @@ fn threads_free_each_others_blocks() {
                         block.resize(heap, random.size());
                     }
                     block.free(heap);
+                    hold_or_release(heap, &mut random);
                     if step % 64 == 0 {
                         heap.look();
                     }
@@ -408,7 +422,7 @@ fn a_run_grows_and_shrinks_in_place() {
 }
 
 /// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
-fn piece(state: &mut Part) -> usize {
+fn piece(state: &mut Part, holds: &AtomicIsize) -> usize {
     let mut fresh = 0;
     let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
         let (start, zero) = state.pages(count);
@@ -420,10 +434,129 @@ fn piece(state: &mut Part) -> usize {
         let (chunk, offset) = chunk_of(start);
         unsafe {
             state.free_pages(chunk, offset / PAGE, count);
-            state.count_free();
+            state.count_free(holds);
         }
     }
     fresh
+}
+
+/// Takes and drops small blocks, `count` times. Another one has to stay in their slab.
+fn small_work(state: &mut Part, holds: &AtomicIsize, count: usize) {
+    for _ in 0..count {
+        let block = state.block(0);
+        unsafe { state.free_block(block, 0) };
+        state.count_free(holds);
+    }
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn a_release_leaves_the_pages_that_would_have_stayed_without_a_hold() {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Take(usize),
+        FreeOldest,
+        SmallWork(usize),
+    }
+    use Step::*;
+    let checks = |count| SmallWork(count * CHECK_EVERY);
+    for (steps, kept) in [
+        // The last pages came after the check that found the others unneeded.
+        (
+            [
+                Take(64),
+                FreeOldest,
+                checks(1),
+                Take(20),
+                checks(2),
+                FreeOldest,
+            ],
+            28,
+        ),
+        // With the held pages, they are more than `MOST_KEPT`.
+        (
+            [
+                Take(64),
+                Take(64),
+                FreeOldest,
+                checks(3),
+                checks(0),
+                FreeOldest,
+            ],
+            72,
+        ),
+    ] {
+        for holds in [false, true] {
+            let heap = Heap::new();
+            if holds {
+                heap.hold();
+            }
+            let mut state = heap.lock(0);
+            state.block(0);
+            let mut runs = VecDeque::new();
+            for step in steps {
+                match step {
+                    Take(count) => runs.push_back((state.pages(count).0, count)),
+                    FreeOldest => {
+                        let (start, count) = runs.pop_front().unwrap();
+                        let (chunk, offset) = chunk_of(start);
+                        unsafe { state.free_pages(chunk, offset / PAGE, count) };
+                        state.count_free(&heap.holds);
+                    }
+                    SmallWork(count) => small_work(&mut state, &heap.holds, count),
+                }
+            }
+            drop(state);
+            if holds {
+                heap.release();
+            }
+            assert_eq!(heap.lock(0).kept, kept, "with a hold: {holds}");
+        }
+    }
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn a_turn_keeps_its_pages_until_it_waits_and_then_has_what_it_would_without_holding_any() {
+    // Part 1 is one that a thread moved to.
+    MOVED.fetch_add(1, Relaxed);
+    for part in [0, 1] {
+        for work in [0, 10, CHECK_EVERY, 2 * CHECK_EVERY, 3 * CHECK_EVERY, 1000] {
+            let (heap, in_turn) = (Heap::new(), Heap::new());
+            let rounds = |heap: &Heap| {
+                let mut state = heap.lock(part);
+                (0..5).fold(0, |fresh, _| {
+                    let more = piece(&mut state, &heap.holds);
+                    small_work(&mut state, &heap.holds, work);
+                    fresh + more
+                })
+            };
+            let kept = |heap: &Heap| heap.lock(part).kept;
+            in_turn.hold();
+            for heap in [&heap, &in_turn] {
+                heap.lock(part).block(0);
+                rounds(heap);
+            }
+            rounds(&heap);
+            assert_eq!(rounds(&in_turn), 0, "pages went back after {work}");
+            in_turn.release();
+            assert_eq!(kept(&in_turn), kept(&heap), "a wait after {work}");
+            // While it waits, 2 calls end next to each other.
+            in_turn.release();
+            in_turn.hold();
+            rounds(&heap);
+            rounds(&in_turn);
+            assert_eq!(kept(&in_turn), kept(&heap), "work of {work} in a wait");
+            chunks(&in_turn.lock(part));
+            in_turn.hold();
+            rounds(&in_turn);
+            assert_eq!(
+                rounds(&in_turn),
+                0,
+                "pages went back after a wait and {work}"
+            );
+        }
+    }
 }
 
 #[cfg_attr(miri, ignore = "no page goes back")]
@@ -435,9 +568,9 @@ fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
     let first = Block::new(&heap, small, false, 1);
     // From the second time on, 1 run starts with the pages that stayed.
     for fresh in [6, 5, 5] {
-        assert_eq!(piece(&mut heap.lock(0)), fresh);
+        assert_eq!(piece(&mut heap.lock(0), &heap.holds), fresh);
         for _ in 0..100 {
-            assert_eq!(piece(&mut heap.lock(0)), 0);
+            assert_eq!(piece(&mut heap.lock(0), &heap.holds), 0);
         }
         assert_eq!(heap.lock(0).kept, 52);
         for _ in 0..3 * CHECK_EVERY {

@@ -64,6 +64,7 @@ use super::secrets::{Secrets, named_arguments};
 use super::stdio::{ServerCommand, Stdio};
 use crate::http::{self, Answer, BadHeader, Headers, Request, Url};
 use crate::identity;
+use crate::kept;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_ANSWERS_AT_ONCE, MCP_CALL_TIMEOUT,
     MCP_ERROR_MAX_CHARS, MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT,
@@ -716,10 +717,13 @@ impl Transport {
         kind: Kind<'_>,
         deadline: Instant,
     ) -> Result<Option<Box<RawValue>>, Failure> {
-        match self {
-            Self::Http(http) => http.send(body, id, kind, deadline).await,
-            Self::Stdio(stdio) => stdio.send(body, id, kind, deadline).await,
-        }
+        let send = async {
+            match self {
+                Self::Http(http) => http.send(body, id, kind, deadline).await,
+                Self::Stdio(stdio) => stdio.send(body, id, kind, deadline).await,
+            }
+        };
+        kept::waiting(send).await
     }
 
     /// The protocol versions a server may choose.
