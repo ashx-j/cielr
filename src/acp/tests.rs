@@ -80,6 +80,7 @@ fn replay_initialize() {
 #[test]
 fn replay_new_and_prompt() {
     replay("new-and-prompt");
+    replay("plain/new-and-prompt");
 }
 
 #[test]
@@ -201,7 +202,7 @@ fn replay(case: &str) {
 // The rest of phase 2's tests this slice covers
 // ---------------------------------------------------------------------------------------------
 
-const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"t3-code"},"clientCapabilities":{}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741824,"result":"<any>"}}"#;
 
 /// `session/new` as request 1073741825 in `<cwd>`, its answer and its commands, with the
@@ -209,6 +210,10 @@ const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":107
 const NEW_SESSION: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741825,"method":"session/new","params":{"cwd":"<any>","mcpServers":[]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741825,"result":{"sessionId":"<session:main>","configOptions":"<any>"}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>"}}}"#;
+
+/// `INITIALIZE` of a client that is not Ciel.
+const PLAIN_INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741824,"result":"<any>"}}"#;
 
 /// The client's lines and cielR's, one JSON object per line, as `reference/wire/` writes them.
 fn script(parts: &[&str]) -> String {
@@ -3840,6 +3845,8 @@ struct Acp {
     forms: bool,
     /// The client takes `compaction_update`.
     compactions: bool,
+    /// The client's name in `initialize`: Ciel's, unless a test sets another.
+    client: &'static str,
 }
 
 impl Acp {
@@ -3907,6 +3914,7 @@ impl Acp {
             stdout,
             forms: true,
             compactions: false,
+            client: "t3-code",
         }
     }
 
@@ -4021,7 +4029,8 @@ impl Acp {
         }
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": capabilities}}),
+            "params": {"protocolVersion": 1, "clientInfo": {"name": self.client},
+                "clientCapabilities": capabilities}}),
         ])
         .await;
         assert_eq!(self.next().await["result"]["protocolVersion"], 1);

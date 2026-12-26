@@ -168,6 +168,12 @@ cielR sends `compaction_update` only when the client's capabilities include `ses
 
 Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). It does not implement `session/load`, `session/set_model` or `session/set_mode`.
 
+## ACP: other clients
+
+cielR works with any ACP client. What a client offers in `initialize` decides what cielR sends it. The other sections describe Ciel, and say where another client gets something else.
+
+**What only Ciel gets.** cielR knows Ciel by `clientInfo.name`, which is `t3-code`. The name decides these things and nothing else. A new entry needs the owner's approval.
+
 ## ACP: config options
 
 `session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.
@@ -539,9 +545,11 @@ Phase 2 adds a sidecar file to each case, `<case>.model.json`, with the fake mod
 | `background`, `background-wake` | phase 0 | phase 6 |
 | `background-stop`, `background-wake-error` | none | phase 6 |
 
-Both agents test against these files. When the contract changes, the fixture changes in the same commit.
+`reference/wire/plain/` holds the exchanges of a client that is not Ciel, in the same format. They start with the `initialize` that Zed sends, and their request ids are strings. Only cielR tests against them.
 
-**When `wireVersion` goes up.** It is 1 until the first cielR release has shipped, whatever changes before. After that, each pull request that adds, removes or changes a method, a field or a value on the wire raises `reference/wire/VERSION` by 1. A change of wording in a message or a title does not. A higher number does not say that an older client breaks, only that the contract differs. An `initialize` answer without the field comes from a development build older than the field.
+Both agents test against the files of `reference/wire/` itself. When the contract changes, the fixture changes in the same commit.
+
+**When `wireVersion` goes up.** It is 1 until the first cielR release has shipped, whatever changes before. After that, each pull request that adds, removes or changes a method, a field or a value that Ciel can see on the wire raises `reference/wire/VERSION` by 1. A change of wording in a message or a title does not. A higher number does not say that an older client breaks, only that the contract differs. An `initialize` answer without the field comes from a development build older than the field.
 
 ## Answers to Ciel
 

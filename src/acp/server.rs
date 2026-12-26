@@ -58,10 +58,6 @@ pub struct Agent<E: Engine> {
     closes: Cell<usize>,
     /// Signalled when one of them was answered.
     closed: Notify,
-    /// The client offered the `session.compaction` capability in `initialize`.
-    compaction: Cell<bool>,
-    /// The client offered the `session.notices` capability in `initialize`.
-    notices: Cell<bool>,
     /// The session the last `session/new` made, until it has a prompt. A fork drops it.
     unprompted: RefCell<Option<String>>,
 }
@@ -84,8 +80,6 @@ impl<E: Engine + 'static> Agent<E> {
             sessions: RefCell::new(HashMap::new()),
             closes: Cell::new(0),
             closed: Notify::new(),
-            compaction: Cell::new(false),
-            notices: Cell::new(false),
             unprompted: RefCell::new(None),
         }
     }
@@ -190,9 +184,7 @@ impl<E: Engine + 'static> Agent<E> {
         let agent = self.clone();
         match request {
             ClientRequest::Initialize(initialize) => {
-                (self.compaction).set(initialize.client_capabilities.compaction());
-                (self.notices).set(initialize.client_capabilities.notices());
-                (self.peer.forms).set(initialize.client_capabilities.forms());
+                self.peer.client.set(initialize.client());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
@@ -469,8 +461,6 @@ impl<E: Engine + 'static> Agent<E> {
             thread,
             catalog,
             models,
-            compaction: self.compaction.get(),
-            notices: self.notices.get(),
         }));
         self.sessions
             .borrow_mut()

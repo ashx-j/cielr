@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
 use super::agent::{AgentNotification, AgentRequest, SessionNotification};
+use super::client::Client;
 use super::json;
 use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
@@ -22,8 +23,7 @@ pub struct Peer {
     next_id: Cell<i64>,
     /// cielR's requests that wait for their answer: the result, or `None` for an error.
     waiting: RefCell<HashMap<i64, oneshot::Sender<Option<Received>>>>,
-    /// The client's `initialize` offered `elicitation.form`, so cielR may ask questions.
-    pub forms: Cell<bool>,
+    pub client: Cell<Client>,
 }
 
 /// The result of one of cielR's requests.
@@ -39,7 +39,7 @@ impl Peer {
             out,
             next_id: Cell::new(0),
             waiting: RefCell::new(HashMap::new()),
-            forms: Cell::new(false),
+            client: Cell::default(),
         }
     }
 

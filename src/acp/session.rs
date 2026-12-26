@@ -66,10 +66,6 @@ pub struct Session<T> {
     pub thread: T,
     catalog: Arc<Catalog>,
     models: RefCell<Models>,
-    /// The client takes `compaction_update`.
-    compaction: bool,
-    /// The client takes `notice`.
-    notices: bool,
     mode: Cell<Mode>,
     answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
@@ -265,10 +261,6 @@ pub struct Activation<T> {
     pub thread: T,
     pub catalog: Arc<Catalog>,
     pub models: Models,
-    /// The client offered the `session.compaction` capability.
-    pub compaction: bool,
-    /// The client offered the `session.notices` capability.
-    pub notices: bool,
 }
 
 impl<T: Thread + 'static> Session<T> {
@@ -278,8 +270,6 @@ impl<T: Thread + 'static> Session<T> {
             thread,
             catalog,
             mut models,
-            compaction,
-            notices,
         } = activation;
         let settings = thread.settings();
         models.include(&settings.model);
@@ -294,8 +284,6 @@ impl<T: Thread + 'static> Session<T> {
             id: thread.id().to_owned(),
             catalog,
             models: RefCell::new(models),
-            compaction,
-            notices,
             mode: Cell::new(settings.mode),
             thread,
             answers: RefCell::new(Answers::default()),
@@ -908,7 +896,7 @@ impl<T: Thread + 'static> Session<T> {
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
     async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
-        if view.cancelled.get().is_some() || !self.peer.forms.get() {
+        if view.cancelled.get().is_some() || !self.peer.client.get().forms {
             return None;
         }
         let form = questions::request(&self.id, call_id, questions);
@@ -1047,7 +1035,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.models.borrow_mut().learn_window(model, tokens);
             }
             Event::Notice { title, description } => {
-                if !session.notices {
+                if !session.peer.client.get().notices {
                     return;
                 }
                 let notice = SessionUpdate::Notice {
@@ -1058,7 +1046,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.update(view, notice);
             }
             Event::Compaction { id, state } => {
-                if !session.compaction {
+                if !session.peer.client.get().compactions {
                     return;
                 }
                 let (status, summary, error) = match state {
