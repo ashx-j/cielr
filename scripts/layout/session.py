@@ -1,4 +1,4 @@
-"""Plays Ciel, the providers and MCP servers for the shipped `cielr`, whose functions and constants
+"""Plays Ciel, Zed, the providers and MCP servers for the shipped `cielr`, whose functions and constants
 `layout.py` notes: session.py <cielr binary> <name of a play in PLAYS>
 Prints how many MiB of the binary the process held in some states.
 
@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -375,10 +376,13 @@ def proxy():
 class Ciel:
     """Ciel's side of a running `cielr acp`. Its messages are those of `reference/wire/`."""
 
+    exchange = "close-and-resume.ndjson"
+    own_env = {"CIEL_THREAD_ID": "thread-1"}
+
     def __init__(self, scratch, provider, work, route, pipes=False, program="cielr", **env):
         self.scratch, self.provider, self.work, self.route = scratch, provider, work, route
         env = {"HOME": f"{scratch}/user", "CIELR_HOME": f"{scratch}/home", "PATH": f"{scratch}/user/.local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-               "CIEL_THREAD_ID": "thread-1", **({KEYS[route]: "sk-layout"} if route in KEYS else {}), **env}
+               **self.own_env, **({KEYS[route]: "sk-layout"} if route in KEYS else {}), **env}
         self.errors = open(scratch / "stderr", "w+")
         # Ciel runs on Node, which gives a child sockets. Most other clients give it pipes.
         ours, theirs = ((), (subprocess.PIPE,) * 2) if pipes else zip(socket.socketpair(), socket.socketpair())
@@ -391,7 +395,7 @@ class Ciel:
         self.heard, self.news, self.number, self.choice = [], threading.Condition(), 1 << 30, "allow_once"
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
-        lines = (json.loads(line)["message"] for line in open(WIRE / "close-and-resume.ndjson") if '"from":"client"' in line)
+        lines = (json.loads(line)["message"] for line in open(WIRE / self.exchange) if '"from":"client"' in line)
         self.fixture = {line["method"]: line["params"] for line in lines}
         self.call("initialize", self.fixture["initialize"])
 
@@ -547,6 +551,25 @@ class Ciel:
         self.process.stdin.close()
         # What reads its constants with valgrind lives on until here.
         self.reader.join(PATIENCE)
+
+
+class Zed(Ciel):
+    """A client without Ciel's additions, as Zed 1.33.0 is in crates/agent_servers/src/acp/v1.rs and crates/agent_ui/src/conversation_view.rs."""
+
+    exchange = "plain/list-load-delete.ndjson"
+    own_env = {}
+
+    def ask(self, method, params):
+        number = str(uuid.uuid4())
+        self.send(method, params, id=number)
+        return lambda: self.wait(lambda message: message.get("id") == number and "method" not in message)
+
+    def activate(self, method, **more):
+        result = self.call(method, {**more, "cwd": str(self.work.folder), "mcpServers": []})
+        self.session = result.get("sessionId", more.get("sessionId"))
+
+    def prompt(self, text, *blocks, told=None):
+        return self.ask("session/prompt", {"sessionId": self.session, "prompt": [{"type": "text", "text": text}, *blocks]})
 
 
 def bare(start, work, write):
@@ -782,6 +805,46 @@ def claude_empty(start, work, write):
     again.end()
 
 
+def in_zed(start):
+    """Starts threads of Zed, which talks to its agents through pipes."""
+    return functools.partial(Zed, *start.args, "chatgpt", pipes=True)
+
+
+def zed_empty(start, work, write):
+    zed = in_zed(start)()
+    zed.activate("session/new")
+    zed.show("empty thread in Zed")
+    zed.end()
+
+
+def zed_reopened(start, work, write):
+    """Zed has cielR send the whole history of a thread again."""
+    session, *_ = chatgpt.thread_150k(work.folder.parent / "home", work.folder, work.rng, write)
+    zed = in_zed(start)()
+    zed.activate("session/load", sessionId=session)
+    zed.show("reopened thread in Zed")
+    zed.end()
+
+
+def zed(start, work, write):
+    start = in_zed(start)
+    zed = start()
+    zed.activate("session/new")
+    zed.turn("Repair the parser.", [work.grep(), work.read(8000)], [work.edit()], [work.write(), work.bash()], [write(800)])
+    zed.show("Zed thread after a turn")
+    zed.option("mode", "full")
+    zed.turn("And now?", [("todo_write", {"todos": [{"content": "Test it", "status": "in_progress"}]})], [work.edit(), work.bash()], ["Done."])
+    zed.stopped("Rewrite it all.")
+    zed.turn("Go on.", 403, ends="error")
+    zed.end()
+
+    again = start()
+    again.call("session/list", {})
+    again.activate("session/load", sessionId=zed.session)
+    again.turn("Read it again.", [work.read(10000)], [write(800)])
+    again.end()
+
+
 def claude(start, work, write):
     start = signed_in(start, work)
     ciel, told = start(), write(5000)
@@ -823,7 +886,7 @@ TOOLS = {
     "todo_write": lambda work: ("todo_write", {"todos": [{"content": "Test it", "status": "in_progress"}]}),
 }
 # What threads do before their first prompt, the simplest first.
-STARTS = {"bare": bare, "empty": empty, "reopened": reopened, "claude_empty": claude_empty}
+STARTS = {"bare": bare, "empty": empty, "reopened": reopened, "claude_empty": claude_empty, "zed_empty": zed_empty, "zed_reopened": zed_reopened}
 # From what most threads do to what few do, because the list keeps this order.
 PLAYS = {
     **STARTS,
@@ -837,6 +900,7 @@ PLAYS = {
     "openai": functools.partial(other_route, "openai"),
     "anthropic": functools.partial(other_route, "anthropic"),
     "claude": claude,
+    "zed": zed,
 }
 
 
