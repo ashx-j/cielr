@@ -6,8 +6,8 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::sync::Arc;
 
-use base64::Engine;
 use memchr::{memchr, memchr_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -17,7 +17,6 @@ use super::{
     CancelSignal, Content, Private, ToolContext, ToolOutput, count, refuse_special, resolve,
     text_output,
 };
-use crate::image::BASE64;
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -124,7 +123,7 @@ fn read_image(
             Content::Text(format!("Read image file [{mime_type}]")),
             Content::Image {
                 mime_type,
-                data: BASE64.encode(&bytes),
+                data: Arc::new(bytes),
             },
         ],
         ..ToolOutput::default()
@@ -300,6 +299,7 @@ impl<'a> Lines<'a> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::json;
@@ -446,7 +446,7 @@ mod tests {
                 out.content[1],
                 Content::Image {
                     mime_type: "image/png",
-                    data: "iVBORw0KGgpJRU5E".into()
+                    data: Arc::new(b"\x89PNG\r\n\x1a\nIEND".to_vec())
                 }
             );
         });
