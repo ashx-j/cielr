@@ -27,6 +27,8 @@ pub struct Tcp {
     written: usize,
     /// How often it may still be read.
     reads_left: usize,
+    /// How many bytes the system took.
+    sent: u64,
 }
 
 pub struct Tls {
@@ -51,6 +53,7 @@ impl Link {
             queue: Vec::new(),
             written: 0,
             reads_left: usize::MAX,
+            sent: 0,
         })
     }
 
@@ -120,6 +123,14 @@ impl Link {
         }
     }
 
+    /// How many bytes left cielR on this connection, the ones of TLS among them.
+    pub fn sent(&self) -> u64 {
+        match self {
+            Link::Tcp(tcp) => tcp.sent,
+            Link::Tls(tls) => tls.under.sent(),
+        }
+    }
+
     pub fn is_flushed(&self) -> bool {
         match self {
             Link::Tcp(tcp) => tcp.queue.is_empty(),
@@ -143,7 +154,11 @@ impl Link {
     ) -> Poll<io::Result<usize>> {
         ready!(self.poll_flush(cx))?;
         match self {
-            Link::Tcp(tcp) => Pin::new(&mut tcp.stream).poll_write_vectored(cx, parts),
+            Link::Tcp(tcp) => {
+                let sent = ready!(Pin::new(&mut tcp.stream).poll_write_vectored(cx, parts))?;
+                tcp.sent += sent as u64;
+                Poll::Ready(Ok(sent))
+            }
             Link::Tls(tls) => {
                 let queued = tls.queue(parts)?;
                 match tls.poll_flush(cx) {
@@ -161,7 +176,10 @@ impl Tcp {
             let rest = &self.queue[self.written..];
             match ready!(Pin::new(&mut self.stream).poll_write(cx, rest))? {
                 0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                sent => self.written += sent,
+                sent => {
+                    self.written += sent;
+                    self.sent += sent as u64;
+                }
             }
         }
         // A large body leaves nothing behind on an idle connection.
@@ -197,7 +215,10 @@ impl Tls {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Poll::Ready(Err(error)),
                 Ok(0) => {
-                    self.end(cx);
+                    // A request that still waits would go out with the end.
+                    if !self.session.wants_write() {
+                        self.end(cx);
+                    }
                     return Poll::Ready(Ok(0));
                 }
                 Ok(read) => {
@@ -228,7 +249,9 @@ impl Tls {
             read => read?,
         };
         let processed = self.session.process_new_packets();
-        if self.session.wants_write() && !self.session.is_handshaking() || processed.is_err() {
+        let ended = (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
+        let answers = self.session.wants_write() && !self.session.is_handshaking() && !ended;
+        if answers || processed.is_err() {
             // The answer to a key update, or the alert that says why the connection ends. It goes
             // out if the socket takes it now, and an error of it shows at the next read.
             let _ = self.poll_flush(cx);
