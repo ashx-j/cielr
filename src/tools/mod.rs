@@ -571,4 +571,16 @@ pub(crate) mod test_support {
                 .is_some_and(|rest| rest.starts_with('Z')),
         }
     }
+
+    /// Waits until `pid` is gone, for a process whose group was killed: only the group's leader is
+    /// waited for, and the others still need a processor to end.
+    pub async fn gone(pid: u32) {
+        let ends = async {
+            while !dead(pid) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ends).await;
+        assert!(ended.is_ok(), "process {pid} still runs");
+    }
 }
