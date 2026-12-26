@@ -278,7 +278,7 @@ pub const SIGNED_OUT_ENV: &str = "CIELR_TEST_MCP_SIGNED_OUT";
 pub fn stdio_entry(starts: &std::path::Path) -> Value {
     serde_json::json!({
         "command": std::env::current_exe().unwrap(),
-        "args": ["mcp::testkit::stdio_child", "--exact", "--ignored", "--nocapture"],
+        "args": ["mcp::testkit::stdio_child", "--exact", "--ignored", "--quiet", "--nocapture"],
         "env": {STARTS_ENV: starts, SECRET_ENV: "token-very-secret"},
     })
 }
