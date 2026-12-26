@@ -1470,6 +1470,7 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
         assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
         assert_eq!(failed.cause(), why);
+        assert_eq!(failed.is_final(), why.ends_with("required"));
         server.join().unwrap();
     }
 }

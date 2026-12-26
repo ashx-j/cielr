@@ -141,6 +141,14 @@ impl Client {
         Ok(Client::with(config, Proxies::default()))
     }
 
+    /// A client whose requests to `https` addresses go through the proxy at `address`.
+    #[cfg(test)]
+    pub fn through(address: &str) -> Client {
+        let config = tls::client_config().expect("the certificates load");
+        let proxies = Proxies::of_variables(&[("HTTPS_PROXY", address)]);
+        Client::with(Some(config), proxies)
+    }
+
     fn with(config: Option<ClientConfig>, proxies: Proxies) -> Client {
         Client(Arc::new(Shared {
             tls: config.map(Tls::from),
@@ -564,6 +572,15 @@ impl Error {
             Error::Unusable(..) => "builder error",
             Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
+        }
+    }
+
+    /// Whether the same request would fail the same way again.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Error::Unusable(..) => true,
+            Error::Connect(_, cause) => connect::is_final(cause),
+            Error::Stale(..) | Error::Send(..) | Error::Body(_) => false,
         }
     }
 

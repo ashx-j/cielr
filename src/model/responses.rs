@@ -1995,6 +1995,9 @@ impl<C: Credentials> Client<C> {
             }
             Err(NoAnswer::Http(error)) => {
                 let lead = "The connection to the provider failed";
+                if error.is_final() {
+                    return Err(stream.fatal(lead, Some(error.to_string())));
+                }
                 return Err(unanswered(lead, Some(error.to_string())));
             }
             Err(NoAnswer::Deadline(what)) => {
@@ -3041,6 +3044,32 @@ mod tests {
             assert_eq!(error.class, ErrorClass::Internal);
             assert!(!error.retryable);
             assert!(started.elapsed() < Duration::from_millis(500));
+        });
+    }
+
+    #[test]
+    fn a_proxy_that_wants_a_sign_in_is_asked_once() {
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let asked = tokio::spawn(async move {
+                let mut asked = 0;
+                while let Ok(Ok((mut stream, _))) =
+                    timeout(Duration::from_secs(1), listener.accept()).await
+                {
+                    asked += 1;
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(b"HTTP/1.1 407 No\r\n\r\n").await;
+                }
+                asked
+            });
+            let credentials = FakeCredentials::new("old");
+            let http = http::Client::through(&proxy);
+            let client = Client::new(http, "https://model.test/", credentials, fast());
+            let error = send_text(&client, &[user("hi")]).await.0.unwrap_err();
+            assert_eq!(error.class, ErrorClass::Internal);
+            assert!(!error.retryable);
+            assert_eq!(asked.await.unwrap(), 1);
         });
     }
 
