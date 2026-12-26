@@ -163,6 +163,7 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
         (acp.client, acp.compactions) = ("zed", true);
         let session = acp.new_session(&scratch).await;
         let mut live = Vec::new();
+        let mut context = Value::Null;
         for (id, mode, text) in [
             (10, "full", "/fix the parser"),
             (20, "full", "/compact"),
@@ -185,6 +186,8 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
             acp.send(&[prompt]).await;
             let lines = acp.lines_until(|line| line["id"] == id + 1).await;
             assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
+            let usage = lines.iter().rfind(|line| kind(line) == "usage_update");
+            context = usage.unwrap()["params"]["update"].clone();
             live.extend(shown(&lines));
         }
         let started = (live.iter())
@@ -232,6 +235,9 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
             let (answer, updates) = lines.split_last().unwrap();
             assert!(answer["result"]["configOptions"].is_array(), "{answer}");
             assert_eq!(kind(&acp.next().await), "available_commands_update");
+            let usage = acp.next().await;
+            assert_eq!(usage["params"]["update"], context, "{usage}");
+            assert!(usage["params"].get("_meta").is_none());
             assert!(
                 updates
                     .iter()
@@ -260,7 +266,7 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
         let text = text.replace(",\"failed\":true", "");
         fs::write(&log, text.replace(",\"failed\":false", "")).unwrap();
         let lines = ask(&mut acp, "session/load", named).await;
-        acp.next().await;
+        acp.next_where(|line| kind(line) == "usage_update").await;
         let results = lines.iter().map(|line| &line["params"]["update"]);
         let results = results.filter(|update| {
             update["sessionUpdate"] == "tool_call_update"
@@ -301,7 +307,7 @@ fn a_call_that_another_process_runs_is_not_failed_until_that_process_is_gone() {
         acp.initialize().await;
         let mut last = async || {
             let lines = ask(&mut acp, "session/load", named(&scratch, &session)).await;
-            acp.next().await;
+            acp.next_where(|line| kind(line) == "usage_update").await;
             assert_eq!(shown(&lines)[0]["content"]["text"], "Wait.");
             let mut last = BTreeMap::new();
             for update in lines.iter().map(|line| &line["params"]["update"]) {
