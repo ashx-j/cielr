@@ -9,8 +9,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, body, done, engine, engine_over, fast, input, message, new_thread,
-    new_thread_with, open, prompt, settings, turn,
+    CREATED, LIMIT, Scratch, UNREADABLE_SIGN_IN, body, done, engine, engine_over, fast, input,
+    message, new_thread, new_thread_with, open, prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
@@ -308,21 +308,26 @@ fn a_summary_request_that_never_left_goes_out_whole_the_next_time() {
         thread.close().await.unwrap();
         sink.take();
 
-        // cielR speaks no SOCKS, so nothing goes out.
-        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
-        let engine_there = engine_over(
-            http::Client::through("socks5://127.0.0.1:1"),
-            &scratch,
-            "https://model.test/".to_owned(),
-            Rc::new(RefCell::new(accounts)),
-            Api::ChatGpt,
-            fast(),
-        );
+        // cielR speaks no SOCKS, and without a sign-in it sends nothing either.
         let id = thread.id();
-        let there = engine_there.resume(id, settings(None)).await.unwrap();
-        assert!(there.compact(None, &sink).await.result.is_err());
-        assert_eq!(compactions(&sink.take()), ["failed"]);
-        there.close().await.unwrap();
+        for (proxy, token) in [
+            ("socks5://127.0.0.1:1", "token"),
+            ("http://127.0.0.1:1", UNREADABLE_SIGN_IN),
+        ] {
+            let accounts = HashMap::from([("default".to_owned(), token.to_owned())]);
+            let engine_there = engine_over(
+                http::Client::through(proxy),
+                &scratch,
+                "https://model.test/".to_owned(),
+                Rc::new(RefCell::new(accounts)),
+                Api::ChatGpt,
+                fast(),
+            );
+            let there = engine_there.resume(id, settings(None)).await.unwrap();
+            assert!(there.compact(None, &sink).await.result.is_err());
+            assert_eq!(compactions(&sink.take()), ["failed"]);
+            there.close().await.unwrap();
+        }
 
         let engine = engine(&scratch, &server);
         let back = engine.resume(id, settings(None)).await.unwrap();
@@ -916,6 +921,33 @@ fn a_refusal_names_compact_only_while_an_image_of_a_tool_result_goes_out() {
         size_image(&scratch, thread.id(), "1.png", 21);
         let refused = say(&thread, "left out", &sink).await.unwrap_err();
         assert!(!refused.message.contains("/compact"), "{refused:?}");
+    });
+}
+
+#[test]
+fn a_thread_with_a_lost_image_names_compact_which_removes_it() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            answer("Seen.", 100),
+            answer("SUMMARY", 100),
+            answer("Works again.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "look", &sink).await, Ok(Stop::EndTurn));
+        let blobs = log_path(&scratch, thread.id()).with_extension("blobs");
+        fs::remove_file(blobs.join("1.png")).unwrap();
+
+        let failure = say(&thread, "again", &sink).await.unwrap_err();
+        assert!(failure.message.contains("Could not read"), "{failure:?}");
+        assert!(failure.message.contains("/compact removes"), "{failure:?}");
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
     });
 }
 

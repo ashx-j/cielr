@@ -177,13 +177,16 @@ impl std::error::Error for NoProxySignIn {}
 /// Whether every other try to connect fails like this: a proxy that wants another sign-in, a SOCKS
 /// proxy (`first_hop`), or a server whose certificate fails its check.
 pub fn is_final(cause: &io::Error) -> bool {
-    cause.get_ref().is_some_and(|inner| {
-        let is_refused = matches!(
-            inner.downcast_ref(),
-            Some(rustls::Error::InvalidCertificate(_))
-        );
-        is_refused || inner.is::<NoProxySignIn>() || cause.kind() == io::ErrorKind::Unsupported
-    })
+    is_untrusted(cause)
+        || cause.get_ref().is_some_and(|inner| {
+            inner.is::<NoProxySignIn>() || cause.kind() == io::ErrorKind::Unsupported
+        })
+}
+
+/// Whether the server's certificate failed its check.
+pub fn is_untrusted(cause: &io::Error) -> bool {
+    let inner = cause.get_ref().and_then(|inner| inner.downcast_ref());
+    matches!(inner, Some(rustls::Error::InvalidCertificate(_)))
 }
 
 /// Asks the proxy at the end of `link` for a connection to the server of `url`.

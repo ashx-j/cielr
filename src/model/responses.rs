@@ -36,15 +36,15 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Unsent, Usage};
 use crate::http::{
     self, Answer, BadUrl, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url,
 };
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
-    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_LONG_ATTEMPT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE,
+    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1239,9 +1239,7 @@ impl Stream {
             Some(_) => "The provider went silent mid-stream",
             None => "The provider sent no event in time",
         };
-        let mut failure = self.broken(lead, None);
-        failure.error.silent = self.last_event.is_some();
-        failure
+        self.broken(lead, None)
     }
 
     /// The connection broke off or went silent after the provider had the request. Retried only
@@ -1405,8 +1403,8 @@ pub(super) fn classify(
             code: code.map(str::to_owned),
             param: field("param").map(str::to_owned),
             before_stream: false,
-            unsent: false,
-            silent: false,
+            unsent: None,
+            long: false,
         },
         next,
     }
@@ -1485,10 +1483,10 @@ pub(crate) fn iso_8601(unix: i64) -> String {
     )
 }
 
-/// Marks an error as coming before any request reached the provider: `reached` says whether an
-/// earlier attempt of the same request got a stream, so the provider already had the prompt.
-fn before_stream(mut error: ModelError, reached: bool) -> ModelError {
-    error.before_stream = !reached;
+/// Marks an error as coming before any attempt of its request went out.
+fn before_attempts(mut error: ModelError) -> ModelError {
+    error.before_stream = true;
+    error.unsent = Some(Unsent::Way);
     error
 }
 
@@ -1544,6 +1542,8 @@ pub struct Timing {
     /// long at random.
     pub backoff: Duration,
     pub max_retries: u32,
+    /// An attempt that broke after more than this is `ModelError::long`.
+    pub long: Duration,
 }
 
 impl Default for Timing {
@@ -1555,6 +1555,7 @@ impl Default for Timing {
             between_events: MODEL_BETWEEN_EVENTS,
             backoff: MODEL_BACKOFF,
             max_retries: MODEL_RETRIES,
+            long: MODEL_LONG_ATTEMPT,
         }
     }
 }
@@ -1698,7 +1699,7 @@ impl<C: Credentials> Client<C> {
         let read = timeout(self.timing.first_event * tries, read).await;
         read.map_err(|_| {
             let late = Stream::default().broken("The provider did not answer in time", None);
-            before_stream(late.error, false)
+            before_attempts(late.error)
         })
     }
 
@@ -1750,9 +1751,9 @@ impl<C: Credentials> Client<C> {
     }
 
     /// How many resends in a row an answer gets that failed with `error`, after the provider may
-    /// have worked on it. A silent stream took minutes already.
+    /// have worked on it.
     fn resends(&self, error: &ModelError) -> u32 {
-        if error.silent { 1 } else { self.api.resends() }
+        if error.long { 1 } else { self.api.resends() }
     }
 
     async fn send_on(
@@ -1766,7 +1767,7 @@ impl<C: Credentials> Client<C> {
             Some(token) => token,
             None => {
                 let token = self.credentials.token().await;
-                token.map_err(|error| before_stream(error, false))?
+                token.map_err(before_attempts)?
             }
         };
         let (mut retries, mut resends) = (0, 0);
@@ -1774,7 +1775,8 @@ impl<C: Credentials> Client<C> {
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
         loop {
-            let first_event = Instant::now() + self.timing.first_event;
+            let started = Instant::now();
+            let first_event = started + self.timing.first_event;
             let with = With {
                 token: &token,
                 first_event,
@@ -1785,17 +1787,19 @@ impl<C: Credentials> Client<C> {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
+            failure.error.long = started.elapsed() > self.timing.long;
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
-            sent |= !failure.error.unsent;
-            failure.error.unsent = !sent;
+            sent |= failure.error.unsent.is_none();
+            failure.error.unsent = failure.error.unsent.filter(|_| !sent);
             match failure.next {
                 Next::Refresh if renewable => {
                     renewable = false;
-                    token = self
-                        .refresh(&token)
-                        .await
-                        .map_err(|error| before_stream(error, reached))?;
+                    token = self.refresh(&token).await.map_err(|error| ModelError {
+                        before_stream: !reached,
+                        unsent: (!sent).then_some(Unsent::Way),
+                        ..error
+                    })?;
                 }
                 Next::Retry(asked) if retries < self.timing.max_retries => {
                     let asks = asked.is_some() || failure.error.class == ErrorClass::RateLimit;
@@ -1870,7 +1874,7 @@ impl<C: Credentials> Client<C> {
             let before_stream = failure.error.before_stream;
             failure = stream.unreadable(&path, &error);
             failure.error.before_stream = before_stream;
-            failure.error.unsent = true;
+            failure.error.unsent = Some(Unsent::Content);
         }
         Err(failure)
     }
@@ -2015,11 +2019,20 @@ impl<C: Credentials> Client<C> {
             failure
         };
         let mut response = answer.map_err(|why| {
+            let why_unsent = match why {
+                NoAnswer::Body(..) => Unsent::Content,
+                _ => Unsent::Way,
+            };
             let mut failure = match why {
                 NoAnswer::Body(path, error) => stream.unreadable(&path, &error),
-                NoAnswer::Http(error @ http::Error::Unusable(..)) => {
+                NoAnswer::Http(
+                    error @ (http::Error::Unusable(..) | http::Error::Untrusted(..)),
+                ) => {
                     let lead = "The connection to the provider cannot work";
-                    stream.fatal(lead, Some(error.to_string()))
+                    let mut failure = stream.fatal(lead, Some(error.to_string()));
+                    // Another network or a corrected clock can help.
+                    failure.error.retryable = matches!(error, http::Error::Untrusted(..));
+                    failure
                 }
                 NoAnswer::Http(error) => {
                     let mut failure = unanswered(CONNECTION_FAILED, Some(error.to_string()));
@@ -2035,7 +2048,7 @@ impl<C: Credentials> Client<C> {
                     unanswered(&lead, None)
                 }
             };
-            failure.error.unsent = unsent;
+            failure.error.unsent = unsent.then_some(why_unsent);
             failure
         })?;
         stream.request_id = request_id(response.headers());
@@ -2124,6 +2137,7 @@ mod tests {
             between_events: Duration::from_secs(2),
             backoff: Duration::from_millis(20),
             max_retries: 3,
+            ..Timing::default()
         }
     }
 
@@ -2923,24 +2937,29 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_that_went_silent_is_asked_for_1_more_time() {
+    fn an_attempt_that_broke_after_a_long_time_is_resent_once() {
         run(LIMIT, async {
             let begun = || Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED]));
             let silent = || Reply::Sse(vec![begun(), Part::Hang]);
             let cut = || Reply::Sse(vec![begun(), Part::Cut]);
-            for (api, replies, requests) in [
-                (Api::ChatGpt, vec![silent(), hello()], 2),
-                (Api::ChatGpt, vec![silent(), silent(), hello()], 2),
-                (Api::OpenAi, vec![silent(), silent(), hello()], 2),
-                (Api::ChatGpt, vec![cut(), cut(), cut(), hello()], 4),
+            let late = || {
+                let wait = Part::Delay(Duration::from_millis(1200));
+                Reply::Sse(vec![begun(), wait, Part::Cut])
+            };
+            for (replies, requests) in [
+                (vec![silent(), hello()], 2),
+                (vec![silent(), silent(), hello()], 2),
+                (vec![late(), late(), hello()], 2),
+                (vec![cut(), cut(), cut(), hello()], 4),
             ] {
                 let answers = replies.len() == requests;
                 let server = FakeServer::start(replies).await;
                 let timing = Timing {
-                    between_events: Duration::from_millis(200),
+                    between_events: Duration::from_millis(1500),
+                    long: Duration::from_secs(1),
                     ..fast()
                 };
-                let client = client(server.url(), timing).on(api);
+                let client = client(server.url(), timing);
                 let (result, _) = send_text(&client, &[user("hi")]).await;
                 assert_eq!(result.is_ok(), answers, "{result:?}");
                 assert_eq!(server.seen().len(), requests);

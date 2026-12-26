@@ -194,14 +194,24 @@ pub struct ModelError {
     /// token to send. The provider then never got the prompt, which the contract's `kept` rule
     /// reads. A timeout waiting for the answer counts as no answer.
     pub before_stream: bool,
-    /// The provider never had the whole request of any attempt, so it did no work.
-    pub unsent: bool,
-    /// The stream had begun and then went silent until its deadline.
-    pub silent: bool,
+    /// The provider never had the whole request of any attempt, so it did no work. Holds why the
+    /// last one did not get out.
+    pub unsent: Option<Unsent>,
+    /// The last attempt ran for over `MODEL_LONG_ATTEMPT`.
+    pub long: bool,
+}
+
+/// Why a request did not get out whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// Its own content: an image file or a part of the session log cannot be read.
+    Content,
+    /// The way to the provider: the connection, the proxy or the sign-in.
+    Way,
 }
 
 impl ModelError {
-    /// An error with no reset time, no provider code or param, and the last 3 false.
+    /// An error with no reset time, no provider code or param, and the last 3 unset.
     pub fn new(class: ErrorClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -211,8 +221,8 @@ impl ModelError {
             code: None,
             param: None,
             before_stream: false,
-            unsent: false,
-            silent: false,
+            unsent: None,
+            long: false,
         }
     }
 }

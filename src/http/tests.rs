@@ -15,7 +15,8 @@ use rustls::{
 
 use super::proxy::Scheme;
 use super::*;
-use crate::model::testkit::run;
+use crate::model::responses::{self, Timing};
+use crate::model::testkit::{FakeCredentials, run};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -1294,17 +1295,18 @@ fn a_connection_that_gets_free_goes_to_the_request_that_waits_and_its_own_is_kep
 
 #[test]
 fn a_certificate_for_another_name_or_from_nobody_fails() {
+    let refuse_client = |listener: TcpListener| {
+        let mut stream = secured(accept(&listener));
+        assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
+    };
     let ask = |config: ClientConfig, host: &str| {
-        let (port, _server) = serve(|listener| {
-            let mut stream = secured(accept(&listener));
-            assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
-        });
+        let (port, _server) = serve(refuse_client);
         let client = Client::with(Some(config), Proxies::default());
         let request = Request::new("GET", url(format!("https://{host}:{port}/")));
         run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err()
     };
     let other_name = ask(trusting(), "127.0.0.1");
-    assert!(matches!(other_name, Error::Unusable(..)), "{other_name:?}");
+    assert!(matches!(other_name, Error::Untrusted(..)), "{other_name:?}");
     assert!(
         other_name.cause().contains("certificate not valid"),
         "{}",
@@ -1316,6 +1318,26 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
         "{}",
         nobody.cause()
     );
+
+    // A model request is not sent again, but the user can try later. A second try would find
+    // nobody at the port.
+    let (port, _server) = serve(refuse_client);
+    let client = responses::Client::new(
+        Client::with(Some(trusting()), Proxies::default()),
+        format!("https://127.0.0.1:{port}/"),
+        FakeCredentials::new("token"),
+        Timing::default(),
+    );
+    let request = responses::Request {
+        prefix: b"{",
+        items: &[],
+    };
+    let failed = run(LIMIT, async {
+        client.send(&request, |_| ()).await.map(drop)
+    })
+    .unwrap_err();
+    assert!(failed.message.contains("not valid"), "{failed}");
+    assert!(failed.retryable);
 }
 
 /// Without the message that ends TLS in order, anyone on the way may have cut the body.

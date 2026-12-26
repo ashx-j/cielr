@@ -92,6 +92,9 @@ const SLOW_SIGN_IN: &str = "slow";
 /// A registration that needs a refresh, which ends once `Accounts` has its token.
 const DUE_SIGN_IN: &str = "due";
 
+/// A token in `Accounts` that stands for a sign-in file nobody can read.
+const UNREADABLE_SIGN_IN: &str = "unreadable";
+
 /// The credentials of one registration, read from `Accounts` at each request.
 struct Account {
     accounts: Accounts,
@@ -105,6 +108,10 @@ impl Credentials for Account {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let token = token();
+        if token.as_deref() == Some(UNREADABLE_SIGN_IN) {
+            let message = "cielR could not use its sign-in file.";
+            return Err(ModelError::new(ErrorClass::Internal, false, message));
+        }
         token.ok_or_else(|| {
             let message = format!(
                 "{} is signed out. Run cielr login chatgpt.",
@@ -144,6 +151,7 @@ fn fast() -> Timing {
         between_events: Duration::from_secs(2),
         backoff: Duration::from_millis(20),
         max_retries: 1,
+        ..Timing::default()
     }
 }
 
@@ -1293,6 +1301,52 @@ fn two_steers_in_one_request_are_both_kept_while_its_response_streams() {
                 Seen::Usage { turn_end: true },
             ]
         );
+    });
+}
+
+#[test]
+fn a_steered_prompt_answered_during_silent_thinking_survives_a_break_and_a_resend() {
+    let scratch = Scratch::new();
+    let thinks = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
+    run(LIMIT, async {
+        let breaks = Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, thinks])),
+            Chunk::Delay(Duration::from_millis(500)),
+            Chunk::Cut,
+        ]);
+        let list = answer(&[call("call_1", "ls", json!({}))]);
+        let replies = vec![list, breaks, text_answer("o", "k"), text_answer("o", "k")];
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let requests_when_kept = Cell::new(0);
+        let sink = Listen::new(|event| {
+            match event {
+                Event::ToolRunning { .. } => {
+                    thread.steer(prompt(2, "use teal")).unwrap();
+                    thread.steer(prompt(3, "use amber")).unwrap();
+                }
+                Event::Kept { prompt: 2 } => requests_when_kept.set(server.seen().len()),
+                _ => {}
+            }
+            record(&seen, &event);
+        });
+        let ended = thread.turn(prompt(1, "list"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(requests_when_kept.get(), 2, "before the break");
+        let seen = seen.into_inner();
+        for prompt in 1..=3 {
+            let kept = seen.iter().filter(|seen| **seen == Seen::Kept(prompt));
+            assert_eq!(kept.count(), 1, "{seen:?}");
+        }
+        assert_eq!(body(&server, 1), body(&server, 2), "the same request again");
+
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 3)).unwrap();
+        for text in ["use teal", "use amber"] {
+            assert_eq!(sent.matches(text).count(), 1, "{sent}");
+        }
     });
 }
 

@@ -27,7 +27,7 @@ use crate::limits::{
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
-use crate::model::{Credentials, ModelError, Usage};
+use crate::model::{Credentials, ModelError, Unsent, Usage};
 use crate::prompt::repeats::hash;
 use crate::session::history::Ahead;
 use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
@@ -150,9 +150,10 @@ struct CompactionInfo<'a> {
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
-    /// later request too. A log that cannot be read stops `/compact` as well.
+    /// later request too. So would one whose file cannot be read. A log that cannot be read stops `/compact` as well.
     pub(super) fn name_way_out(&self, error: ModelError) -> Failure {
-        let refused = error.class == ErrorClass::Internal && !error.retryable && !error.unsent;
+        let no_way = error.unsent == Some(Unsent::Way);
+        let refused = error.class == ErrorClass::Internal && !error.retryable && !no_way;
         let log = self.thread.paths.log();
         let in_log = error.message.contains(&*log.to_string_lossy());
         let failure = Failure::from(error);
@@ -766,7 +767,7 @@ fn unpaid(error: &ModelError, model_began: bool) -> bool {
         error.class,
         ErrorClass::Auth | ErrorClass::UsageLimit | ErrorClass::RateLimit | ErrorClass::Overloaded
     );
-    let not_answered = error.before_stream && (error.retryable || error.unsent);
+    let not_answered = error.before_stream && (error.retryable || error.unsent.is_some());
     !model_began && (turned_away || not_answered)
 }
 
