@@ -15,7 +15,7 @@
 //! stops the search within one read of the file.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
@@ -98,7 +98,8 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     let mut found = Found::default();
     let mut buffer = vec![0; READ_BYTES];
     if metadata.is_file() {
-        let shown = root.file_name().unwrap_or_default().to_string_lossy();
+        let name = root.file_name().unwrap_or_default();
+        let shown = || name.to_string_lossy().into_owned();
         search.file(root, &shown, &mut buffer, &mut found, cancel)?;
     } else if is_dir {
         for entry in Walk::all(root, private, globs) {
@@ -108,7 +109,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
             if !entry.kind.is_file() {
                 continue;
             }
-            let shown = relative(root, &entry.path);
+            let shown = || relative(root, &entry.path);
             search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
@@ -174,7 +175,7 @@ impl Search {
     fn file(
         &self,
         path: &Path,
-        shown: &str,
+        shown: &dyn Fn() -> String,
         buffer: &mut Vec<u8>,
         found: &mut Found,
         cancel: &CancelSignal,
@@ -185,14 +186,19 @@ impl Search {
         let mut pieces = Pieces::new(file, buffer, cancel);
         let mut matches = Matches::new(self, shown, found);
         while let Some(piece) = pieces.next()? {
-            let nul = memchr(0, piece);
-            let text = &piece[..nul.map_or(piece.len(), |nul| line_start(piece, nul))];
+            matches.number = piece.lines_before;
+            let nul = memchr(0, &piece.text[piece.checked..]).map(|nul| piece.checked + nul);
+            let end = nul.map_or(piece.text.len(), |nul| line_start(piece.text, nul));
+            let text = &piece.text[..end];
             let (mut at, mut block) = (0, Block::default());
             while at < text.len() {
                 let hit = match matches.at_limit() {
                     true => text.len(),
                     false => self.pattern.next_line(text, at, &mut block),
                 };
+                if hit == text.len() && self.context == 0 {
+                    break;
+                }
                 let context = context_start(text, at, hit, self.context);
                 while at <= hit && at < text.len() {
                     if at < context && matches.waiting.is_empty() {
@@ -222,7 +228,7 @@ impl Search {
 struct Matches<'a> {
     search: &'a Search,
     /// The file's path as the output shows it.
-    shown: &'a str,
+    shown: LazyCell<String, &'a dyn Fn() -> String>,
     found: &'a mut Found,
     /// The bytes `found` held before this file, to go back to when the file turns out binary.
     kept: usize,
@@ -240,10 +246,10 @@ struct Matches<'a> {
 }
 
 impl<'a> Matches<'a> {
-    fn new(search: &'a Search, shown: &'a str, found: &'a mut Found) -> Self {
+    fn new(search: &'a Search, shown: &'a dyn Fn() -> String, found: &'a mut Found) -> Self {
         Matches {
             search,
-            shown,
+            shown: LazyCell::new(shown),
             kept: found.text.len(),
             found,
             matches: 0,
@@ -275,10 +281,10 @@ impl<'a> Matches<'a> {
     /// Adds the file's next line. `true` when the search of the file is over.
     fn add(&mut self, line: &[u8], is_match: bool) -> bool {
         self.number += 1;
-        let (shown, number, context) = (self.shown, self.number, self.search.context);
+        let (number, context) = (self.number, self.search.context);
         if context == 0 {
             if is_match {
-                let _ = write!(self.found.text, "{shown}:{number}: ");
+                let _ = write!(self.found.text, "{}:{number}: ", *self.shown);
                 push_shown(&mut self.found.text, line, &mut self.long_lines);
                 self.found.text.push('\n');
                 self.matches += 1;
@@ -286,6 +292,7 @@ impl<'a> Matches<'a> {
             return self.at_limit() || self.found.bytes() > TOOL_RESULT_MAX_BYTES;
         }
 
+        let shown = self.shown.as_str();
         let mut text = std::mem::take(&mut self.spare);
         text.clear();
         push_shown(&mut text, line, &mut self.long_lines);
@@ -615,7 +622,19 @@ struct Pieces<'a> {
     /// The bytes of the file in `buffer`, and how many of them `next` returned.
     filled: usize,
     returned: usize,
+    /// How many of them surely hold no NUL byte.
+    checked: usize,
+    /// How many lines of the file `buffer` held before.
+    lines_before: usize,
     state: Reading,
+}
+
+struct Piece<'a> {
+    text: &'a [u8],
+    /// How many bytes at its start surely hold no NUL byte.
+    checked: usize,
+    /// How many lines of the file come before it.
+    lines_before: usize,
 }
 
 #[derive(PartialEq)]
@@ -636,6 +655,8 @@ impl<'a> Pieces<'a> {
             cancel,
             filled: 0,
             returned: 0,
+            checked: 0,
+            lines_before: 0,
             state: Reading::Start,
         }
     }
@@ -644,11 +665,14 @@ impl<'a> Pieces<'a> {
     /// `GREP_LINE_MAX_BYTES` is cut to that and is the last one of its piece. `None` at the end of
     /// the file, on a read error, and when the first bytes hold a NUL byte. Fails on cancel,
     /// checked once per read.
-    fn next(&mut self) -> Result<Option<&[u8]>, String> {
-        self.buffer.copy_within(self.returned..self.filled, 0);
-        self.filled -= self.returned;
-        self.returned = 0;
-        while self.returned == 0 && self.state != Reading::End {
+    fn next(&mut self) -> Result<Option<Piece<'_>>, String> {
+        // With enough room the next bytes go behind the returned ones. In most files none come, and
+        // then nobody needs to know how many lines were returned.
+        let room = self.buffer.len() - self.filled;
+        if self.state == Reading::LongLine || room < READ_BYTES / 2 {
+            self.drop_returned();
+        }
+        while self.state != Reading::End {
             if self.cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
@@ -656,43 +680,71 @@ impl<'a> Pieces<'a> {
                 let size = (2 * self.filled).clamp(READ_BYTES, GREP_LINE_MAX_BYTES);
                 self.buffer.resize(size, 0);
             }
-            let start = self.filled;
-            let end = self.buffer.len().min(start + READ_BYTES);
+            let end = self.buffer.len().min(self.filled + READ_BYTES);
             // A read error ends the file without the line it is in.
-            let Ok(read) = self.file.read(&mut self.buffer[start..end]) else {
+            let Ok(read) = self.file.read(&mut self.buffer[self.filled..end]) else {
                 self.state = Reading::End;
                 break;
             };
-            let new = &self.buffer[start..start + read];
-            match self.state {
-                _ if read == 0 => {
-                    self.returned = self.filled;
-                    self.state = Reading::End;
+            if read == 0 {
+                self.state = Reading::End;
+                if self.returned == self.filled {
                     break;
                 }
+                self.drop_returned();
+                return Ok(Some(self.piece(self.filled)));
+            }
+            self.filled += read;
+            self.drop_returned();
+            let start = self.filled - read;
+            let new = &self.buffer[start..self.filled];
+            match self.state {
                 Reading::Start if memchr(0, new).is_some() => {
                     self.state = Reading::End;
                     break;
                 }
+                Reading::Start => self.checked = read,
                 Reading::LongLine => {
                     let Some(newline) = memchr(b'\n', new) else {
+                        self.filled = start;
                         continue;
                     };
-                    self.buffer.copy_within(newline + 1..read, 0);
-                    self.filled = read - newline - 1;
+                    let rest = start + newline + 1;
+                    self.buffer.copy_within(rest..self.filled, start);
+                    self.filled -= newline + 1;
                 }
-                _ => self.filled += read,
+                _ => {}
             }
             self.state = Reading::Lines;
-            let new = &self.buffer[start..self.filled];
-            if let Some(newline) = memrchr(b'\n', new) {
-                self.returned = start + newline + 1;
-            } else if self.filled == GREP_LINE_MAX_BYTES {
-                self.returned = self.filled;
+            if let Some(newline) = memrchr(b'\n', &self.buffer[start..self.filled]) {
+                return Ok(Some(self.piece(start + newline + 1)));
+            }
+            if self.filled == GREP_LINE_MAX_BYTES {
                 self.state = Reading::LongLine;
+                return Ok(Some(self.piece(self.filled)));
             }
         }
-        Ok((self.returned > 0).then(|| &self.buffer[..self.returned]))
+        Ok(None)
+    }
+
+    /// Returns the bytes up to `end`.
+    fn piece(&mut self, end: usize) -> Piece<'_> {
+        self.returned = end;
+        Piece {
+            text: &self.buffer[..end],
+            checked: self.checked.min(end),
+            lines_before: self.lines_before,
+        }
+    }
+
+    fn drop_returned(&mut self) {
+        if self.returned > 0 {
+            self.lines_before += count_lines(&self.buffer[..self.returned]);
+            self.buffer.copy_within(self.returned..self.filled, 0);
+            self.filled -= self.returned;
+            self.checked = self.checked.saturating_sub(self.returned);
+            self.returned = 0;
+        }
     }
 }
 
@@ -1129,9 +1181,82 @@ mod tests {
         let (mut buffer, cancel) = (Vec::new(), CancelSignal::default());
         let mut pieces = super::Pieces::new(file, &mut buffer, &cancel);
         let line = pieces.next().unwrap().unwrap();
-        assert_eq!(line.len(), crate::limits::GREP_LINE_MAX_BYTES);
-        assert_eq!(pieces.next(), Ok(Some(b"next\n".as_slice())));
-        assert_eq!(pieces.next(), Ok(None));
+        assert_eq!(line.text.len(), crate::limits::GREP_LINE_MAX_BYTES);
+        let next = pieces.next().unwrap().unwrap();
+        assert_eq!((next.text, next.lines_before), (b"next\n".as_slice(), 1));
+        assert!(pieces.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_of_any_size_gives_what_its_lines_give() {
+        let scratch = Scratch::new();
+        let path = scratch.path("a.txt");
+        let mut numbers = Numbers(23);
+        let mut buffer = vec![0; super::READ_BYTES];
+        let mut found = 0;
+        for _ in 0..600 {
+            let sizes = [
+                0,
+                40,
+                4096,
+                32 << 10,
+                33 << 10,
+                64 << 10,
+                65 << 10,
+                200 << 10,
+            ];
+            let size = sizes[numbers.below(sizes.len())] + numbers.below(3);
+            let long = numbers.below(4) == 0;
+            let hits = 1 + size / 5;
+            let mut text = Vec::new();
+            while text.len() < size {
+                let length = match long && numbers.below(9) == 0 {
+                    true => numbers.below(50_000),
+                    false => numbers.below(60),
+                };
+                text.resize(text.len() + length, b'x');
+                if numbers.below(hits / 30 + 1) == 0 {
+                    text.extend(b"needle");
+                }
+                text.extend(numbers.pick(&["\n", "\n", "\n", "\r\n"]).as_bytes());
+            }
+            text.truncate(size);
+            if size > 0 && numbers.below(6) == 0 {
+                text[numbers.below(size)] = 0;
+            }
+            write_file(&path, &text);
+            let context = numbers.below(3);
+            let search = super::Search {
+                context,
+                ..search("needle")
+            };
+            let mut ours = super::Found::default();
+            let cancel = CancelSignal::default();
+            (search.file(&path, &|| "a.txt".into(), &mut buffer, &mut ours, &cancel)).unwrap();
+
+            let mut lines: Vec<&[u8]> = text.split(|byte| *byte == b'\n').collect();
+            lines.pop_if(|line| line.is_empty());
+            let mut expected = String::new();
+            for at in 0..lines.len() {
+                if text.contains(&0) || memchr::memmem::find(lines[at], b"needle").is_none() {
+                    continue;
+                }
+                for near in at.saturating_sub(context)..(at + context + 1).min(lines.len()) {
+                    let mark = if near == at { ':' } else { '-' };
+                    expected += &format!("a.txt{mark}{}{mark} ", near + 1);
+                    super::push_shown(
+                        &mut expected,
+                        super::without_ending(lines[near]),
+                        &mut false,
+                    );
+                    expected.push('\n');
+                }
+            }
+            assert!(expected.len() < crate::limits::TOOL_RESULT_MAX_BYTES);
+            assert_eq!(ours.text, expected, "{size} bytes, context {context}");
+            found += ours.matches;
+        }
+        assert!(found > 2000, "{found}");
     }
 
     #[test]
@@ -1168,7 +1293,7 @@ mod tests {
         search("x")
             .file(
                 &path,
-                "a.txt",
+                &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
                 &CancelSignal::default(),
@@ -1194,7 +1319,7 @@ mod tests {
         search
             .file(
                 &path,
-                "a.txt",
+                &|| "a.txt".into(),
                 &mut Vec::new(),
                 &mut found,
                 &CancelSignal::default(),
@@ -1213,7 +1338,13 @@ mod tests {
         let cancel = CancelSignal::default();
         cancel.cancel();
         let mut found = super::Found::default();
-        let result = search("x").file(&path, "a.txt", &mut Vec::new(), &mut found, &cancel);
+        let result = search("x").file(
+            &path,
+            &|| "a.txt".into(),
+            &mut Vec::new(),
+            &mut found,
+            &cancel,
+        );
         assert_eq!(result, Err("Operation aborted".into()));
     }
 
