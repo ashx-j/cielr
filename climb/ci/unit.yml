@@ -1,0 +1,28 @@
+name: climb unit
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: write, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          set -o pipefail
+          curl -fsSL --retry 5 -o zig.tar.xz https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          export ZIG="$RUNNER_TEMP/zig/zig"; mkdir -p out; root=$PWD; git init -q "$RUNNER_TEMP/src"; cd "$RUNNER_TEMP/src"
+          git fetch -q --depth 1 https://github.com/ashx-j/cielr "@BINARIES@" && git checkout -q FETCH_HEAD && rustup toolchain install >/dev/null 2>&1
+          export CIELR_SKIP_CLAUDE_TESTS=1; code=0; cargo test --no-run 2>&1 | tail -60 | tee "$root/out/build.txt" || exit 1
+          cargo clippy --all-targets -- -D warnings 2>&1 | tail -80 | tee "$root/out/clippy.txt" || code=1
+          cargo test 2>&1 | grep -v "\.\.\. ok$" | tail -300 | tee "$root/out/off.txt" || code=1
+          CIELR_WEBSOCKET=on cargo test 2>&1 | grep -v "\.\.\. ok$" | tail -600 | tee "$root/out/on.txt" || code=1
+          exit $code
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: unit, path: out, retention-days: 7 }
+      - if: always()
+        run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"
