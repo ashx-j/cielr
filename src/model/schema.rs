@@ -169,11 +169,11 @@ impl<'r> Rewrite<'r> {
                     _ => Fields::default(),
                 };
                 inner.add_properties(branch.properties);
-                required = Some(match required {
-                    None => branch.required,
-                    Some(others) if key == "allOf" => &others | &branch.required,
-                    Some(others) => &others & &branch.required,
-                });
+                match &mut required {
+                    None => required = Some(branch.required),
+                    Some(others) if key == "allOf" => others.extend(branch.required),
+                    Some(others) => others.retain(|name| branch.required.contains(name)),
+                }
             }
             fields.required.extend(required.unwrap_or_default());
         }
