@@ -360,6 +360,12 @@ impl<T: Thread + 'static> Session<T> {
         let value = |value: &str, name: &str| ConfigValue {
             value: value.to_owned(),
             name: name.to_owned(),
+            description: None,
+        };
+        let details = !self.peer.client.get().ciel;
+        let mode = |mode: &Mode| ConfigValue {
+            description: details.then(|| mode.description().to_owned()),
+            ..value(mode.id(), mode.label())
         };
         let mut options = vec![select(
             "model",
@@ -385,7 +391,7 @@ impl<T: Thread + 'static> Session<T> {
             "Mode",
             ConfigCategory::Mode,
             self.mode.get().id(),
-            Mode::ALL.iter().map(|m| value(m.id(), m.label())).collect(),
+            Mode::ALL.iter().map(mode).collect(),
         ));
         options
     }
@@ -786,7 +792,8 @@ impl<T: Thread + 'static> Session<T> {
         self.update(view, SessionUpdate::AgentMessageChunk { content });
     }
 
-    /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed.
+    /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed. Only
+    /// Ciel takes a size of 0 as unknown.
     fn send_marked(
         &self,
         view: &View,
@@ -796,6 +803,11 @@ impl<T: Thread + 'static> Session<T> {
     ) {
         view.named.set(true);
         view.ended.set(view.ended.get() || turn_end);
+        if matches!(update, SessionUpdate::UsageUpdate { size: 0, .. })
+            && !self.peer.client.get().ciel
+        {
+            return;
+        }
         let id = view.id.borrow();
         let mark = id.as_deref().map(|id| CielrMeta {
             cielr: TurnMark {
@@ -805,6 +817,13 @@ impl<T: Thread + 'static> Session<T> {
             },
         });
         self.send(update, mark);
+    }
+
+    fn card<'a>(&self, call: &ToolCall<'a>) -> agent::ToolCall<'a> {
+        match self.peer.client.get().ciel {
+            true => cards::tool_call(call),
+            false => cards::detailed_tool_call(call),
+        }
     }
 
     fn send(&self, update: SessionUpdate<'_>, meta: Option<CielrMeta<TurnMark<'_>>>) {
@@ -863,7 +882,7 @@ impl<T: Thread + 'static> Session<T> {
             name: name.to_owned(),
             kind,
         };
-        let mut tool_call = cards::tool_call(call);
+        let mut tool_call = self.card(call);
         if !self.peer.client.get().ciel {
             tool_call.content = cards::asked_change(call).await;
         }
@@ -1030,11 +1049,15 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.answer_kept(view);
             }
             Event::ToolCall(call) => {
-                session.update(view, SessionUpdate::ToolCall(cards::tool_call(&call)));
+                session.update(view, SessionUpdate::ToolCall(session.card(&call)));
             }
             Event::ToolRunning { call_id } => {
                 let running = SessionUpdate::ToolCallUpdate(cards::running(call_id));
                 session.update(view, running);
+            }
+            Event::ToolOutput { call_id, text } => {
+                let output = cards::printed(call_id, text, session.fences_output());
+                session.update(view, SessionUpdate::ToolCallUpdate(output));
             }
             Event::ToolDone { call_id, output } => {
                 let done = SessionUpdate::ToolCallUpdate(cards::done(
@@ -1159,6 +1182,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
 
     async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
         self.session.ask(self.view, call_id, questions).await
+    }
+
+    fn shows_output(&self) -> bool {
+        !self.session.peer.client.get().ciel
     }
 
     fn approves_for_good(&self) -> bool {

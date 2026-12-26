@@ -320,7 +320,8 @@ mod tests {
         let start = r#"{"command": "sleep 0.5; exit 7", "background": true}"#;
         let input = Input::parse(tools::find("bash"), start);
         let cancel = CancelSignal::default();
-        tools::run(input, tools::MayChange::Nothing, "call_1", context, &cancel).await;
+        let may = tools::MayChange::Nothing;
+        tools::run(input, may, "call_1", context, &cancel, None).await;
         let task = context.commands.running().remove(0).0;
         let started = Record::BackgroundStart(context.commands.started(&task).unwrap());
         thread.0.lock_log().await.unwrap();

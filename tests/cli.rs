@@ -140,3 +140,15 @@ fn a_failed_status_refresh_exits_1_with_nothing_on_stdout() {
     let printed: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(printed["state"], "uninitialized");
 }
+
+#[test]
+fn a_client_signs_in_by_adding_its_argument_to_acp() {
+    let out = Command::new(BIN)
+        .args(["acp", "--route", "openai", "--login"])
+        .env("CIELR_HOME", std::env::temp_dir().join("cielr-cli-no-home"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("so nothing was saved"), "{stderr}");
+}
