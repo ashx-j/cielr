@@ -3488,14 +3488,41 @@ fn a_permission_request_shows_no_private_file() {
 }
 
 #[test]
-fn a_permission_request_shows_the_change_of_a_file_that_is_not_there() {
+fn a_permission_request_shows_the_change_of_a_file_that_it_cannot_show() {
     let scratch = Scratch::new();
+    let long = "one\ntwo\n".repeat(40_000);
+    for name in ["long.txt", "longer.txt"] {
+        scratch.write(&format!("work/{name}"), &long);
+    }
+    scratch.write("work/other.txt", "three\n");
     run(LIMIT, async {
-        let calls = json!([
-            {"name": "write", "arguments": {"path": "new.txt", "content": "new\n"}},
-            {"name": "edit", "arguments": {"path": "gone.txt", "edits": [
-                {"oldText": "one", "newText": "1"}, {"oldText": "two", "newText": "2"}]}},
-        ]);
+        let write =
+            |path: &str| json!({"name": "write", "arguments": {"path": path, "content": "new\n"}});
+        let edit = |path: &str| {
+            json!({"name": "edit", "arguments": {"path": path, "edits": [
+                {"oldText": "one", "newText": "1"}, {"oldText": "two", "newText": "2"}]}})
+        };
+        let replacements = json!(["one\n...\ntwo", "1\n...\n2"]);
+        let shown = [
+            (write("new.txt"), json!([[null, "new\n"]])),
+            (
+                write("long.txt"),
+                json!([
+                    [null, "new\n"],
+                    "This replaces a file whose present text is not shown."
+                ]),
+            ),
+            (edit("gone.txt"), json!([replacements])),
+            (edit("other.txt"), json!([replacements])),
+            (
+                edit("longer.txt"),
+                json!([
+                    replacements,
+                    "This changes a file whose present text is not shown."
+                ]),
+            ),
+        ];
+        let calls = Value::from_iter(shown.iter().map(|(call, _)| call.clone()));
         let replies = vec![calls_reply(0, calls), text_reply("Fine.")];
         let server = FakeServer::start(replies).await;
         let mut acp = Acp::start(&scratch, &server).await;
@@ -3503,16 +3530,14 @@ fn a_permission_request_shows_the_change_of_a_file_that_is_not_there() {
         let session = acp.new_session(&scratch).await;
         acp.send(&[prompt_request(3, &session, "Change them.")])
             .await;
-        for changes in [
-            json!([[null, "new\n"]]),
-            json!([["one\n...\ntwo", "1\n...\n2"]]),
-        ] {
+        for (_, expected) in shown {
             let asked = acp.next_where(asks_permission).await;
             let content = asked["params"]["toolCall"]["content"].as_array().unwrap();
-            let shown = content
-                .iter()
-                .map(|change| json!([change["oldText"], change["newText"]]));
-            assert_eq!(Value::from_iter(shown), changes);
+            let content = content.iter().map(|part| match part["type"].as_str() {
+                Some("diff") => json!([part["oldText"], part["newText"]]),
+                _ => part["content"]["text"].clone(),
+            });
+            assert_eq!(Value::from_iter(content), expected);
             acp.send(&[permission_answer(&asked, "allow_once")]).await;
         }
         acp.next_where(|line| line["id"] == 3).await;
