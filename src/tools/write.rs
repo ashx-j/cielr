@@ -1,15 +1,13 @@
 //! `write`: a whole file, with missing parent folders created.
 
-use std::fmt::Display;
 use std::fs::File;
-#[cfg(windows)]
-use std::fs::Metadata;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, open, resolve, text_output};
+use super::open::{self, Made};
+use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, resolve, text_output};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -20,38 +18,19 @@ pub struct Args {
 /// Makes `new` the content of the file at the resolved path `real`, where `path` leads (`open::rewrite`).
 /// `old` is what the file held, `None` when nobody read it. The error says what the file holds then.
 pub fn replace(path: &Path, real: &Path, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
-    let (file, is_new) = open::rewrite(path, real).map_err(|error| error.to_string())?;
-    fill(file, is_new.then_some(real), old, new)
+    let (file, made) = open::rewrite(path, real).map_err(|error| error.to_string())?;
+    fill(file, made.as_ref(), old, new)
 }
 
-/// Makes `new` the content of `file`, which `replace` made at `made_at` if it was not there. It writes
-/// over the old bytes, so a disk that is full takes nothing away, and puts them back when it fails.
-fn fill(
-    mut file: File,
-    made_at: Option<&Path>,
-    old: Option<&[u8]>,
-    new: &[u8],
-) -> Result<(), String> {
+/// Makes `new` the content of `file`. It writes over the old bytes, so a disk that is full takes
+/// nothing away, and undoes what it did when it fails.
+fn fill(mut file: File, made: Option<&Made>, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
     // Something else may have made the file longer since it was read.
     let written = (file.write_all(new)).and_then(|()| file.set_len(new.len() as u64));
     let Err(error) = written else {
         return Ok(());
     };
-    let restored = match (made_at, old) {
-        (Some(path), _) => is_at(&file, path)
-            .and_then(|is_there| match is_there {
-                true => std::fs::remove_file(path),
-                false => Ok(()),
-            })
-            .map(|()| "No file was made"),
-        (None, Some(old)) => file
-            .rewind()
-            .and_then(|()| file.write_all(old))
-            .and_then(|()| file.set_len(old.len() as u64))
-            .map(|()| "The file holds its old text"),
-        (None, None) => Err(io::Error::other("cielR could not read it before")),
-    };
-    Err(match restored {
+    Err(match undo(file, made, old) {
         Ok(state) => format!("{error}. {state}"),
         Err(why) => {
             format!("{error}. The file is damaged, since its old text could not be put back: {why}")
@@ -59,20 +38,21 @@ fn fill(
     })
 }
 
-/// Whether `path` still names `file`, and not one that took its place.
-fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-    let (open, named) = (file.metadata()?, std::fs::symlink_metadata(path)?);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((open.dev(), open.ino()) == (named.dev(), named.ino()))
+/// Removes `file` where it was `made`, or puts its `old` text back. Says which.
+pub(super) fn undo(
+    mut file: File,
+    made: Option<&Made>,
+    old: Option<&[u8]>,
+) -> io::Result<&'static str> {
+    if let Some(made) = made {
+        made.remove(&file)?;
+        return Ok("No file was made");
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        let of = |file: &Metadata| (file.creation_time(), file.last_write_time(), file.len());
-        Ok(of(&open) == of(&named))
-    }
+    let old = old.ok_or_else(|| io::Error::other("cielR could not read it before"))?;
+    file.rewind()?;
+    file.write_all(old)?;
+    file.set_len(old.len() as u64)?;
+    Ok("The file holds its old text")
 }
 
 pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
@@ -114,7 +94,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::fill;
-    use super::replace;
+    use super::{open, replace, undo};
     use crate::tools::real;
     use crate::tools::test_support::{Scratch, call, run_test, text};
 
@@ -154,6 +134,27 @@ mod tests {
             let error = write(None);
             assert!(error.contains("The file is damaged"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_new_file_that_could_not_be_filled_is_removed_and_no_other_one() {
+        let scratch = Scratch::new();
+        let (path, moved) = (scratch.path("new"), scratch.path("moved"));
+        let half_written = || {
+            let (mut file, made) = open::rewrite(&path, &real(&path).unwrap()).unwrap();
+            std::io::Write::write_all(&mut file, b"half").unwrap();
+            assert!(made.is_some());
+            (file, made)
+        };
+        let (file, made) = half_written();
+        assert_eq!(undo(file, made.as_ref(), None).unwrap(), "No file was made");
+        assert!(!path.exists());
+
+        let (file, made) = half_written();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, "another").unwrap();
+        undo(file, made.as_ref(), None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
     }
 
     #[test]

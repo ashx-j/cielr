@@ -6,7 +6,7 @@
 //! Where neither works, as in a container without `openat2` and `/proc`, the check of the path is all
 //! there is.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -41,6 +41,19 @@ pub enum Purpose {
     Reach,
 }
 
+/// Where `rewrite` made a file.
+pub struct Made {
+    folder: Folder,
+    name: OsString,
+}
+
+impl Made {
+    /// Removes `file`, which was made here, unless another one took its place.
+    pub fn remove(&self, file: &File) -> io::Result<()> {
+        self.folder.remove(&self.name, file)
+    }
+}
+
 /// Opens the file at the resolved path `real` to read it.
 pub fn read(real: &Path) -> io::Result<File> {
     let (folder, name) = split(real)?;
@@ -49,10 +62,15 @@ pub fn read(real: &Path) -> io::Result<File> {
 
 /// Opens the file at the resolved path `real`, where `path` leads, to write it anew. It keeps what the
 /// file holds. It makes a missing file, and its folders as `create_dir_all` does for the ones of
-/// `path`. The second value says whether it made the file.
-pub fn rewrite(path: &Path, real: &Path) -> io::Result<(File, bool)> {
+/// `path`. The second value is `None` for a file that was there.
+pub fn rewrite(path: &Path, real: &Path) -> io::Result<(File, Option<Made>)> {
     let (folder, name) = split(real)?;
-    let opened = Folder::at(folder, Purpose::Reach).and_then(|folder| folder.rewrite(name));
+    let open_in = |folder: Folder| {
+        let (file, is_new) = folder.rewrite(name)?;
+        let name = name.to_owned();
+        Ok((file, is_new.then_some(Made { folder, name })))
+    };
+    let opened = Folder::at(folder, Purpose::Reach).and_then(open_in);
     let Err(error) = opened else {
         return opened;
     };
@@ -65,7 +83,7 @@ pub fn rewrite(path: &Path, real: &Path) -> io::Result<(File, bool)> {
             Ok(_) => break,
         }
     }
-    make_folder(folder)?.rewrite(name)
+    make_folder(folder).and_then(open_in)
 }
 
 fn split(real: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -93,6 +111,7 @@ mod os {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
 
     use libc::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY};
@@ -239,6 +258,25 @@ mod os {
             }
         }
 
+        /// Removes `file` from this folder, where it was made as `name`, unless something else has
+        /// that name by now.
+        pub fn remove(&self, name: &OsStr, file: &File) -> io::Result<()> {
+            let found = match self.open(name, O_PATH) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                found => found?.metadata()?,
+            };
+            let made = file.metadata()?;
+            if (found.dev(), found.ino()) != (made.dev(), made.ino()) {
+                return Ok(());
+            }
+            let name = text(name)?;
+            // SAFETY: `name` ends with a zero and lives through the call.
+            match unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        }
+
         /// Opens the folder `name` in this one, and makes it if it is missing.
         pub fn make_folder(&self, name: &OsStr) -> io::Result<Folder> {
             let text = text(name)?;
@@ -335,10 +373,12 @@ mod os {
         STATUS_INVALID_PARAMETER, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileFullDirectoryInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        SYNCHRONIZE, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -386,6 +426,20 @@ mod os {
         }
     }
 
+    /// What tells `file` from every other one: its drive and its number there.
+    fn id(file: &File) -> io::Result<(u32, u32, u32)> {
+        let mut found = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is open, and Windows writes only to `found`.
+        match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok((
+                found.dwVolumeSerialNumber,
+                found.nFileIndexHigh,
+                found.nFileIndexLow,
+            )),
+        }
+    }
+
     impl Purpose {
         fn access(self) -> u32 {
             match self {
@@ -429,6 +483,32 @@ mod os {
             let options = FILE_NON_DIRECTORY_FILE;
             let (file, was_there) = self.open(name, GENERIC_WRITE, FILE_OPEN_IF, options)?;
             Ok((file, !was_there))
+        }
+
+        /// Removes `file` from this folder, where it was made as `name`, unless something else has
+        /// that name by now. It is gone once `file` is closed.
+        pub fn remove(&self, name: &OsStr, file: &File) -> io::Result<()> {
+            let found = match self.open(name, DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                found => found?.0,
+            };
+            if id(&found)? != id(file)? {
+                return Ok(());
+            }
+            let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the file is open, and Windows only reads `gone`, of the size given.
+            let removed = unsafe {
+                SetFileInformationByHandle(
+                    found.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const gone).cast(),
+                    size_of_val(&gone) as u32,
+                )
+            };
+            match removed {
+                0 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
         }
 
         /// Opens the folder `name` in this one, and makes it if it is missing.
@@ -578,7 +658,7 @@ mod tests {
     use super::*;
     use crate::tools::test_support::{Scratch, link_folder, write_file};
     use crate::tools::walk::Walk;
-    use crate::tools::write::read as read_all;
+    use crate::tools::write::{read as read_all, undo};
     use crate::tools::{CancelSignal, Input, Private, change, find, real};
 
     /// Puts `b` in the place of `a` and back, without a pause, while `calls` runs again and again.
@@ -722,6 +802,47 @@ mod tests {
         assert_eq!(fs::read_to_string(outside.join("a.txt")).unwrap(), "before");
     }
 
+    /// The same for writes that fail half way: what they undo is what they did.
+    fn failed_writes_are_undone_where_they_were_approved() {
+        let scratch = Scratch::new();
+        let folder = scratch.path("project/folder");
+        let outside = scratch.path("outside");
+        for folder in [&folder, &outside] {
+            fs::create_dir_all(folder).unwrap();
+            write_file(&folder.join("old.txt"), "before");
+        }
+        write_file(&outside.join("new.txt"), "before");
+        let link = scratch.path("link");
+        link_folder(&outside, &link);
+        let real_folder = real(&folder).unwrap();
+        let (mut undone, mut failed) = ([0, 0], 0);
+        while_swapped(&folder, &link, |call| {
+            let name = ["old.txt", "new.txt"][call % 2];
+            let Ok((mut file, made)) = rewrite(&folder.join(name), &real_folder.join(name)) else {
+                failed += 1;
+                return;
+            };
+            std::io::Write::write_all(&mut file, b"aft").unwrap();
+            let old = made.is_none().then_some(&b"before"[..]);
+            match undo(file, made.as_ref(), old) {
+                Ok(_) => undone[call % 2] += 1,
+                // The swap on Windows may be removing the folder.
+                Err(error) => assert!(cfg!(windows), "{error}"),
+            }
+        });
+        assert!(
+            undone.iter().all(|&undone| undone > 0) && failed > 0,
+            "{undone:?} undone, {failed} failed"
+        );
+        for name in ["old.txt", "new.txt"] {
+            assert_eq!(fs::read_to_string(outside.join(name)).unwrap(), "before");
+        }
+        let project = [&folder, &link]
+            .into_iter()
+            .find(|at| at.read_link().is_err());
+        assert!(!project.unwrap().join("new.txt").exists());
+    }
+
     #[test]
     fn a_link_swapped_in_leads_no_read_to_a_private_file() {
         reads_stay_out_of_private_folders();
@@ -730,6 +851,11 @@ mod tests {
     #[test]
     fn a_link_swapped_in_leads_no_change_elsewhere() {
         changes_stay_where_they_were_approved();
+    }
+
+    #[test]
+    fn a_link_swapped_in_leads_no_undone_write_elsewhere() {
+        failed_writes_are_undone_where_they_were_approved();
     }
 
     /// As in a container that knows no `openat2`.
@@ -769,6 +895,7 @@ mod tests {
         }
         reads_stay_out_of_private_folders();
         changes_stay_where_they_were_approved();
+        failed_writes_are_undone_where_they_were_approved();
     }
 
     /// What a write leaves and says is what `create_dir_all` and then `fs::write` do.
