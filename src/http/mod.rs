@@ -198,7 +198,15 @@ impl Client {
                         kept(connection)
                     }
                     opened = &mut opened => {
-                        let opened = opened.map_err(|cause| Error::Connect(url.to_string(), cause));
+                        let opened = opened.map_err(|cause| match &cause {
+                            _ if connect::is_untrusted(&cause) => {
+                                Error::Untrusted(url.to_string(), cause)
+                            }
+                            _ if connect::is_final(&cause) => {
+                                Error::Unusable(cause.to_string(), Some(url.to_string()))
+                            }
+                            _ => Error::Connect(url.to_string(), cause),
+                        });
                         (None, opened?)
                     }
                 }
@@ -552,9 +560,12 @@ impl Connected {
 /// Why a request failed. The strings are the address it went to, without a password.
 #[derive(Debug)]
 pub enum Error {
-    /// The address or a header cannot be used, so trying again is no use. The first string is why,
-    /// and only a host that no request can name brings its address.
+    /// The address, a header or the proxy cannot be used, so trying again is no use. The first
+    /// string is why, and the second the address if there is one.
     Unusable(String, Option<String>),
+    /// The server's certificate failed its check. Trying again at once is no use, but it can pass
+    /// later, such as after the sign-in page of a hotel's network or with a corrected clock.
+    Untrusted(String, io::Error),
     /// No connection, so the server got nothing.
     Connect(String, io::Error),
     /// A kept connection ended before any byte of the request left, so the server got nothing.
@@ -566,29 +577,21 @@ pub enum Error {
 }
 
 impl Error {
-    /// What failed, without the address.
+    /// What failed, without the address and the cause.
     pub fn what(&self) -> &'static str {
         match self {
-            Error::Unusable(..) => "builder error",
+            Error::Unusable(..) | Error::Untrusted(..) => "cannot send the request",
             Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
         }
     }
 
-    /// Whether the same request would fail the same way again.
-    pub fn is_final(&self) -> bool {
-        match self {
-            Error::Unusable(..) => true,
-            Error::Connect(_, cause) => connect::is_final(cause),
-            Error::Stale(..) | Error::Send(..) | Error::Body(_) => false,
-        }
-    }
-
-    /// Why, such as `Connection refused (os error 111)`.
+    /// Why, such as `Connection refused (os error 111)`. It holds no password, token or header.
     pub fn cause(&self) -> String {
         match self {
             Error::Unusable(why, _) => why.clone(),
-            Error::Connect(_, cause)
+            Error::Untrusted(_, cause)
+            | Error::Connect(_, cause)
             | Error::Stale(_, cause)
             | Error::Send(_, cause)
             | Error::Body(cause) => cause.to_string(),
@@ -600,14 +603,16 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.what())?;
         match self {
-            Error::Connect(url, _)
+            Error::Untrusted(url, _)
+            | Error::Connect(url, _)
             | Error::Stale(url, _)
             | Error::Send(url, _)
             | Error::Unusable(_, Some(url)) => {
-                write!(f, " for url ({url})")
+                write!(f, " for url ({url})")?;
             }
-            Error::Unusable(_, None) | Error::Body(_) => Ok(()),
+            Error::Unusable(_, None) | Error::Body(_) => {}
         }
+        write!(f, ": {}", self.cause())
     }
 }
 

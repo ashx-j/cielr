@@ -625,8 +625,10 @@ impl ChatGpt {
         content_type: Option<&str>,
         body: &str,
     ) -> Result<(u16, Value), String> {
-        let unreachable = |what| format!("OpenAI's sign-in server could not be reached: {what}");
-        let failed = |error: http::Error| unreachable(error.what());
+        let unreachable =
+            |what: &str| format!("OpenAI's sign-in server could not be reached: {what}");
+        let failed =
+            |error: http::Error| unreachable(&format!("{}: {}", error.what(), error.cause()));
         let mut stalled = "error sending request";
         let exchange = async {
             let url = Url::parse(url).map_err(|error| failed(error.into()))?;

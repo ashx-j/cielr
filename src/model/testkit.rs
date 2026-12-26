@@ -14,7 +14,7 @@
 //!
 //! Each request the server reads, on any connection, takes the next `Reply` of the script,
 //! except a `HEAD`, which is answered 200 with no body. Connections are kept alive, so a
-//! client can reuse one. When the script runs out, the server answers 599. A test that has to
+//! client can reuse one. When the script runs out, the server answers 418. A test that has to
 //! decide each answer from its request uses `FakeServer::answering`.
 
 use std::cell::{Cell, RefCell};
@@ -185,7 +185,7 @@ type Answer = Box<dyn FnMut(&Seen) -> Reply + Send>;
 /// Answers with `replies` in order, then says that they ran out.
 fn scripted(replies: Vec<Reply>) -> Answer {
     let mut replies = VecDeque::from(replies);
-    let ran_out = || Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+    let ran_out = || Reply::status(418, &[], r#"{"detail":"the script ran out"}"#);
     Box::new(move |_| replies.pop_front().unwrap_or_else(ran_out))
 }
 
