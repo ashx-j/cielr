@@ -19,7 +19,7 @@ use ignore::overrides::Override;
 use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
 use crate::limits::GIT_FILE_MAX_BYTES;
-use crate::project::{may_follow, read_file};
+use crate::project::{check_links, may_follow, read_file};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -245,8 +245,12 @@ impl Rules {
         in_repository: bool,
         has: impl Fn(&str) -> bool,
     ) -> Rules {
+        let read = |file: &Path| match check_links(file, folder) {
+            Ok(()) => IgnoreFile::read(folder, file),
+            Err(_) => IgnoreFile::default(),
+        };
         let file = |applies: bool, name: &str| match applies && has(name) {
-            true => IgnoreFile::read(folder, &folder.join(name)),
+            true => read(&folder.join(name)),
             false => IgnoreFile::default(),
         };
         let git = match is_repository && has(GIT) {
@@ -259,35 +263,34 @@ impl Rules {
             in_repository,
             ignore: file(true, IGNORE),
             git_ignore: file(in_repository, GIT_IGNORE),
-            git_exclude: git.map_or_else(IgnoreFile::default, |git| {
-                IgnoreFile::read(folder, &git.join("info/exclude"))
-            }),
+            git_exclude: git
+                .map_or_else(IgnoreFile::default, |git| read(&git.join("info/exclude"))),
         }
     }
 }
 
 fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
+    let is_there = |path: PathBuf| check_links(&path, folder).is_ok() && path.exists();
     [GIT, JJ]
         .into_iter()
-        .any(|name| has(name) && folder.join(name).exists())
+        .any(|name| has(name) && is_there(folder.join(name)))
 }
 
 /// The folder that all worktrees of the repository with `git`, its `.git`, share. In a worktree
 /// `.git` is a file that names the worktree's own folder, and that one names the shared one. `None`
-/// when `may_follow` refuses 1 of the 2.
+/// when `git` or 1 of the 2 leads where cielR does not follow.
 fn shared_git_folder(git: &Path) -> Option<PathBuf> {
+    let folder = git.parent()?;
+    check_links(git, folder).ok()?;
     if !git.is_file() {
         return Some(git.to_owned());
     }
     let first_line = |file: &Path| {
+        check_links(file, folder).ok()?;
         let line = read_file(file, GIT_FILE_MAX_BYTES)?.lines().next()?.ok()?;
         (!line.is_empty()).then_some(line)
     };
-    let folder = git.parent()?;
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
-    if !may_follow(&own, folder) {
-        return None;
-    }
     let shared = first_line(&own.join("commondir"))?;
     let shared = match shared.starts_with('.') {
         true => own.join(shared),
@@ -476,6 +479,41 @@ mod tests {
                 write_file(&own.join("commondir"), format!("{of_own}{rest}"));
                 let found = shared_git_folder(&git).is_some();
                 assert_eq!(found, expected, "{of_git} {of_own}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_share_has_no_rules() {
+        use crate::tools::test_support::{make_link, over_network};
+
+        let scratch = Scratch::new();
+        write_file(&scratch.path("rules"), "a");
+        fs::create_dir_all(scratch.path("git/info")).unwrap();
+        write_file(&scratch.path("git/info/exclude"), "a");
+        for (at, (name, target)) in [(IGNORE, "rules"), (GIT, "git"), (JJ, "git")]
+            .iter()
+            .enumerate()
+        {
+            let target = scratch.path(target);
+            for (kind, target, follows) in [
+                ("drive", target.clone(), true),
+                ("share", over_network(&target), false),
+            ] {
+                let root = scratch.path(&format!("{kind}{at}"));
+                fs::create_dir(&root).unwrap();
+                write_file(&root.join("a"), "");
+                // It counts only in a repository.
+                if *name == JJ {
+                    write_file(&root.join(GIT_IGNORE), "a");
+                }
+                if !make_link(&target, &root.join(name)) {
+                    return;
+                }
+                let mut walk = Walk::all(&root, Private::of_prompt(&[]), Override::empty());
+                let is_listed = walk.any(|entry| entry.name == "a");
+                assert_eq!(is_listed, !follows, "{name} {kind}");
             }
         }
     }

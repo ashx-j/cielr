@@ -2,11 +2,13 @@
 //! of such a file, and its target would go to the provider with the thread's first prompt.
 
 use std::cell::{OnceCell, RefCell};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use super::instructions::{Homes, real, repo_root};
 use crate::identity;
 use crate::limits::NOT_LOADED_MAX;
+use crate::project::check_links;
 use crate::tools::{Private, leads_out};
 
 /// The rules for a thread's files, and the files they kept from loading. Resolving paths reads the
@@ -74,23 +76,46 @@ impl Guard {
         })
     }
 
-    /// Whether the file at `path` may not load: it leads to a private path, or it is a project's
-    /// and leads out of the project to a file that is no `.md` file. A missing file is not refused.
-    pub fn refuses(&self, path: &Path) -> bool {
-        let is_own = || self.own.iter().any(|own| path.starts_with(own));
-        let refused = path.exists()
-            && (self.private().denies(path) || (!is_own() && leads_out(path, &self.project)));
-        if refused {
-            let path = path.display().to_string();
-            let mut refused = self.refused.borrow_mut();
-            if refused.len() < NOT_LOADED_MAX && !refused.contains(&path) {
-                refused.push(path);
-            }
+    /// Fails when the file at `path` may not load: it leads to a private path, or it is a project's
+    /// and leads out of the project to a file that is no `.md` file, or where `check_links` does not
+    /// allow. The error for a missing file is `NotFound`, here or when it is opened.
+    pub fn check(&self, path: &Path) -> io::Result<()> {
+        self.check_links(path)?;
+        let is_refused = path.exists()
+            && (self.private().denies(path)
+                || (!self.is_own(path) && leads_out(path, &self.project)));
+        if is_refused {
+            self.note(path);
+            return Err(io::Error::other("refused"));
         }
-        refused
+        Ok(())
     }
 
-    /// The files `refuses` refused, at most `NOT_LOADED_MAX`.
+    /// `project::check_links` for a file or folder of the project. The user's own always pass.
+    pub fn check_links(&self, path: &Path) -> io::Result<()> {
+        if self.is_own(path) {
+            return Ok(());
+        }
+        check_links(path, &self.project).inspect_err(|error| {
+            if error.kind() != ErrorKind::NotFound {
+                self.note(path);
+            }
+        })
+    }
+
+    fn is_own(&self, path: &Path) -> bool {
+        self.own.iter().any(|own| path.starts_with(own))
+    }
+
+    fn note(&self, path: &Path) {
+        let path = path.display().to_string();
+        let mut refused = self.refused.borrow_mut();
+        if refused.len() < NOT_LOADED_MAX && !refused.contains(&path) {
+            refused.push(path);
+        }
+    }
+
+    /// What `check` and `check_links` refused, at most `NOT_LOADED_MAX`.
     pub fn into_refused(self) -> Vec<String> {
         self.refused.into_inner()
     }

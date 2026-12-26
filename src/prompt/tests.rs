@@ -1130,3 +1130,50 @@ fn a_projects_link_out_of_the_repository_loads_only_a_md_file() {
     symlink(&key, &skill).unwrap();
     assert_eq!(catalog.expand("/kept"), Expanded::Plain);
 }
+
+#[test]
+#[cfg(windows)]
+fn a_projects_link_to_another_share_loads_nothing() {
+    use crate::tools::test_support::{make_link, over_network};
+
+    let tmp = TempDir::new();
+    let notes = tmp.write("main/notes.md", "NOTES");
+    let skill = tmp.write("main/skills/kept/SKILL.md", "a skill");
+    let command = tmp.write("main/commands/kept.md", "a command");
+    let head = tmp.write("main/HEAD", "ref: refs/heads/topic");
+    let folders = [&skill, &command].map(|file| file.ancestors().nth(1).unwrap());
+    for (kind, follows) in [("drive", true), ("share", false)] {
+        let cwd = tmp.dir(kind);
+        let links = [
+            (notes.as_path(), "AGENTS.md"),
+            (folders[0].parent().unwrap(), ".claude/skills"),
+            (folders[1], ".claude/commands"),
+            (&head, ".git/HEAD"),
+        ];
+        let links = links.map(|(target, link)| {
+            let link: PathBuf = cwd.join(link).components().collect();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let target = match follows {
+                true => target.to_owned(),
+                false => over_network(target),
+            };
+            make_link(&target, &link).then_some(link)
+        });
+        let [Some(agents), Some(_), Some(_), Some(_)] = links else {
+            return;
+        };
+
+        let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+        let catalog = Catalog::read(&cwd, &tmp.homes());
+        let expected: &[&str] = if follows { &["NOTES"] } else { &[] };
+        assert_eq!(texts(&prompt), expected);
+        assert_eq!(prompt.not_loaded().is_empty(), follows, "{agents:?}");
+        assert_eq!(catalog.skills.list.len(), usize::from(follows));
+        assert_eq!(catalog.commands.len(), usize::from(follows));
+        let branch = match follows {
+            true => Head::Branch("topic".into()),
+            false => Head::Unknown,
+        };
+        assert_eq!(git_head(&cwd), Some(branch));
+    }
+}
