@@ -391,6 +391,7 @@ mod os {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::ptr::{null, null_mut};
+    use std::sync::LazyLock;
 
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
@@ -398,6 +399,7 @@ mod os {
         FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
         NtCreateFile,
     };
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, ERROR_CANT_ACCESS_FILE, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
         GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
@@ -412,6 +414,7 @@ mod os {
         SYNCHRONIZE, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
     use super::{Kind, Purpose};
     use crate::limits::FOLDER_LISTING_BYTES;
@@ -602,8 +605,11 @@ mod os {
                     let file = unsafe { File::from_raw_handle(handle) };
                     return Ok((file, outcome.Information == FILE_OPENED));
                 }
-                // The first Windows 10 can't refuse links.
-                if status == STATUS_INVALID_PARAMETER && object.Attributes & OBJ_DONT_REPARSE != 0 {
+                // The first Windows 10 can't refuse links. Elsewhere the error has another reason.
+                if status == STATUS_INVALID_PARAMETER
+                    && object.Attributes & OBJ_DONT_REPARSE != 0
+                    && is_first_windows_10()
+                {
                     object.Attributes &= !OBJ_DONT_REPARSE;
                     continue;
                 }
@@ -663,6 +669,19 @@ mod os {
                 }
             }
         }
+    }
+
+    fn is_first_windows_10() -> bool {
+        static IS_FIRST: LazyLock<bool> = LazyLock::new(|| {
+            let mut version = OSVERSIONINFOW {
+                dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the call writes into `version`, whose size it is told.
+            let status = unsafe { RtlGetVersion(&mut version) };
+            status >= 0 && version.dwBuildNumber == 10240
+        });
+        *IS_FIRST
     }
 
     /// What `IO_STATUS_BLOCK::Information` says of a file that was there.
