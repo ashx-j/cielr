@@ -20,13 +20,15 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
+use super::SIGN_IN_FLAG;
 use super::agent::{
-    AgentCapabilities, ConfigOptionsResponse, ErrorClass, Implementation, InitializeResponse,
-    McpCapabilities, NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
+    AgentCapabilities, AuthMethod, ConfigOptionsResponse, ErrorClass, Implementation,
+    InitializeResponse, McpCapabilities, NewSessionResponse, PromptCapabilities,
+    SessionCapabilities, WireMark,
 };
 use super::client::{
-    ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer, McpServer,
-    NamedValue, StdioMcpServer, take_images, uncut,
+    Client, ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer,
+    McpServer, NamedValue, StdioMcpServer, take_images, uncut,
 };
 use super::common::{CielrMeta, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
@@ -199,8 +201,9 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::Initialize(initialize) => {
                 self.initialized.set(true);
-                self.peer.client.set(initialize.client());
-                self.peer.answer(id, initialize_answer());
+                let client = initialize.client();
+                self.peer.client.set(client);
+                self.peer.answer(id, initialize_answer(client, self.route));
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
                 tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
@@ -542,7 +545,13 @@ async fn terminated() {
 }
 
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.
-fn initialize_answer() -> InitializeResponse {
+fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
+    let ciel = client.ciel;
+    let sign_in = client.terminal_sign_in.then(|| AuthMethod::Terminal {
+        id: route.id().to_owned(),
+        name: format!("Sign in ({})", route.label()),
+        args: vec![SIGN_IN_FLAG.to_owned()],
+    });
     InitializeResponse {
         protocol_version: 1,
         agent_capabilities: AgentCapabilities {
@@ -558,7 +567,7 @@ fn initialize_answer() -> InitializeResponse {
             },
             session_capabilities: SessionCapabilities::default(),
         },
-        auth_methods: [],
+        auth_methods: sign_in.into_iter().collect(),
         agent_info: Implementation {
             name: NAME.to_owned(),
             title: DISPLAY_NAME.to_owned(),

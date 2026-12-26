@@ -70,11 +70,24 @@ pub struct InitializeResponse {
     /// Always 1, whatever version the client asked for.
     pub protocol_version: u16,
     pub agent_capabilities: AgentCapabilities,
-    /// Always empty: sign-in happens in a terminal.
-    pub auth_methods: [(); 0],
+    /// The sign-in of the route, for a client that can open a terminal for it.
+    pub auth_methods: Vec<AuthMethod>,
     pub agent_info: Implementation,
     #[serde(rename = "_meta")]
     pub meta: CielrMeta<WireMark>,
+}
+
+/// A sign-in the client offers its user.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// The client starts cielR once more in a terminal, with `args` after its own arguments.
+    Terminal {
+        id: String,
+        name: String,
+        args: Vec<String>,
+    },
 }
 
 /// `_meta.cielr` of the `initialize` answer.

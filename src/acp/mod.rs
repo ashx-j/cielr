@@ -39,6 +39,7 @@ use std::rc::Rc;
 
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
+use crate::auth::login;
 use crate::auth::route::SignIn;
 use crate::auth::store::Store;
 use crate::engine::claude_code::{self, ClaudeCode};
@@ -60,11 +61,15 @@ mod wire_tests;
 
 const USAGE: &str = "usage: cielr acp --route <id>";
 
+/// What a client adds to the arguments when it opens a terminal for the route's sign-in.
+const SIGN_IN_FLAG: &str = "--login";
+
 /// `cielr acp` with the arguments after `acp`. Returns when stdin closed and every session
 /// ended.
 pub fn main(args: &[&str]) -> ExitCode {
     let route = match args {
         ["--route", route] => *route,
+        ["--route", route, SIGN_IN_FLAG] => return login::main(&[route]),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

@@ -160,7 +160,7 @@ Ciel sends one `initialize` request that carries `protocolVersion: 2` together w
 | `mcpCapabilities.http` | `true` | Ciel sends its HTTP MCP server. cielR advertises nothing else, because Ciel sends exactly 1 server list: ACP servers when `acp` is true, else HTTP servers, else a stdio bridge. |
 | `promptCapabilities.image` | `true` | |
 | `promptCapabilities.embeddedContext` | `false`, or `true` for another client | "ACP: a turn" says how a resource reaches the model. |
-| `authMethods` | empty | Sign-in happens in a terminal. |
+| `authMethods` | empty | Ciel's users sign in with `cielr login <route>`. A client with the capability `auth.terminal` gets 1 method of type `terminal`, with `args: ["--login"]`. It adds them to its own arguments, and `cielr acp --route <id> --login` in a terminal does what `cielr login <route>` does. cielR has no `authenticate`. |
 | `_meta.cielr.wireVersion` | the number in `reference/wire/VERSION` | An integer, the same as in the status document. It says which contract the running process follows. "Wire fixtures" says when it goes up. |
 
 From `mcpServers`, cielR uses the HTTP servers of Ciel, and the HTTP and stdio servers of any other client ("The user's MCP servers"). It ignores any other kind with a warning on stderr.

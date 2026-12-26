@@ -129,6 +129,8 @@ pub struct Client {
     pub notices: bool,
     /// cielR may send a `plan_update`, which Ciel takes without offering it.
     pub plans: bool,
+    /// The client runs cielR in a terminal for a sign-in.
+    pub terminal_sign_in: bool,
 }
 
 impl InitializeRequest {
@@ -142,6 +144,7 @@ impl InitializeRequest {
             compactions: session.is_some_and(|s| s.compaction.is_some()),
             notices: session.is_some_and(|s| s.notices.is_some()),
             plans: ciel || offered.plan.is_some(),
+            terminal_sign_in: offered.auth.as_ref().is_some_and(|auth| auth.terminal),
         }
     }
 }
@@ -157,6 +160,15 @@ struct ClientCapabilities {
     elicitation: Option<ElicitationCapabilities>,
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     plan: Option<Empty>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    auth: Option<AuthCapabilities>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(default)]
+struct AuthCapabilities {
+    terminal: bool,
 }
 
 /// `clientCapabilities.session`.
