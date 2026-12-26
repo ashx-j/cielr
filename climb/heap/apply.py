@@ -27,23 +27,18 @@ pub fn room(size: usize, align: usize) -> usize {
 pub const LARGEST_BLOCK: usize = LARGEST_CLASS;
 """)
 assert "const LARGEST_RUN: usize = 64;" in (SRC / "heap.rs").read_text(), "checked.rs has another LARGEST_RUN"
-# A turn holds and releases the pages of the heap, where the candidate's heap knows that. In another heap both do nothing.
-HOLDS = """
-impl Checked {
-    pub fn hold(&self) { self.heap.hold() }
-    pub fn release(&self) {
+# What a turn calls, where the candidate's heap has it. The self test calls these 3, which do nothing in a heap without them.
+heap = (SRC / "heap.rs").read_text()
+def forward(name): return f"""    pub fn {name}(&self) {{
         let _inside = Inside::new();
-        kept("release", || self.heap.release())
-    }
-    #[cfg(test)]
-    pub fn holds(&self) -> isize { self.heap.holds() }
-}
-""" if "pub fn release(&self)" in (SRC / "heap.rs").read_text() else """
-impl Checked {
-    pub fn hold(&self) {}
-    pub fn release(&self) {}
-}
+        kept("{name}", || self.heap.{name}())
+    }}
 """
+HOLDS = "\nimpl Checked {\n"
+for name in ("hold", "release", "pause"):
+    HOLDS += forward(name) if f"pub fn {name}(&self)" in heap else f"    pub fn {name}(&self) {{}}\n"
+if "pub fn holds(&self)" in heap: HOLDS += "    #[cfg(test)]\n    pub fn holds(&self) -> isize { self.heap.holds() }\n"
+HOLDS += "}\n"
 (SRC / "checked.rs").write_text((HERE / "checked.rs").read_text() + HOLDS)
 swap(SRC / "main.rs", "static HEAP: heap::Heap = heap::Heap::new();", "static HEAP: checked::Checked = checked::Checked::new();")
 swap(SRC / "main.rs", "\nmod heap;\n", "\nmod heap;\n#[allow(warnings)]\nmod checked;\n")

@@ -39,7 +39,7 @@ fn fine() {
                     _ if !all.is_empty() => { let at = below(all.len()); all.swap_remove(at); }
                     _ => {}
                 }
-                if below(500) == 0 { if turn { HEAP.release() } else { HEAP.hold() } turn = !turn }
+                if below(500) == 0 { if !turn { HEAP.hold() } else if size % 2 == 0 { HEAP.release() } else { HEAP.pause() } turn = !turn }
                 if i % 30_000 == 0 { all.clear() }
             }
             if turn { HEAP.release() }

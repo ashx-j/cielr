@@ -23,7 +23,8 @@ const PAGE: usize = 4096;
 /// Above it a block is a mapping of its own, which is new each time.
 const LARGEST_RUN: usize = 64 * PAGE;
 const SHARDS: usize = 64;
-const SLOTS: usize = 1 << 14;
+/// Half of them get used. A test has over 500,000 blocks at once.
+const SLOTS: usize = 1 << 16;
 /// Reports also go here, since a client may throw the standard error away.
 const REPORTS: &CStr = c"/tmp/checked-heap.txt";
 
@@ -168,7 +169,7 @@ impl Checked {
         shard.busy.store(false, Release);
         got
     }
-    fn home(at: usize) -> usize { (at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44 & (SLOTS - 1) }
+    fn home(at: usize) -> usize { (at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (58 - SLOTS.ilog2()) & (SLOTS - 1) }
     fn add(&self, at: *mut u8, layout: Layout) {
         let align = layout.align().max(16);
         if !at.addr().is_multiple_of(align) { die(true, format_args!("{at:p} is no multiple of {align}")) }
