@@ -245,6 +245,7 @@ impl<C: Credentials> Native<C> {
             })),
             log_order: Arc::default(),
             resumed: Cell::default(),
+            told_replaced: Cell::default(),
             logging_exits: tokio::sync::Mutex::new(()),
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
@@ -422,6 +423,8 @@ pub struct NativeThread<C> {
     log_order: Arc<tokio::sync::Mutex<()>>,
     /// `Thread::resumed` was called since the last turn began.
     resumed: Cell<bool>,
+    /// The user was told that something else replaced the log.
+    told_replaced: Cell<bool>,
     /// Held while exits are logged, so 2 callers do not log the same one.
     logging_exits: tokio::sync::Mutex<()>,
     pub(super) wakes: background::Wakes,
@@ -763,13 +766,14 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and rejections again, because the lock reloads a log another process appended to
-    /// since it was read. The same goes for `used`, when the log holds a newer one.
-    async fn lock_log(&self) -> Result<(), Failure> {
+    /// since it was read. The same goes for `used`, when the log holds a newer one. Gives whether
+    /// the thread writes to a log that something else replaced.
+    async fn lock_log(&self) -> Result<bool, Failure> {
         let want = self.settings();
         let known = self.state.borrow().logged.prefix.clone();
         let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let (logged, latest, rejections, last) = self
+        let (logged, latest, rejections, last, replaced) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -781,6 +785,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api).map_err(read_failure)?,
+                    (log.writer.as_ref()).is_some_and(|writer| history.is_replaced(writer)),
                 ))
             })
             .await?;
@@ -794,7 +799,7 @@ impl<C: Credentials> NativeThread<C> {
         if last.at > state.used_seq {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
-        Ok(())
+        Ok(replaced)
     }
 
     /// Starts to read the system prompt, whose files a thread offered no tools does without, and
@@ -1573,7 +1578,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn lock_log(&self) -> Result<bool, Failure> {
         let resumed = self.thread.resumed.get();
         match self.unless_stopped_for_long(self.thread.lock_log()).await {
-            Some(Ok(())) => Ok(true),
+            Some(Ok(replaced)) => {
+                if replaced && !self.thread.told_replaced.get() {
+                    self.emit(Event::Notice {
+                        title: "Something else replaced the thread's log",
+                        description: &format!(
+                            "Another program deleted or replaced {}. The thread goes on, but cielR can no longer save it: what comes after that is gone once cielR ends.",
+                            self.thread.paths.log().display()
+                        ),
+                    });
+                }
+                self.thread.told_replaced.set(replaced);
+                Ok(true)
+            }
             Some(Err(failure)) if !self.cancel.is_cancelled() => Err(failure),
             _ => {
                 if resumed {

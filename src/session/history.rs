@@ -246,8 +246,11 @@ fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
 type Stamp = (u64, SystemTime);
 
 fn stamp(file: &File) -> io::Result<Stamp> {
-    let metadata = file.metadata()?;
-    Ok((metadata.len(), metadata.modified()?))
+    stamp_of(&file.metadata()?)
+}
+
+fn stamp_of(log: &fs::Metadata) -> io::Result<Stamp> {
+    Ok((log.len(), log.modified()?))
 }
 
 /// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
@@ -590,6 +593,16 @@ impl<B: Body> History<B> {
     fn is_whole(&self, writer: &LogWriter) -> io::Result<bool> {
         let len = writer.log.file.metadata()?.len();
         Ok(writer.has_place(len)? && self.is_unchanged())
+    }
+
+    /// Whether something else deleted the log that `writer` writes to, or put another file in its
+    /// place. What `writer` writes is gone then once cielR closes the file.
+    pub fn is_replaced(&self, writer: &LogWriter) -> bool {
+        let named = fs::metadata(self.paths.log());
+        match named.and_then(|named| Ok((stamp_of(&named)?, stamp(&writer.log.file)?))) {
+            Ok((named, written)) => named != written,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     /// Whether the log still has every item of the history, and the lines of its changed files.

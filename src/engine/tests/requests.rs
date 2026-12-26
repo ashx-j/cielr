@@ -1,5 +1,6 @@
 //! The exact requests of the native routes, against the fake model server.
 
+use std::mem;
 use std::net::TcpListener;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -10,13 +11,13 @@ use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
     Accounts, DUE_SIGN_IN, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine, engine_on,
-    engine_with, hold_files, message, new_thread, new_thread_with, run_on_one_blocking_thread,
-    settings, text_answer, turn,
+    engine_with, hold_files, message, new_thread, new_thread_with, prompt,
+    run_on_one_blocking_thread, settings, text_answer, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
 use crate::engine::native::History;
-use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
+use crate::engine::{Engine, Event, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
@@ -250,6 +251,43 @@ fn a_resume_keeps_the_turns_that_a_replaced_log_lacks() {
                 [turns == 1, turns == 0, turns == 1, turns == 1],
                 "{sent}"
             );
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_turn_says_once_that_something_else_took_the_place_of_the_log() {
+    for deleted in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes.", "Bye."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            let notices = std::cell::RefCell::new(Vec::new());
+            let sink = Listen::new(|event| {
+                if let Event::Notice { description, .. } = event {
+                    notices.borrow_mut().push(description.to_owned());
+                }
+            });
+            let say = async |text| thread.turn(prompt(1, text), &sink).await.result;
+            assert_eq!(say("one").await, Ok(Stop::EndTurn));
+            assert!(notices.borrow().is_empty());
+            let log = log_path(&scratch, thread.id());
+            if deleted {
+                std::fs::remove_file(&log).unwrap();
+            } else {
+                let copy = log.with_extension("copy");
+                std::fs::write(&copy, std::fs::read(&log).unwrap()).unwrap();
+                std::fs::rename(&copy, &log).unwrap();
+            }
+            for text in ["two", "three"] {
+                assert_eq!(say(text).await, Ok(Stop::EndTurn));
+            }
+            let notices = notices.borrow();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains(&*log.to_string_lossy()), "{notices:?}");
         });
     }
 }
