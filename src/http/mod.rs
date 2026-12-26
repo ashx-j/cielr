@@ -40,12 +40,11 @@ use rustls::ClientConfig;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
-pub use link::CHECKS;
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
 pub use url::{BadUrl, Url, file_url};
 
@@ -247,11 +246,11 @@ impl Client {
     fn keep_once_open(
         &self,
         origin: Origin,
-        opened: impl Future<Output = io::Result<Connection>> + Send + Unpin + 'static,
+        opened: impl Future<Output = io::Result<Connection>> + Send + 'static,
     ) {
         let client = self.clone();
         tasks::spawn(async move {
-            if let Ok(Ok(connection)) = CHECKS.timeout(MODEL_CONNECT, opened).await {
+            if let Ok(Ok(connection)) = timeout(MODEL_CONNECT, opened).await {
                 Home { client, origin }.keep(connection);
             }
         });

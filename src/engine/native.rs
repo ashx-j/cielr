@@ -82,7 +82,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
@@ -1196,8 +1196,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         *warming = Some(tasks::spawn(async move {
             // The answer has no body, so its end gives the connection back.
             let head = http::Request::new("HEAD", url);
-            let sent = pin!(http.send(head, b""));
-            let _ = http::CHECKS.timeout(limit, sent).await;
+            let _ = timeout(limit, http.send(head, b"")).await;
         }));
     }
 

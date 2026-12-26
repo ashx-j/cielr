@@ -70,8 +70,8 @@ use crate::session::record::{
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
-    self, Background, CancelSignal, Content, Input, Lane, MOVED, Tool, ToolContext, ToolId,
-    ToolOutput, failure, user,
+    self, Background, CancelSignal, Content, Input, Lane, MOVED, MayChange, Tool, ToolContext,
+    ToolId, ToolOutput, failure, user,
 };
 
 /// The result of a call whose permission request the user cancelled.
@@ -1544,7 +1544,7 @@ impl<S: Sink> Turn<'_, S> {
             } else {
                 let context = &self.thread.context;
                 let input = call.input.clone();
-                let run = tools::run(input, granted.may_change(), call.call_id, context, cancel);
+                let run = tools::run(input, MayChange::Anything, call.call_id, context, cancel);
                 let is_write = matches!(call.input, Input::Write(_));
                 self.run_changing(is_write, granted, run).await
             }

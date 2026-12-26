@@ -2016,8 +2016,10 @@ impl<C: Credentials> Client<C> {
         // theirs fires while the stream runs. Neither does the memory of sending, on the heap.
         let answer = Box::pin(async {
             loop {
-                let connecting = pin!(async { way.http.connect(self.head(way, token)?).await });
-                let connected = (http::CHECKS.timeout(self.timing.connect, connecting).await)
+                let connected = timeout(self.timing.connect, async {
+                    way.http.connect(self.head(way, token)?).await
+                });
+                let connected = (connected.await)
                     .map_err(|_| NoAnswer::Deadline("connect"))?
                     .map_err(NoAnswer::Http)?;
                 // The end of a refused upload leaves time to classify what the provider said so far.
@@ -3550,28 +3552,6 @@ mod tests {
             let error = result.expect_err("an unfinished stream fails");
             assert!(error.message.contains("ended before"), "{}", error.message);
             assert_eq!(server.seen().len(), 2, "1 request and 1 retry");
-        });
-    }
-
-    /// Windows checks a certificate itself, and may take longer than the deadline.
-    #[test]
-    fn the_connect_deadline_leaves_out_the_check_of_a_certificate() {
-        const CONNECT: Duration = Duration::from_millis(200);
-        const CHECK: Duration = Duration::from_millis(300);
-        run(LIMIT, async {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let timing = Timing {
-                connect: CONNECT,
-                max_retries: 0,
-                ..fast()
-            };
-            let url = format!("https://{}/", listener.local_addr().unwrap());
-            let started = Instant::now();
-            tokio::spawn(http::CHECKS.run(|| std::thread::sleep(CHECK)));
-            let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
-            let message = sent.expect_err("nothing answers").message;
-            assert!(message.contains("did not connect"), "{message}");
-            assert!(started.elapsed() >= CONNECT + CHECK);
         });
     }
 
