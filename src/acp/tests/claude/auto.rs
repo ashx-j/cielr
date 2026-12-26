@@ -503,14 +503,17 @@ fn the_check_decides_about_a_write_while_a_background_command_runs() {
         cielr.acp.next_where(answers(3)).await;
         let prompt = prompt_request(4, &session, "Two more.");
         cielr.acp.send(&[prompt]).await;
-        let asked = cielr.acp.next_where(asks_permission).await;
-        assert_eq!(asked["params"]["toolCall"]["toolCallId"], "toolu_8");
-        let reject = permission_answer(&asked, "reject_once");
-        cielr.acp.send(&[reject]).await;
+        // On Windows what a command leaves running ends with its call, so nothing is asked.
+        if cfg!(unix) {
+            let asked = cielr.acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["toolCallId"], "toolu_8");
+            let reject = permission_answer(&asked, "reject_once");
+            cielr.acp.send(&[reject]).await;
+        }
         cielr.acp.next_where(answers(4)).await;
         let made =
-            [1, 3, 4, 5, 6].map(|id| scratch.work().join(format!("toolu_{id}.txt")).exists());
-        assert_eq!(made, [true, true, false, false, true]);
+            [1, 3, 4, 5, 6, 8].map(|id| scratch.work().join(format!("toolu_{id}.txt")).exists());
+        assert_eq!(made, [true, true, false, false, true, cfg!(windows)]);
         cielr.end().await;
     });
 }
