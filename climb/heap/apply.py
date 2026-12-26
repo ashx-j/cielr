@@ -27,7 +27,24 @@ pub fn room(size: usize, align: usize) -> usize {
 pub const LARGEST_BLOCK: usize = LARGEST_CLASS;
 """)
 assert "const LARGEST_RUN: usize = 64;" in (SRC / "heap.rs").read_text(), "checked.rs has another LARGEST_RUN"
-shutil.copy(HERE / "checked.rs", SRC / "checked.rs")
+# A turn holds and releases the pages of the heap, where the candidate's heap knows that. In another heap both do nothing.
+HOLDS = """
+impl Checked {
+    pub fn hold(&self) { self.heap.hold() }
+    pub fn release(&self) {
+        let _inside = Inside::new();
+        kept("release", || self.heap.release())
+    }
+    #[cfg(test)]
+    pub fn holds(&self) -> isize { self.heap.holds() }
+}
+""" if "pub fn release(&self)" in (SRC / "heap.rs").read_text() else """
+impl Checked {
+    pub fn hold(&self) {}
+    pub fn release(&self) {}
+}
+"""
+(SRC / "checked.rs").write_text((HERE / "checked.rs").read_text() + HOLDS)
 swap(SRC / "main.rs", "static HEAP: heap::Heap = heap::Heap::new();", "static HEAP: checked::Checked = checked::Checked::new();")
 swap(SRC / "main.rs", "\nmod heap;\n", "\nmod heap;\n#[allow(warnings)]\nmod checked;\n")
 if len(sys.argv) > 2:

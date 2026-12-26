@@ -21,13 +21,14 @@ const CASES: [(&str, &str); 14] = [
 
 fn l(size: usize) -> Layout { Layout::from_size_align(size, 8).unwrap() }
 
-/// Correct use by 6 threads, with all kinds of sizes, and pages that go back to Linux in between.
+/// Correct use by 6 threads, with all kinds of sizes, pages that go back to Linux in between, and turns that hold and release them.
 fn fine() {
     std::thread::scope(|scope| for seed in 1..7u64 {
         scope.spawn(move || {
             let mut r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut below = |end: usize| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r >> 16) as usize % end };
             let mut all: Vec<Vec<u8>> = Vec::new();
+            let mut turn = false;
             for i in 0..300_000 {
                 let kind = below(6);
                 let size = 1 + below([60, 600, 600, 5000, 40_000, 300_000][kind]);
@@ -38,8 +39,10 @@ fn fine() {
                     _ if !all.is_empty() => { let at = below(all.len()); all.swap_remove(at); }
                     _ => {}
                 }
+                if below(500) == 0 { if turn { HEAP.release() } else { HEAP.hold() } turn = !turn }
                 if i % 30_000 == 0 { all.clear() }
             }
+            if turn { HEAP.release() }
         });
     });
     unsafe {
