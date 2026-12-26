@@ -1173,14 +1173,21 @@ impl Sink for AllowWithCancel<'_> {
     }
 }
 
-/// A sink in mode `auto` that breaks the session log before each review, and keeps the reason
-/// of the block it gets.
-struct ReviewOnBrokenLog<'t> {
-    thread: &'t NativeThread<Account>,
+/// A sink in mode `auto` that does `before` before each review, holds what it gives until the review
+/// is over, and keeps the reason of the block it gets.
+struct ReviewAfter<F> {
+    before: F,
     reason: RefCell<String>,
 }
 
-impl Sink for ReviewOnBrokenLog<'_> {
+impl<F> ReviewAfter<F> {
+    fn new(before: F) -> ReviewAfter<F> {
+        let reason = RefCell::default();
+        ReviewAfter { before, reason }
+    }
+}
+
+impl<H, F: Fn() -> H> Sink for ReviewAfter<F> {
     fn event(&self, _event: Event<'_>) {}
 
     async fn permission(
@@ -1188,13 +1195,13 @@ impl Sink for ReviewOnBrokenLog<'_> {
         _call: &super::ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        self.thread.break_log();
+        let _held = (self.before)();
         let model = ReviewModel {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
         let Verdict::Block { reason, .. } = review(&model).await else {
-            panic!("a review that cannot be logged is a block");
+            panic!("a review without the log is a block");
         };
         self.reason.replace(reason.clone());
         Permission::Reject(reason)
@@ -1219,10 +1226,7 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
             .await;
             let engine = engine(&scratch, &server);
             let thread = new_thread(&engine, &scratch, None).await;
-            let sink = ReviewOnBrokenLog {
-                thread: &thread,
-                reason: RefCell::default(),
-            };
+            let sink = ReviewAfter::new(|| thread.break_log());
             let ended = thread.turn(prompt(1, "touch it"), &sink).await;
             assert!(ended.result.is_err());
             assert_eq!(
