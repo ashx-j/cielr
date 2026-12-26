@@ -62,7 +62,8 @@ fn lab_tls() -> rustls::ClientConfig {
 root = Path(sys.argv[1]); tls, old = root / "src/tls.rs", root / "src/model/responses.rs"
 def swap(p, a, b, end=""):
     t = p.read_text(encoding="utf-8"); assert t.count(a) == 1, (p, t.count(a)); p.write_text(t.replace(a, b) + end, encoding="utf-8", newline="\n")
-if tls.exists(): swap(tls, "Arc::new(Verifier::new(provider.clone())?)", "Arc::new(Lab(Verifier::new(provider.clone())?))", LAB)
+if tls.exists() and "OnceLock<Trust>" in tls.read_text(encoding="utf-8"): swap(tls, "Arc::new(rustls_platform_verifier::Verifier::new(provider.clone())?)", "Arc::new(Lab(rustls_platform_verifier::Verifier::new(provider.clone())?))", LAB)
+elif tls.exists(): swap(tls, "Arc::new(Verifier::new(provider.clone())?)", "Arc::new(Lab(Verifier::new(provider.clone())?))", LAB)
 else:
     swap(old, "        .pool_idle_timeout(None)\n        .user_agent(", "        .pool_idle_timeout(None)\n        .tls_backend_preconfigured(lab_tls())\n        .user_agent(")
     t = old.read_text(encoding="utf-8"); at = t.index("/// Deadlines and retry pacing of a `Client`."); old.write_text(t[:at] + LAB.lstrip() + OLD + "\n" + t[at:], encoding="utf-8", newline="\n")
