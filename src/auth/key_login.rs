@@ -175,6 +175,7 @@ mod tests {
 
     use super::*;
     use crate::auth::testkit::TempHome;
+    use crate::identity::terminal_command;
     use crate::model::testkit::{FakeServer, Reply, run};
     use crate::status::{ClaudeEnv, Route, State};
 
@@ -220,7 +221,10 @@ mod tests {
             };
             let (signed_out, detail) = state(&home, &sources).await;
             assert_eq!(signed_out, State::SignedOut);
-            assert!(detail.contains("`cielr login openai`"), "{detail}");
+            assert!(
+                detail.contains(&terminal_command("login openai")),
+                "{detail}"
+            );
 
             let error = save_key(&home, &sources).await.unwrap_err();
             assert!(error.contains("nothing was saved"), "{error}");
