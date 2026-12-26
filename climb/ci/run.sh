@@ -7,6 +7,7 @@
 #   run.sh claude <name> <full commit id>
 #   run.sh checked <name> <full commit id> ["tests differ limits"] [CI run id]
 #   run.sh judge <name> <full commit id> [--check]
+#   run.sh check <name> <full commit id> <full commit id of the main to compare with>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #   run.sh told <name> "main=51241728392 new=<run id>" [calls per tool and runner] [modes]
 #   run.sh tools <name> "main=<run id>:<full commit id> new=<run id>:<full commit id>" [read,ls,write,edit,bash,find,grep]
@@ -24,6 +25,8 @@
 #   is left behind. It takes about 3 minutes for each binary, main included, and more than 17 at once do not fit in memory. `parts` are some of peak,delay,exit,trace,idle.
 #   A verdict needs 14 pairs, so 5 rounds or more. The header of limits.py says what each number is.
 # `judge` runs the repo's judge on a runner, with `--check` for a feature. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
+# `check` runs `--check` against any commit in place of main, such as the branch that a feature stands on. It takes the judge from that commit.
+#   Give the feature a layout list that fits first, or the check rejects it for the memory of the binary.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
 # `checked` builds a pushed commit with climb/heap/checked.rs around its heap, which stops the process with a backtrace on a changed
 #   errno, a write after a free or past a block's end, memory that is not zero, and a free with another size or alignment. It runs
@@ -42,7 +45,7 @@
 # `tools` measures 1 and 4 calls of each tool in 3 real folders, warm and cold, and splits the time of a call into steps (tool-table.py).
 #   It builds every commit once more with symbols, 5 minutes each, and then plays about 25 minutes.
 #   `waits-<folder>.md` in the raw results names each wait for a woken thread, `wakes-<folder>.txt` what a trip to the pool costs there.
-# LAB_CLIENT=<name> names the client to cielR in all of these but `claude` and `judge`. It is Ciel (t3-code) unless you set it, and nobody when it is empty.
+# LAB_CLIENT=<name> names the client to cielR in all of these but `claude`, `judge` and `check`. It is Ciel (t3-code) unless you set it, and nobody when it is empty.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
