@@ -193,3 +193,27 @@ The swap tests of `bf88ac73` find a broken check on Windows. Without the compari
 The built-in chain needs an RSA key and a revocation check without an address, else less is loaded: 2.1 to 3.0 ms are left of 16, against 4.3 to 5.6 with a single certificate.
 
 **`usr/bin/bash.exe` gives the same as Git's launcher when it gets the same variables**: 0 real differences in 1,056 comparisons (32 commands, 11 environments, 3 Git folders, `climb/win/ways.py`). The Git folder's real path is needed, since the launcher resolves junctions. `MSYSTEM` is compiled into the launcher. Medians: `true` 37.1 to 26.4 ms, `ls | wc -l` 74.9 to 61.6, `git status` 67.7 to 52.5.
+
+## S7 at 37d3b54, before `climb/s7-windows`
+
+Medians of 5 plays on the PC, with the client named `t3-code`.
+
+| | 0.1.0 | main | S7 |
+| --- | --- | --- | --- |
+| start to first request, ms | 54.9 | 45.4 | 45.0 |
+| CPU of a start with 1 turn, ms | 38.0 | 34.6 | 33.0 |
+| CPU of a coding turn, ms | 216 | 187 | 149 |
+| CPU to build a long thread, ms | 1009 | 770 | 652 |
+| CPU of a coding turn in a long thread, ms | 211 | 178 | 141 |
+| resume of a long thread, prompt to first request, ms | 47.9 | 39.5 | 40.8 |
+| private memory after the long thread is built, MiB | 5.91 | 4.58 | 4.43 |
+| private memory, each of 5 threads, MiB | 3.25 | 3.18 | 3.11 |
+| read / ls / grep, ms | 3.5 / 4.9 / 24.6 | 3.4 / 4.0 / 16.2 | 2.2 / 2.9 / 15.3 |
+| find / write / edit, ms | 9.6 / 7.6 / 8.4 | 6.4 / 7.7 / 8.3 | 5.1 / 4.3 / 4.9 |
+| bash, ms | 57.1 | 57.3 | 57.0 |
+
+## The direct start of bash (#187)
+
+A `bash` call with `true` takes 31.4 ms instead of 42.5, 4 calls 122 instead of 166. The CPU of cielR and all it starts goes from 36.7 to 28.9 ms per call, that of cielR alone from 3.3 to 5.0. The comparison after a turn takes 0.24 s, once per version of Git.
+
+After about 3 hours with up to 10 of 12 processors in use, the PC's processor fell to 14% of its speed for half an hour. No number here is from that time. On a PC, look at `% Processor Performance` before and after a play.
