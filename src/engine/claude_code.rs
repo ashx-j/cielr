@@ -1002,6 +1002,20 @@ impl Thread for ClaudeThread {
         self.0.state.borrow().used
     }
 
+    async fn context_size(&self) -> u64 {
+        {
+            let state = self.0.state.borrow();
+            if state.turn.is_some() || state.used == 0 {
+                return state.used;
+            }
+        }
+        let size = |log: &mut Log| match log.is_current() {
+            true => record::context_size(&log.history),
+            false => 0,
+        };
+        self.0.with_log(size).await
+    }
+
     fn latest(&self) -> Latest {
         self.0.state.borrow().latest.clone()
     }

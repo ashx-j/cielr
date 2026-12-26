@@ -21,18 +21,20 @@ use crate::model::responses::{self, ItemView};
 use crate::prompt::environment;
 use crate::session::history::Records;
 use crate::session::lock;
-use crate::session::record::{Asked, Compaction, ExitReason, INTERRUPTED, Record, ToolResult};
+use crate::session::record::{
+    Asked, Compaction, Entry, ExitReason, INTERRUPTED, Record, ToolResult,
+};
 use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::{Content, FileDiff, Input, ToolOutput, failure};
 use crate::unread;
 
 /// Reports the thread to `sink`, a part of the log at a time. The next part waits until the client
-/// has read most of the last one.
+/// has read most of the last one. Returns the size of the context as the log tells it, or 0.
 pub(super) async fn run<C: Credentials>(
     thread: &NativeThread<C>,
     sink: &impl Sink,
-) -> Result<(), Failure> {
+) -> Result<u64, Failure> {
     let holds_lock = thread.with_log(|log| log.writer.is_some()).await;
     let lock = thread.paths.lock();
     let runs_elsewhere = move || Ok(!holds_lock && lock::is_held(&lock));
@@ -51,6 +53,7 @@ pub(super) async fn run<C: Credentials>(
         started: None,
         running: Vec::new(),
     };
+    let mut context = Context::default();
     loop {
         let (rest, read) = blocking(move || {
             let read = records.read(REPLAY_READ_BYTES, kept)?;
@@ -61,8 +64,9 @@ pub(super) async fn run<C: Credentials>(
         if read.is_empty() {
             break;
         }
-        for record in read {
-            replay.record(record).await;
+        for entry in read {
+            context.add(&entry);
+            replay.record(entry.record).await;
             unread::CLIENT.few().await;
         }
     }
@@ -73,7 +77,40 @@ pub(super) async fn run<C: Credentials>(
             commands.runs(task) || commands.exit(task).is_some()
         })
         .await;
-    Ok(())
+    Ok(context.size())
+}
+
+/// How full the context is after the entries read so far.
+#[derive(Default)]
+struct Context {
+    /// What the last `turn_end` says, or 0 before one and after a compaction.
+    used: u64,
+    /// The sequence number and the estimate of each record that `used` does not count.
+    since: Vec<(u64, u64)>,
+}
+
+impl Context {
+    fn add(&mut self, entry: &Entry) {
+        match &entry.record {
+            Record::TurnEnd(end) => {
+                // 0 is a turn that ended before its first answer.
+                if let Some(used) = end.used.filter(|used| *used > 0) {
+                    let used_seq = end.used_seq.unwrap_or(entry.seq);
+                    self.used = used;
+                    self.since.retain(|(seq, _)| *seq > used_seq);
+                }
+            }
+            Record::Compaction(_) => *self = Context::default(),
+            record => self.since.push((entry.seq, compaction::estimate(record))),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self.used {
+            0 => 0,
+            used => used + self.since.iter().map(|(_, tokens)| tokens).sum::<u64>(),
+        }
+    }
 }
 
 /// What a replay reads of a record. Of a compaction that is the summary: the rest of its `start` was

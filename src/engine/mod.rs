@@ -169,6 +169,11 @@ pub trait Thread {
     /// log after a resume. 0 before any.
     fn used(&self) -> u64;
 
+    /// `used` for a client that opens the thread, with an estimate of what the log has after it, as
+    /// after a crash. 0 when it is unknown, also when another process has gone on with the thread:
+    /// it does not read the log.
+    async fn context_size(&self) -> u64;
+
     /// The latest instruction block of each tag name the thread holds, for the repeat check
     /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.
     fn latest(&self) -> Latest;
@@ -213,8 +218,9 @@ pub trait Thread {
 
     /// Reports the whole thread to `sink` (`session/load`), as the events its turns did, and the
     /// user's messages as `Event::UserMessage`. No turn may run meanwhile. A tool call has no
-    /// `ToolRunning`, and an `edit` shows its replacements and not the whole file.
-    async fn replay(&self, _sink: &impl Sink) -> Result<(), Failure> {
+    /// `ToolRunning`, and an `edit` shows its replacements and not the whole file. Returns the
+    /// `context_size` the log tells, or 0.
+    async fn replay(&self, _sink: &impl Sink) -> Result<u64, Failure> {
         Err(Failure::internal("This route has no text of its threads."))
     }
 
