@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 use serde::Serialize;
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
@@ -55,16 +55,20 @@ impl ClientRequest {
     /// such as `session/load`, which gets `RpcError::MethodNotFound`. An `Err` gets
     /// `RpcError::InvalidParams`.
     pub fn parse(method: &str, params: &RawValue) -> serde_json::Result<Option<Self>> {
-        let params = params.get();
+        // A function for each request, so a thread holds only the parsers of those it gets.
+        #[inline(never)]
+        fn read<T: DeserializeOwned>(params: &RawValue) -> serde_json::Result<T> {
+            serde_json::from_str(params.get())
+        }
         Ok(Some(match method {
-            "initialize" => Self::Initialize(serde_json::from_str(params)?),
-            "session/new" => Self::NewSession(serde_json::from_str(params)?),
-            "session/resume" => Self::ResumeSession(serde_json::from_str(params)?),
-            "session/fork" => Self::ForkSession(serde_json::from_str(params)?),
-            "session/close" => Self::CloseSession(serde_json::from_str(params)?),
-            "session/prompt" => Self::Prompt(serde_json::from_str(params)?),
-            "session/set_config_option" => Self::SetConfigOption(serde_json::from_str(params)?),
-            "_cielr/background_stop" => Self::BackgroundStop(serde_json::from_str(params)?),
+            "initialize" => Self::Initialize(read(params)?),
+            "session/new" => Self::NewSession(read(params)?),
+            "session/resume" => Self::ResumeSession(read(params)?),
+            "session/fork" => Self::ForkSession(read(params)?),
+            "session/close" => Self::CloseSession(read(params)?),
+            "session/prompt" => Self::Prompt(read(params)?),
+            "session/set_config_option" => Self::SetConfigOption(read(params)?),
+            "_cielr/background_stop" => Self::BackgroundStop(read(params)?),
             _ => return Ok(None),
         }))
     }

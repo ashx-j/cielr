@@ -42,6 +42,8 @@ pub enum Input {
 impl Input {
     /// Reads the model's `arguments` for `tool`, or for a tool that is not cielR's.
     pub fn parse(tool: Option<&Tool>, arguments: &str) -> Input {
+        // A function for each tool, so a thread holds only the parsers of those it calls.
+        #[inline(never)]
         fn read<T: DeserializeOwned>(text: &str, input: fn(T) -> Input) -> Result<Input, String> {
             // serde also reads a struct from an array of its fields.
             if !is_object(text) {
