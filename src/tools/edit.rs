@@ -19,7 +19,7 @@ use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
 use super::write::{fill, read};
-use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, open, resolve, text_output};
+use super::{FileDiff, MayChange, Private, ToolContext, ToolOutput, open, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -66,7 +66,7 @@ fn edits_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<R
     }
 }
 
-pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, may: &MayChange, ctx: &ToolContext) -> Result<ToolOutput, String> {
     if args.edits.is_empty() {
         return Err(
             "Edit tool input is invalid. edits must contain at least one replacement.".into(),
@@ -75,7 +75,7 @@ pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolO
     let path = resolve(&ctx.cwd, &args.path);
     let fail = |e: &dyn Display| format!("Could not edit file: {}. {e}.", args.path);
     let (real, file) = Private::of(ctx).open(&path, &args.path)?;
-    is_approved(&real, target)?;
+    may.permit(&real)?;
     let bytes = file.and_then(read).map_err(|error| fail(&error))?;
     let mut raw = String::from_utf8(bytes)
         .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;

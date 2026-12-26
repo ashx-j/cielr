@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::open::{self, Made};
-use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, resolve, text_output};
+use super::{FileDiff, MayChange, Private, ToolContext, ToolOutput, resolve, text_output};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -61,22 +61,22 @@ pub(super) fn undo(
 }
 
 /// Where `path` leads and what the file there holds, `None` when it is missing or can't be read.
-/// Makes the folders that `path` leads through and back. `target` is `change`'s.
+/// Makes the folders that `path` leads through and back. `may` is `change`'s.
 fn before(
     path: &Path,
     shown: &str,
-    target: Option<&Path>,
+    may: &MayChange,
     ctx: &ToolContext,
 ) -> Result<(PathBuf, Option<Vec<u8>>), String> {
     let fail = |error: io::Error| format!("Could not write {shown}: {error}");
     let private = Private::of(ctx);
     let (real, mut old) = private.open(path, shown)?;
-    is_approved(&real, target)?;
+    may.permit(&real)?;
     if old.is_err() && path.components().any(|part| part == Component::ParentDir) {
         open::make_way(path, &real).map_err(fail)?;
         // Only now the system finds a file behind `missing/..`.
         let (now, again) = private.open(path, shown)?;
-        is_approved(&now, Some(&real))?;
+        MayChange::Only(real.clone()).permit(&now)?;
         old = again;
     }
     if old.is_err() && names_folder(path) {
@@ -97,9 +97,9 @@ fn names_folder(path: &Path) -> bool {
     }
 }
 
-pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, may: &MayChange, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    let (real, old) = before(&path, &args.path, target, ctx)?;
+    let (real, old) = before(&path, &args.path, may, ctx)?;
     replace(&path, &real, old.as_deref(), args.content.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", args.path))?;
     let old_text = old.map(|old| {
@@ -135,8 +135,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::fill;
     use super::{before, open, replace, undo};
-    use crate::tools::real;
     use crate::tools::test_support::{Scratch, call, run_test, text};
+    use crate::tools::{MayChange, real};
 
     /// A file that may not grow fails a longer write the way a full disk does.
     #[cfg(target_os = "linux")]
@@ -204,7 +204,13 @@ mod tests {
         for name in ["a.txt/", "new/"] {
             // `Scratch::path` may drop the slash.
             let path = format!("{}/{name}", scratch.0.display());
-            let refused = before(path.as_ref(), name, None, &scratch.context()).unwrap_err();
+            let refused = before(
+                path.as_ref(),
+                name,
+                &MayChange::Anything,
+                &scratch.context(),
+            )
+            .unwrap_err();
             let theirs = std::fs::write(&path, "").unwrap_err();
             assert_eq!(refused, format!("Could not write {name}: {theirs}"));
         }

@@ -141,10 +141,10 @@ impl CancelSignal {
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
 /// started. A background command keeps running. The tools that talk to the user run through
-/// [`user::run`] instead. `target` is `change`'s.
+/// [`user::run`] instead. `may` is `change`'s.
 pub async fn run(
     input: Input,
-    target: Option<PathBuf>,
+    may: MayChange,
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
@@ -167,7 +167,7 @@ pub async fn run(
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
             input @ (Input::Write(_) | Input::Edit(_)) => {
-                blocking(move || Ok(change(input, target.as_deref(), &ctx, &cancel))).await
+                blocking(move || Ok(change(input, &may, &ctx, &cancel))).await
             }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
@@ -183,10 +183,10 @@ pub async fn run(
 }
 
 /// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks. It fails
-/// when the path leads to another file than `target`, the resolved path that was approved.
+/// when the path leads to a file that it may not change.
 pub fn change(
     input: Input,
-    target: Option<&Path>,
+    may: &MayChange,
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> ToolOutput {
@@ -194,8 +194,8 @@ pub fn change(
         return failure("Operation aborted".into());
     }
     let result = match input {
-        Input::Write(args) => write::run(args, target, ctx),
-        Input::Edit(args) => edit::run(args, target, ctx),
+        Input::Write(args) => write::run(args, may, ctx),
+        Input::Edit(args) => edit::run(args, may, ctx),
         _ => unreachable!("only a `write` or an `edit` changes a file"),
     };
     result.unwrap_or_else(failure)
@@ -205,11 +205,28 @@ pub fn change(
 pub const MOVED: &str =
     "The path leads to another file than when this call was approved, so it did not run.";
 
-/// Fails when a change of the file at the resolved path `real` was approved for another one.
-fn is_approved(real: &Path, target: Option<&Path>) -> Result<(), String> {
-    match target {
-        Some(target) if file_key(real) != file_key(target) => Err(MOVED.to_owned()),
-        _ => Ok(()),
+/// Which file a `write` or `edit` may change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MayChange {
+    /// The one at this resolved path, which was approved.
+    Only(PathBuf),
+    /// Any one, since mode `full` asks about none.
+    Anything,
+    /// None, as for a call that names no file.
+    Nothing,
+}
+
+impl MayChange {
+    /// Fails when it leaves out the file at the resolved path `real`.
+    fn permit(&self, real: &Path) -> Result<(), String> {
+        match self {
+            MayChange::Only(target) if file_key(real) == file_key(target) => Ok(()),
+            MayChange::Only(_) => Err(MOVED.to_owned()),
+            MayChange::Anything => Ok(()),
+            MayChange::Nothing => {
+                Err("No file was approved for this call, so it did not run.".into())
+            }
+        }
     }
 }
 
@@ -463,7 +480,7 @@ pub(crate) mod test_support {
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         super::run(
             super::Input::parse(super::find(name), &arguments.to_string()),
-            None,
+            super::MayChange::Anything,
             "call_1",
             ctx,
             &CancelSignal::default(),

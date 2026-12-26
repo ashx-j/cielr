@@ -696,7 +696,7 @@ mod tests {
     use crate::tools::test_support::{Scratch, link_folder, write_file};
     use crate::tools::walk::Walk;
     use crate::tools::write::{read as read_all, undo};
-    use crate::tools::{CancelSignal, Input, Private, change, find, real};
+    use crate::tools::{CancelSignal, Input, MayChange, Private, change, find, real};
 
     /// Puts `b` in the place of `a` and back, without a pause, while `calls` runs again and again.
     fn while_swapped(a: &Path, b: &Path, calls: impl FnMut(usize)) {
@@ -827,7 +827,12 @@ mod tests {
                 arguments["path"] = folder.join(&name).to_str().into();
                 let input = Input::parse(find(tool), &arguments.to_string());
                 let target = real_folder.join(name.rsplit("../").next().unwrap());
-                let output = change(input, Some(&target), &ctx, &CancelSignal::default());
+                let output = change(
+                    input,
+                    &MayChange::Only(target),
+                    &ctx,
+                    &CancelSignal::default(),
+                );
                 match output.is_error {
                     true => failed += 1,
                     false => changed += 1,
@@ -937,7 +942,7 @@ mod tests {
             let edits = json!([{"oldText": "x", "newText": "x "}]);
             let arguments = json!({"path": folder.join("a.txt").to_str(), "edits": edits});
             let input = Input::parse(find("edit"), &arguments.to_string());
-            match change(input, None, &ctx, &CancelSignal::default()).is_error {
+            match change(input, &MayChange::Anything, &ctx, &CancelSignal::default()).is_error {
                 true => failed += 1,
                 false => changed += 1,
             }
@@ -1083,7 +1088,7 @@ mod tests {
         ] {
             let arguments = json!({"path": name, "content": name});
             let input = Input::parse(find("write"), &arguments.to_string());
-            let output = change(input, None, &ctx, &CancelSignal::default());
+            let output = change(input, &MayChange::Anything, &ctx, &CancelSignal::default());
             let ours = match output.is_error {
                 true => {
                     let text = crate::tools::test_support::text(&output).to_owned();

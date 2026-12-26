@@ -2563,7 +2563,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             let is_write = matches!(input, Input::Write(_));
             let context = &self.thread.context;
-            let run = tools::run(input, granted.only(), &call_id, context, &self.cancel);
+            let run = tools::run(input, granted.may_change(), &call_id, context, &self.cancel);
             let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);

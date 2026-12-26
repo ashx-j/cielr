@@ -17,7 +17,7 @@ use crate::approvals::Target;
 use crate::approvals::files::{self, Content, FileHash, NamedChange};
 use crate::session::history::History;
 use crate::session::record::{Body, ChangeState, Changed, Record};
-use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
+use crate::tools::{self, Input, MayChange, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
 #[derive(Default)]
@@ -41,10 +41,12 @@ pub(super) struct Granted {
 }
 
 impl Granted {
-    /// The only file the call may change.
-    pub fn only(&self) -> Option<PathBuf> {
-        let target = self.target.as_ref().filter(|_| !self.anywhere);
-        target.map(|target| target.path.clone())
+    pub fn may_change(&self) -> MayChange {
+        match &self.target {
+            _ if self.anywhere => MayChange::Anything,
+            Some(target) => MayChange::Only(target.path.clone()),
+            None => MayChange::Nothing,
+        }
     }
 }
 
@@ -321,7 +323,60 @@ pub(super) struct Earlier {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::tools::CancelSignal;
+    use crate::tools::test_support::{Scratch, link_folder, text, write_file};
+
+    /// The path of the call was a folder when it was approved, and is a link to another one now.
+    #[test]
+    fn a_grant_for_1_file_changes_no_other_one() {
+        let scratch = Scratch::new();
+        let context = scratch.context();
+        for folder in ["approved", "other"] {
+            std::fs::create_dir(scratch.path(folder)).unwrap();
+            write_file(&scratch.path(folder).join("a.txt"), "before");
+        }
+        let path = scratch.path("approved/a.txt");
+        let target = Target::of(&path, &context.cwd);
+        assert!(target.is_some());
+        std::fs::rename(scratch.path("approved"), scratch.path("aside")).unwrap();
+        link_folder(&scratch.path("other"), &scratch.path("approved"));
+
+        let write = json!({"path": path.to_str(), "content": "after"});
+        let edits = json!([{"oldText": "before", "newText": "after"}]);
+        let edit = json!({"path": path.to_str(), "edits": edits});
+        let run = |granted: &Granted| {
+            [("edit", &edit), ("write", &write)].map(|(tool, arguments)| {
+                let input = Input::parse(tools::find(tool), &arguments.to_string());
+                let may = granted.may_change();
+                tools::change(input, &may, &context, &CancelSignal::default())
+            })
+        };
+        let of_1_file = Granted {
+            target: target.clone(),
+            ..Granted::default()
+        };
+        for output in run(&of_1_file) {
+            assert_eq!((output.is_error, text(&output)), (true, tools::MOVED));
+        }
+        // A grant that names no file is none for a file.
+        assert!(
+            run(&Granted::default())
+                .iter()
+                .all(|output| output.is_error)
+        );
+        let other = scratch.path("other/a.txt");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "before");
+
+        let of_all = Granted {
+            anywhere: true,
+            ..of_1_file
+        };
+        assert!(run(&of_all).iter().all(|output| !output.is_error));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "after");
+    }
 
     #[test]
     fn writes_keep_the_last_numbers_of_each_file_and_forget_a_failed_one() {

@@ -1552,7 +1552,7 @@ impl<S: Sink> Turn<'_, S> {
             } else {
                 let context = &self.thread.context;
                 let input = call.input.clone();
-                let run = tools::run(input, granted.only(), call.call_id, context, cancel);
+                let run = tools::run(input, granted.may_change(), call.call_id, context, cancel);
                 let is_write = matches!(call.input, Input::Write(_));
                 self.run_changing(is_write, granted, run).await
             }
