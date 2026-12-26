@@ -211,7 +211,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 
 | Update | When |
 |---|---|
-| `agent_message_chunk`, `agent_thought_chunk` | As text and thinking stream. On the Responses routes, text that arrived together is 1 chunk, and so is thinking. |
+| `agent_message_chunk`, `agent_thought_chunk` | As text and thinking stream. On the Responses routes, text that arrived together is joined, and so is thinking. How many chunks that makes can change, so a client must not rely on it. |
 | `tool_call` | When a tool call starts: `toolCallId` (stable for the call's life), `title`, `kind`, `status`, `locations`, `rawInput`. |
 | `tool_call_update` | Status changes, `content` and `rawOutput`. |
 | `usage_update` | When each model request's stream ends, before any tool of that response runs, and as the turn end marker below. `used` is the tokens in the context window after the request, so after a compaction's summary request it is the size of the compacted context. `size` is the model's window, or 0 when cielR does not know it. No cost. The Auto reviewer's requests send none. |
