@@ -870,7 +870,8 @@ mod tests {
             match undo(file, made.as_ref(), old) {
                 Ok(_) => undone[call % 2] += 1,
                 // The swap on Windows may be removing the folder.
-                Err(error) => assert!(cfg!(windows), "{error}"),
+                Err(_) if cfg!(windows) => {}
+                Err(error) => panic!("{error}"),
             }
         });
         assert!(
