@@ -177,8 +177,19 @@ The swap tests of `bf88ac73` find a broken check on Windows. Without the compari
 - A program that is new on the disk takes 0.2 s to start once. So the first start after each update of cielR does too.
 - While the tests ran, the scanner used about 1.4 processors by itself.
 
-## Open questions
+## The questions of the first day, answered
 
-- s6 takes 0.13 to 0.21 ms more than main from a prompt to its request on an open connection, in 3 of 3 plays. The base and the head of `climb/windows-step` do not. s6 is also the only one built with Rust 1.100.1, so it can be the compiler or a change.
-- Could the first check of a certificate begin while the name is looked up, or when a session opens? It would save up to 14 ms of the first request. Nobody has tried how much of it needs the server's certificate.
-- Could cielR start `usr/bin/bash.exe` itself? It would save 9 ms of each command, but the launcher sets variables that commands rely on, so that needs care.
+**The 0.13 ms from a prompt to its request come from #160**, not from Rust 1.100.1. main and every merge up to #158 need 0.44 to 0.46 ms, #160 and s6 0.59. It looks at the thread's log and at its folder by name at each prompt, and the first look at a file after a pause takes about 0.1 ms on Windows. Without both looks `climb/s7` (0fe6b67a) needs 0.45 ms, with them 0.57. Linux shows no difference (0.23 and 0.24 ms, 0.46 and 0.47). Two repairs did not pay: `GetFileAttributesExW` gains nothing, and both looks on the pool beside the turn's work give 0.52 ms for 0.04 ms more CPU.
+
+**Windows can load what its first certificate check needs before there is a certificate.** A trial on c547db10 has it check a built-in certificate of nobody on the pool:
+
+| | windows-step | with the lookup | after the lookup |
+| --- | --- | --- | --- |
+| hello to certificate checked, near server, ms | 14.97 | 11.73 | 15.48 |
+| the same, server answers after 40 ms | 55.54 | 43.56 | 43.49 |
+| CPU of a start with 1 turn, ms | 30.70 | 33.09 | 32.34 |
+| private memory after it, MiB | 3.07 | 3.26 | 3.15 |
+
+The built-in chain needs an RSA key and a revocation check without an address, else less is loaded: 2.1 to 3.0 ms are left of 16, against 4.3 to 5.6 with a single certificate.
+
+**`usr/bin/bash.exe` gives the same as Git's launcher when it gets the same variables**: 0 real differences in 1,056 comparisons (32 commands, 11 environments, 3 Git folders, `climb/win/ways.py`). The Git folder's real path is needed, since the launcher resolves junctions. `MSYSTEM` is compiled into the launcher. Medians: `true` 37.1 to 26.4 ms, `ls | wc -l` 74.9 to 61.6, `git status` 67.7 to 52.5.
