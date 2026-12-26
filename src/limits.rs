@@ -184,6 +184,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a stopped turn still waits for the session lock and for the instruction files. Usually
+/// they come at once, and the log then keeps the settings of the turn.
+pub const STOPPED_TURN_WAIT: Duration = Duration::from_millis(250);
+
 /// How long a read of the session log waits on Windows while another program has the bytes locked.
 #[cfg(windows)]
 pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);

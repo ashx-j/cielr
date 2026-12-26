@@ -266,6 +266,17 @@ async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failu
     (ended.result, seen.into_inner())
 }
 
+/// An engine that asks once, so that a deadline is not 4 of them.
+fn engine_without_retries(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
+    let timing = Timing {
+        max_retries: 0,
+        ..fast()
+    };
+    let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+    let accounts = Rc::new(RefCell::new(accounts));
+    engine_timed(scratch, server.url(), accounts, Api::ChatGpt, timing)
+}
+
 /// Runs `test` like `testkit::run`, on a runtime with 1 blocking thread, which `hold_files`
 /// can hold.
 fn run_on_one_blocking_thread<F: Future>(test: F) -> F::Output {
@@ -583,13 +594,7 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
     run_on_one_blocking_thread(async {
         let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
         let server = FakeServer::start(answers).await;
-        let timing = Timing {
-            max_retries: 0,
-            ..fast()
-        };
-        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
-        let accounts = Rc::new(RefCell::new(accounts));
-        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let engine = engine_without_retries(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
 
@@ -605,7 +610,7 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
             let held = hold_files(LIMIT);
             let before = match stops {
                 true => Duration::from_millis(50),
-                false => timing.first_event + Duration::from_secs(1),
+                false => fast().first_event + Duration::from_secs(1),
             };
             // A turn that failed still waits here, since its end needs the pool too.
             assert!(timeout(before, &mut hanging).await.is_err());
@@ -624,6 +629,98 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
         }
         assert_eq!(server.seen().len(), 1);
         assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+    });
+}
+
+#[test]
+fn a_compaction_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let answers = ["One.", "SUMMARY"].map(|text| text_answer(text, "")).into();
+        let server = FakeServer::start(answers).await;
+        let engine = engine_without_retries(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+
+        let sink = Listen::new(|_| {});
+        for stops in [false, true] {
+            let mut hanging = pin!(thread.compact(None, &sink));
+            tokio::select! {
+                biased;
+                _ = &mut hanging => panic!("the compaction waits for the lock"),
+                () = async {} => {}
+            }
+            let held = hold_files(LIMIT);
+            let before = match stops {
+                true => Duration::from_millis(50),
+                false => fast().first_event + Duration::from_secs(1),
+            };
+            // Its end needs the disk too.
+            assert!(timeout(before, &mut hanging).await.is_err());
+            if stops {
+                thread.interrupt();
+                let stopped = timeout(Duration::from_secs(3), &mut hanging).await;
+                assert_eq!(stopped.unwrap().result, Ok(Stop::Cancelled));
+            } else {
+                drop(held);
+                let failure = hanging.await.result.unwrap_err();
+                assert_eq!(failure.message, "The provider did not answer in time.");
+            }
+        }
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+    });
+}
+
+#[test]
+fn a_stop_ends_a_first_prompt_that_waits_for_a_disk() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let server = FakeServer::start(vec![text_answer("Hi.", "")]).await;
+        let engine = engine(&scratch, &server);
+        // At the read under the session lock, and at the instruction files after it.
+        for has_lock in [false, true] {
+            let thread = new_thread(&engine, &scratch, None).await;
+            let held = (!has_lock).then(|| hold_files(LIMIT));
+            let mut hanging = pin!(turn(&thread, "first"));
+            tokio::select! {
+                biased;
+                _ = &mut hanging => panic!("the turn waits for the lock"),
+                () = async {} => {}
+            }
+            let held = held.unwrap_or_else(|| hold_files(LIMIT));
+            let before = Duration::from_millis(50);
+            assert!(timeout(before, &mut hanging).await.is_err());
+            thread.interrupt();
+            let stopped = timeout(Duration::from_secs(3), hanging).await;
+            assert_eq!(stopped.unwrap().0, Ok(Stop::Cancelled), "{has_lock}");
+            drop(held);
+            if has_lock {
+                assert_eq!(turn(&thread, "again").await.0, Ok(Stop::EndTurn));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_stop_ends_a_prompt_that_waits_for_the_lock_of_another_process() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("Hi.", "")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let other = <History>::load(&scratch.home(), thread.id(), |_| unreachable!());
+        let lock = other.unwrap().lock().unwrap();
+        for text in ["first", "second"] {
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                thread.interrupt();
+            };
+            let (ended, ()) = tokio::join!(turn(&thread, text), stop);
+            assert_eq!(ended.0, Ok(Stop::Cancelled), "{text}");
+        }
+        drop(lock);
+        assert_eq!(turn(&thread, "third").await.0, Ok(Stop::EndTurn));
     });
 }
 
@@ -1132,6 +1229,58 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
                 sink.reason.into_inner(),
                 format!("{reason}cielR could not write the review to the session log.")
             );
+            assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+#[test]
+fn a_call_whose_review_cannot_read_the_log_is_blocked_without_a_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The review of each names the other.
+        let calls =
+            ["call_1", "call_2"].map(|id| call(id, "bash", json!({"command": "touch ran"})));
+        let server = FakeServer::start(vec![answer(&calls)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let log = compaction::log_path(&scratch, thread.id());
+        let sink = ReviewAfter::new(|| {
+            let text = std::fs::read_to_string(&log).unwrap();
+            std::fs::write(&log, text.replace("touch ran", "touch RAN")).unwrap();
+        });
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert!(ended.result.is_err());
+        let reason = sink.reason.into_inner();
+        assert_eq!(reason, "cielR could not read the session log.");
+        assert_eq!(server.seen().len(), 1);
+        assert!(!scratch.file("ran").exists());
+    });
+}
+
+#[test]
+fn a_review_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
+    for stops in [false, true] {
+        let scratch = Scratch::new();
+        run_on_one_blocking_thread(async {
+            let calls = answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]);
+            let server = FakeServer::start(vec![calls, text_answer("Stopped", ".")]).await;
+            let engine = engine_without_retries(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = ReviewAfter::new(|| {
+                if stops {
+                    thread.interrupt();
+                }
+                hold_files(LIMIT)
+            });
+            let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+            let (result, reason, requests) = match stops {
+                false => (Stop::EndTurn, "cielR could not read the session log.", 2),
+                true => (Stop::Cancelled, "", 1),
+            };
+            assert_eq!(ended.result, Ok(result));
+            assert_eq!(*sink.reason.borrow(), reason);
+            assert_eq!(server.seen().len(), requests);
             assert!(!scratch.file("ran").exists());
         });
     }
