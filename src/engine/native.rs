@@ -82,7 +82,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
@@ -938,7 +938,6 @@ impl<C: Credentials> NativeThread<C> {
             cancel,
             sink,
             pending: RefCell::new(Vec::new()),
-            answered: Cell::new(false),
             wrote: Cell::new(false),
             shown: Cell::new(false),
             ended: Cell::new(None),
@@ -975,12 +974,8 @@ impl<C: Credentials> NativeThread<C> {
         if let Some(running) = &mut self.state.borrow_mut().turn {
             running.open = false;
         }
-        let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false, None).await
-        } else {
-            turn.drop_pending().await;
-            Ok(())
-        };
+        turn.drop_pending(|pending| !pending.answered).await;
+        let committed = turn.commit(Vec::new(), false, None).await;
         let ended = turn.end().await;
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
@@ -1271,9 +1266,6 @@ struct Turn<'t, C, S> {
     sink: &'t S,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
-    /// The model began answering `pending`, but the turn failed or was interrupted before the
-    /// answer was logged. `turn` writes `pending` once steering is closed.
-    answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
     /// The client may know the turn's id, so it ends with one too.
@@ -1289,6 +1281,16 @@ struct Turn<'t, C, S> {
     lockless: Cell<bool>,
 }
 
+/// What came of a request that did not fail the turn.
+enum Reply {
+    Finished(Finished),
+    Interrupted,
+    /// The input does not fit, and the failure says so.
+    TooLarge(Failure),
+    /// The answer broke off after output. The turn waited and asks for it again.
+    BrokeOff,
+}
+
 /// A record of new input, with the prompt it came from.
 struct Pending {
     record: Record,
@@ -1296,6 +1298,20 @@ struct Pending {
     /// The blocks the repeat check took out of a prompt's message that the thread still held
     /// when it was staged, to put back after a compaction.
     dropped: Vec<(usize, Dropped)>,
+    /// The model began an answer to it that did not finish. When the turn ends before another one
+    /// does, `turn` writes it once steering is closed.
+    answered: bool,
+}
+
+impl From<Record> for Pending {
+    fn from(record: Record) -> Pending {
+        Pending {
+            record,
+            prompt: None,
+            dropped: Vec::new(),
+            answered: false,
+        }
+    }
 }
 
 impl Pending {
@@ -1422,11 +1438,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let notice = background::notice(&untold, wake);
         let message = Record::User(message_body("user", &[PartBody::text(&notice)]));
         let told = untold.into_iter().map(background::Untold::told);
-        pending.extend([message].into_iter().chain(told).map(|record| Pending {
-            record,
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend([message].into_iter().chain(told).map(Pending::from));
         Ok(())
     }
 
@@ -1484,15 +1496,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(text) = text else {
                 return Ok(Stop::Cancelled);
             };
-            self.pending.borrow_mut().push(Pending {
-                record: Record::User(message_body("developer", &[PartBody::text(&text)])),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            let environment = Record::User(message_body("developer", &[PartBody::text(&text)]));
+            self.pending.borrow_mut().push(environment.into());
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
         let mut unfinished = 0;
+        // How often in a row an answer that broke off was asked for again.
+        let resent = Cell::new(0);
         let mut sign_in = None;
         loop {
             if self.cancel.is_cancelled() {
@@ -1510,17 +1521,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match on_heap(self.request(&front.bytes, sign_in.take())).await {
-                Err(failure)
-                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
-                {
+            let request = self.request(&front.bytes, sign_in.take(), &resent);
+            let finished = match on_heap(request).await? {
+                Reply::Finished(finished) => finished,
+                Reply::Interrupted => return Ok(Stop::Cancelled),
+                Reply::TooLarge(failure) => {
                     refusal = Some(failure);
                     continue;
                 }
-                result => result?,
-            };
-            let Some(finished) = finished else {
-                return Ok(Stop::Cancelled);
+                Reply::BrokeOff => continue,
             };
             fit = Fit::Unchecked;
             let Finished {
@@ -1529,17 +1538,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 status,
             } = finished;
             let used = usage.uncached_input + usage.cached_input + usage.output;
+            if status != Status::Mismatched {
+                resent.set(0);
+            }
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
-                    let is_environment = |pending: &mut Pending| pending.is_environment();
-                    let environment: Vec<Pending> = (self.pending.borrow_mut())
-                        .extract_if(.., is_environment)
-                        .collect();
-                    self.drop_pending().await;
-                    // No prompt brought it, and a steering prompt that waits needs it.
-                    self.pending.borrow_mut().extend(environment);
+                    // No prompt brought the environment, and a steering prompt that waits needs it.
+                    self.drop_pending(|pending| !pending.is_environment()).await;
+                    self.mark_answered(false);
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1608,7 +1616,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             unfinished = if again.is_some() { unfinished + 1 } else { 0 };
             if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
                 // The model had the prompt, so the thread keeps it.
-                self.answered.set(true);
+                self.mark_answered(true);
                 let how = match status {
                     Status::Paused => "paused its answer without finishing it",
                     _ => "wrote a tool call that does not fit the tool",
@@ -1894,26 +1902,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             record: Record::User(body),
             prompt: Some(id),
             dropped,
+            answered: false,
         });
         if !held.is_empty() {
-            pending.push(Pending {
-                record: Record::Held(Held { blocks: held }),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            pending.push(Record::Held(Held { blocks: held }).into());
         }
-        pending.extend(asked.map(|asked| Pending {
-            record: Record::Asked(Box::new(asked)),
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend(asked.map(|asked| Record::Asked(Box::new(asked)).into()));
         Ok(())
     }
 
-    /// Drops the new input, which the thread does not keep, and deletes the images of its prompts.
-    async fn drop_pending(&self) {
-        let pending = self.pending.take();
-        let images: Vec<String> = (pending.iter())
+    /// Sets `Pending::answered` of all the new input.
+    fn mark_answered(&self, answered: bool) {
+        for pending in &mut *self.pending.borrow_mut() {
+            pending.answered = answered;
+        }
+    }
+
+    /// Drops the new input that `is_dropped`, which the thread does not keep, and deletes the images
+    /// of its prompts.
+    async fn drop_pending(&self, is_dropped: impl Fn(&Pending) -> bool) {
+        let images: Vec<String> = (self.pending.borrow_mut())
+            .extract_if(.., |pending| is_dropped(pending))
             .flat_map(|pending| images::names(&pending.record))
             .collect();
         if images.is_empty() {
@@ -1932,6 +1941,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut index = 0;
         while index < pending.len() {
             let entry = &mut pending[index];
+            let answered = entry.answered;
             index += 1;
             hold(&mut latest, &entry.record);
             let Record::User(body) = &mut entry.record else {
@@ -1965,9 +1975,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 _ => pending.insert(
                     index,
                     Pending {
-                        record: Record::Held(Held { blocks: restored }),
-                        prompt: None,
-                        dropped: Vec::new(),
+                        answered,
+                        ..Record::Held(Held { blocks: restored }).into()
                     },
                 ),
             }
@@ -2086,18 +2095,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
-    /// `answered` when the model began an item, also one it shows nothing of, if the request did
-    /// not finish.
+    /// Sends one request and streams its answer. Marks the new input answered when the model began an
+    /// item, also one it shows nothing of, if the request did not finish. `resent` counts how often
+    /// in a row the answer was asked for again.
     async fn request(
         &self,
         front: &[u8],
         sign_in: Option<Stored>,
-    ) -> Result<Option<Finished>, Failure> {
+        resent: &Cell<u32>,
+    ) -> Result<Reply, Failure> {
         if !self.warmed().await {
-            return Ok(None);
+            return Ok(Reply::Interrupted);
         }
         let model_began = Cell::new(false);
+        let was_shown = Cell::new(false);
+        let text_bytes = Cell::new(0);
         let result = {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
@@ -2107,7 +2119,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
             let read = self.thread.client.in_time(items.read_images(&blobs));
             let Some(read) = self.uninterrupted(read).await else {
-                return Ok(None);
+                return Ok(Reply::Interrupted);
             };
             read??;
             items.add_new(&self.pending.borrow(), &blobs)?;
@@ -2115,10 +2127,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &items.list,
             };
-            let send = self.thread.client.send_signed(sign_in, &request, |event| {
+            let client = &self.thread.client;
+            let send = client.send_signed(sign_in, resent, &request, |event| {
                 model_began.set(true);
+                was_shown.set(was_shown.get() || event.is_output());
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
+                        text_bytes.update(|bytes| bytes + text.len());
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
@@ -2156,11 +2171,35 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
         if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
-            self.answered.set(true);
+            self.mark_answered(true);
         }
-        match result {
-            None => Ok(None),
-            Some(result) => result.map(Some).map_err(|error| self.name_way_out(error)),
+        let error = match result {
+            None => return Ok(Reply::Interrupted),
+            Some(Ok(finished)) => return Ok(Reply::Finished(finished)),
+            Some(Err(error)) => error,
+        };
+        // The client itself asks again for an answer that nobody was shown a part of.
+        if was_shown.get()
+            && let Some(wait) = self.thread.client.resend_after(&error, resent)
+        {
+            if text_bytes.get() > 0 {
+                let bytes = text_bytes.get();
+                self.emit(Event::TextLost { bytes });
+            }
+            // On `anthropic` a refusal of the next answer still drops it.
+            if self.thread.shared.config.api != Api::Anthropic {
+                self.commit(Vec::new(), false, None).await?;
+            }
+            return Ok(match self.uninterrupted(sleep(wait)).await {
+                Some(()) => Reply::BrokeOff,
+                None => Reply::Interrupted,
+            });
+        }
+        let is_refused = error.class == ErrorClass::ContextOverflow && !model_began.get();
+        let failure = self.name_way_out(error);
+        match is_refused {
+            true => Ok(Reply::TooLarge(failure)),
+            false => Err(failure),
         }
     }
 
@@ -2238,7 +2277,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
-                    self.answered.set(true);
+                    self.mark_answered(true);
                     return Err(error.into());
                 }
             };

@@ -50,6 +50,8 @@ fn an_estimate_past_the_window_never_blocks_a_thread() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let server = FakeServer::start(vec![
+            // The turn asks once more.
+            broken(),
             broken(),
             refused(),
             answer("Two.", 140_000),
