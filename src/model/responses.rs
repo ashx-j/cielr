@@ -1186,7 +1186,7 @@ impl Stream {
             }
             _ => true,
         };
-        match fits {
+        match fits || self.on_socket {
             true => Ok(()),
             false => Err(self.broken("The provider sent a part of another answer", None)),
         }
