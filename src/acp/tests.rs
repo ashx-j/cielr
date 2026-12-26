@@ -5108,7 +5108,7 @@ fn a_field_cielr_cannot_read_leaves_only_its_question_unanswered() {
 }
 
 #[test]
-fn a_client_without_forms_gets_no_form_and_the_model_reads_not_answered() {
+fn a_client_without_forms_gets_no_form_and_the_model_is_told_to_ask_in_its_answer() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
@@ -5127,7 +5127,8 @@ fn a_client_without_forms_gets_no_form_and_the_model_reads_not_answered() {
         );
         assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
         acp.end().await;
-        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+        let output = ask_user_output(&server, 1);
+        assert!(output.contains("Ask in your answer instead"), "{output}");
     });
 }
 

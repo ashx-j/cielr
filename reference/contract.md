@@ -506,7 +506,7 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 - Only what the form offered is an answer. A field with a value that is no choice, or with several values where the question takes one, leaves its question unanswered, and cielR ignores a field the form did not have.
 - Text from a field for typed text is never taken for a choice, also when it is the value of one. In a form with `cognition.ai/allowOther` cielR cannot tell the two apart. The Auto reviewer and a compaction get this distinction, or both readings where it is unknown. The model gets the text of the answer and not which of the two it was.
 
-The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, ` and `(no answer)` for a blank one. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
+The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, ` and `(no answer)` for a blank one. A declined or cancelled form reaches the model as "the user did not answer". On a client without `elicitation.form` the call fails, and its result tells the model to ask in its answer instead.
 
 **Who answered.** In a delegated thread another agent may answer a form, and the Auto reviewer must not take its words for the user's. The client says who gave the answers in `_meta` on the result of `elicitation/create`, next to `action` and `content`:
 
