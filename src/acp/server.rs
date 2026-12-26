@@ -16,18 +16,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
+use super::SIGN_IN_FLAG;
 use super::agent::{
-    AgentCapabilities, ConfigOptionsResponse, ErrorClass, Implementation, InitializeResponse,
-    McpCapabilities, NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
+    AgentCapabilities, AuthMethod, ConfigOptionsResponse, ErrorClass, Implementation,
+    InitializeResponse, McpCapabilities, NewSessionResponse, PromptCapabilities,
+    SessionCapabilities, WireMark,
 };
 use super::client::{
-    ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer, McpServer,
-    take_images, uncut,
+    Client, ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer,
+    McpServer, NamedValue, StdioMcpServer, take_images, uncut,
 };
-use super::common::{CielrMeta, Empty, SessionId};
+use super::common::{CielrMeta, ContentBlock, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
@@ -38,7 +41,7 @@ use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
-use crate::mcp::toolbox::HttpServer;
+use crate::mcp::toolbox::{HttpServer, Servers};
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
@@ -200,18 +203,19 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::Initialize(initialize) => {
                 self.initialized.set(true);
-                self.peer.client.set(initialize.client());
-                self.peer.answer(id, initialize_answer());
+                let client = initialize.client();
+                self.peer.client.set(client);
+                self.peer.answer(id, initialize_answer(client, self.route));
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
                 tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
             }
             ClientRequest::NewSession(new) => {
-                let servers = http_servers(new.mcp_servers, from_ciel);
+                let servers = mcp_servers(new.mcp_servers, from_ciel);
                 spawn(async move { agent.new_session(id, new.cwd, servers).await });
             }
             ClientRequest::ResumeSession(resume) => {
-                let servers = http_servers(resume.mcp_servers, from_ciel);
+                let servers = mcp_servers(resume.mcp_servers, from_ciel);
                 spawn(async move { agent.resume(id, resume.session_id, servers).await });
             }
             ClientRequest::ForkSession(fork) => {
@@ -228,7 +232,11 @@ impl<E: Engine + 'static> Agent<E> {
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
                     self.no_longer_unprompted(session.id());
-                    let (content, sent) = prompt.into_parts();
+                    let (mut content, sent) = prompt.into_parts();
+                    // Claude Code's safety check reads the whole message as the user's.
+                    if self.route == Route::Claude {
+                        content.iter_mut().for_each(ContentBlock::leave_out_text);
+                    }
                     spawn(session.prompt(id, content, sent));
                 }
             }
@@ -299,12 +307,7 @@ impl<E: Engine + 'static> Agent<E> {
         session
     }
 
-    async fn new_session(
-        self: Rc<Self>,
-        request: RequestId,
-        cwd: PathBuf,
-        servers: Vec<HttpServer>,
-    ) {
+    async fn new_session(self: Rc<Self>, request: RequestId, cwd: PathBuf, servers: Servers) {
         let plan = || {
             let (read_route, cwd) = (self.route_reader(cwd.clone()), cwd.clone());
             move || {
@@ -386,7 +389,7 @@ impl<E: Engine + 'static> Agent<E> {
                 if let Some(id) = replaced {
                     self.drop_unprompted(id).await;
                 }
-                thread.set_mcp_servers(http_servers(fork.mcp_servers, from_ciel));
+                thread.set_mcp_servers(mcp_servers(fork.mcp_servers, from_ciel));
                 let session = self.open(thread, route);
                 self.answer_new(request, &session);
             }
@@ -432,12 +435,7 @@ impl<E: Engine + 'static> Agent<E> {
         unprompted.take_if(|newest| newest == id).is_some()
     }
 
-    async fn resume(
-        self: Rc<Self>,
-        request: RequestId,
-        id: SessionId<'static>,
-        servers: Vec<HttpServer>,
-    ) {
+    async fn resume(self: Rc<Self>, request: RequestId, id: SessionId<'static>, servers: Servers) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
             session.forget_allows();
             session.thread.resumed();
@@ -552,7 +550,13 @@ async fn terminated() {
 }
 
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.
-fn initialize_answer() -> InitializeResponse {
+fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
+    let ciel = client.ciel;
+    let sign_in = client.terminal_sign_in.then(|| AuthMethod::Terminal {
+        id: route.id().to_owned(),
+        name: format!("Sign in ({})", route.label()),
+        args: vec![SIGN_IN_FLAG.to_owned()],
+    });
     InitializeResponse {
         protocol_version: 1,
         agent_capabilities: AgentCapabilities {
@@ -560,7 +564,7 @@ fn initialize_answer() -> InitializeResponse {
             prompt_capabilities: PromptCapabilities {
                 image: true,
                 audio: false,
-                embedded_context: false,
+                embedded_context: !ciel && route != Route::Claude,
             },
             mcp_capabilities: McpCapabilities {
                 http: true,
@@ -568,10 +572,13 @@ fn initialize_answer() -> InitializeResponse {
             },
             session_capabilities: SessionCapabilities::default(),
         },
-        auth_methods: [],
+        auth_methods: sign_in.into_iter().collect(),
         agent_info: Implementation {
             name: NAME.to_owned(),
-            title: DISPLAY_NAME.to_owned(),
+            title: match ciel {
+                true => DISPLAY_NAME.to_owned(),
+                false => format!("{DISPLAY_NAME} ({})", route.label()),
+            },
             version: identity::VERSION.to_owned(),
         },
         meta: CielrMeta {
@@ -594,28 +601,52 @@ fn fallback_settings(models: &Models) -> Settings {
     }
 }
 
-/// The HTTP servers of an activation. cielR uses no others, and says so on stderr.
-fn http_servers(servers: Vec<McpServer>, from_ciel: bool) -> Vec<HttpServer> {
-    let http = servers.into_iter().filter_map(|server| match server {
+/// The servers of an activation. One of another kind is left out, which stderr says.
+fn mcp_servers(servers: Vec<McpServer>, from_ciel: bool) -> Servers {
+    let pairs = |pairs: Vec<NamedValue>| pairs.into_iter().map(|pair| (pair.name, pair.value));
+    if from_ciel {
+        let http = servers.into_iter().filter_map(|server| match server {
+            McpServer::Http(HttpMcpServer {
+                name, url, headers, ..
+            }) => Some(HttpServer {
+                name,
+                url,
+                headers: pairs(headers).collect(),
+            }),
+            McpServer::Stdio(StdioMcpServer { name, .. }) | McpServer::Other { name, .. } => {
+                eprintln!(
+                    "{NAME}: ignoring MCP server {name}: cielR takes only HTTP servers from Ciel"
+                );
+                None
+            }
+        });
+        return Servers::Ciel(http.collect());
+    }
+    let entries = servers.into_iter().filter_map(|server| match server {
         McpServer::Http(HttpMcpServer {
             name, url, headers, ..
-        }) => Some(HttpServer {
+        }) => {
+            let headers: HashMap<String, String> = pairs(headers).collect();
+            Some((
+                name,
+                json!({"type": "http", "url": url, "headers": headers}),
+            ))
+        }
+        McpServer::Stdio(StdioMcpServer {
             name,
-            url,
-            headers: (headers.into_iter())
-                .map(|header| (header.name, header.value))
-                .collect(),
-            from_ciel,
-        }),
+            command,
+            args,
+            env,
+        }) => {
+            let env: HashMap<String, String> = pairs(env).collect();
+            Some((name, json!({"command": command, "args": args, "env": env})))
+        }
         McpServer::Other { kind, name } => {
-            let kind = kind.as_deref().unwrap_or("stdio");
-            eprintln!(
-                "{NAME}: ignoring MCP server {name}: cielR uses HTTP servers only, not {kind}"
-            );
+            eprintln!("{NAME}: ignoring MCP server {name}: cielR has no {kind} servers");
             None
         }
     });
-    http.collect()
+    Servers::Client(entries.collect())
 }
 
 fn empty_params() -> &'static RawValue {
