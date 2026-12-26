@@ -882,6 +882,12 @@ impl<C: Credentials> NativeThread<C> {
         lock(&self.log).writer.is_some()
     }
 
+    /// Reads the log again in the middle of a turn, which no turn does.
+    #[cfg(all(test, unix))]
+    pub(super) fn read_log_again(&self) {
+        lock(&self.log).read_again().expect("the log reads");
+    }
+
     /// Makes every later log write fail, the way a full disk does.
     #[cfg(test)]
     pub(super) fn break_log(&self) {

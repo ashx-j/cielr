@@ -402,6 +402,36 @@ fn a_compaction_that_finds_the_log_changed_says_that_it_cannot_read_it() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_compaction_writes_nothing_when_the_history_moved_meanwhile() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let answers = ["One.", "Two.", "SUMMARY"].map(|text| answer(text, 100));
+        let server = FakeServer::start(answers.into()).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let log = log_path(&scratch, thread.id());
+        let sink = Recorder::with(272_000, |event| {
+            let state = CompactionState::InProgress;
+            if matches!(event, Event::Compaction { state: now, .. } if *now == state) {
+                let lines = fs::read_to_string(&log).unwrap();
+                let lines = lines.split_inclusive('\n');
+                let fewer: String = lines.filter(|line| !line.contains("One.")).collect();
+                fs::write(&log, fewer).unwrap();
+                thread.read_log_again();
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+
+        let failure = thread.compact(None, &sink).await.result.unwrap_err();
+        let changed = "the thread's history changed during the compaction";
+        assert_eq!(failure.message, changed);
+        assert!(!fs::read_to_string(&log).unwrap().contains("SUMMARY"));
+    });
+}
+
+#[test]
 fn an_overflowing_summary_request_summarizes_the_older_half_first() {
     let scratch = Scratch::new();
     run(LIMIT, async {
