@@ -453,78 +453,105 @@ fn a_close_answers_every_prompt_that_waits_before_the_close() {
     });
 }
 
-#[test]
-fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let pid_file = scratch.work().join("pid");
-        let command = format!(
-            "sleep 30 & echo {} > {}; wait",
-            os_pid("$!"),
-            in_shell(&pid_file)
-        );
-        let server = FakeServer::start(vec![reply(
-            &serde_json::from_value(
-                json!({"calls": [{"name": "bash", "arguments": {"command": command}}], "usage": [1, 0, 1, 0]}),
-            )
-            .unwrap(),
-            0,
-        )])
-        .await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.send(&[
-            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/set_config_option",
-            "params": {"sessionId": session, "configId": "mode", "value": "full"}}),
-        ])
-        .await;
-        acp.next().await;
-        acp.send(&[prompt_request(1073741827, &session, "Wait.")])
-            .await;
-        let pid = read_pid(&pid_file).await;
-        let closed = Instant::now();
-        drop(acp.stdin.take());
-        let status = tokio::time::timeout(Duration::from_secs(1), acp.child.wait())
-            .await
-            .expect("the process ends within 1 s")
-            .unwrap();
-        assert!(status.success(), "{status}");
-        assert!(closed.elapsed() < Duration::from_secs(1));
-        assert!(dead(pid), "the command is gone");
-    });
+/// A thread whose turn runs a command that prints nothing, and the command's process id.
+async fn silent_turn(scratch: &Scratch, streams: Streams) -> (FakeServer, Acp, u32) {
+    let pid_file = scratch.work().join("pid");
+    let command = format!(
+        "sleep 30 & echo {} > {}; wait",
+        os_pid("$!"),
+        in_shell(&pid_file)
+    );
+    let server = FakeServer::start(vec![call_reply(&command)]).await;
+    let mut acp = Acp::start_on(streams, scratch, &server).await;
+    let session = acp.new_session(scratch).await;
+    acp.set_option(3, &session, "mode", "full").await;
+    acp.send(&[prompt_request(4, &session, "Wait.")]).await;
+    let pid = read_pid(&pid_file).await;
+    (server, acp, pid)
 }
 
-#[cfg(unix)]
 #[test]
-fn requests_that_come_right_before_a_sockets_end_are_answered() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let (mut client, stdin) = std::os::unix::net::UnixStream::pair().unwrap();
-        let requests = [
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-                "params": {"cwd": scratch.work(), "mcpServers": []}}),
-            json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
-                "params": {"sessionId": "none"}}),
-        ];
-        let lines: String = requests.iter().map(|line| format!("{line}\n")).collect();
-        std::io::Write::write_all(&mut client, lines.as_bytes()).unwrap();
-        drop(client);
-        let server = FakeServer::start(Vec::new()).await;
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command.env(TEST_RESPONSES_URL_ENV, server.url());
-        let stdin = std::os::fd::OwnedFd::from(stdin).into();
-        let acp = Acp::launch_on(stdin, None, &scratch, "chatgpt", command).await;
-        let answers = acp.rest().await;
-        let closed = |line: &String| serde_json::from_str::<Value>(line).unwrap()["id"] == 3;
-        assert!(answers.iter().any(closed), "{answers:?}");
-    });
+fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
+    for streams in Streams::KINDS {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let (_server, mut acp, pid) = silent_turn(&scratch, streams()).await;
+            let closed = Instant::now();
+            drop(acp.stdin.take());
+            let status = tokio::time::timeout(Duration::from_secs(1), acp.child.wait())
+                .await
+                .expect("the process ends within 1 s")
+                .unwrap();
+            assert!(status.success(), "{status}");
+            assert!(closed.elapsed() < Duration::from_secs(1));
+            assert!(dead(pid), "the command is gone");
+        });
+    }
+}
+
+#[test]
+fn a_stdout_that_closes_ends_the_process_and_its_command_while_stdin_stays_open() {
+    for streams in Streams::KINDS {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let (_server, acp, pid) = silent_turn(&scratch, streams()).await;
+            let (mut child, stdin, stdout) = (acp.child, acp.stdin, acp.stdout);
+            let mut stdin = stdin.unwrap();
+            drop(stdout);
+            // Its answer is the first line that cielR cannot write.
+            stdin
+                .write_all(b"{\"id\": 5, \"method\": \"none\"}\n")
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            let status = tokio::time::timeout(LINE_WAIT, child.wait())
+                .await
+                .expect("the process ends")
+                .unwrap();
+            assert!(status.success(), "{status}");
+            assert!(dead(pid), "the command is gone");
+        });
+    }
+}
+
+#[test]
+fn requests_that_come_right_before_the_end_of_stdin_are_answered() {
+    let mut ends: Vec<(Box<dyn std::io::Write>, Stdio)> = Vec::new();
+    let (stdin, client) = std::io::pipe().unwrap();
+    ends.push((Box::new(client), stdin.into()));
+    #[cfg(unix)]
+    {
+        let (client, stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        ends.push((Box::new(client), std::os::fd::OwnedFd::from(stdin).into()));
+    }
+    for (mut client, stdin) in ends {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let requests = [
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                    "params": {"cwd": scratch.work(), "mcpServers": []}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
+                    "params": {"sessionId": "none"}}),
+            ];
+            let lines: String = requests.iter().map(|line| format!("{line}\n")).collect();
+            client.write_all(lines.as_bytes()).unwrap();
+            drop(client);
+            let server = FakeServer::start(Vec::new()).await;
+            let mut streams = Streams::pipes();
+            streams.stdin = (stdin, None);
+            let acp = Acp::start_on(streams, &scratch, &server).await;
+            let answers = acp.rest().await;
+            let closed = |line: &String| serde_json::from_str::<Value>(line).unwrap()["id"] == 3;
+            assert!(answers.iter().any(closed), "{answers:?}");
+        });
+    }
 }
 
 /// A socket for cielR's stdout that is full after a few KiB, and our end of it.
 #[cfg(unix)]
-fn small_socket() -> (Stdio, ChildStdout) {
+fn small_socket() -> (Stdio, Option<ChildStdout>) {
     use std::os::fd::{AsRawFd, OwnedFd};
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let room: libc::c_int = 8192;
@@ -542,17 +569,21 @@ fn small_socket() -> (Stdio, ChildStdout) {
     let ours = std::process::ChildStdout::from(OwnedFd::from(ours));
     (
         OwnedFd::from(theirs).into(),
-        ChildStdout::from_std(ours).unwrap(),
+        Some(ChildStdout::from_std(ours).unwrap()),
     )
 }
 
 #[test]
 fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read() {
-    #[cfg(unix)]
-    let streams = [None, Some(small_socket as fn() -> (Stdio, ChildStdout))];
-    #[cfg(not(unix))]
-    let streams = [None::<fn() -> (Stdio, ChildStdout)>];
-    for stdout in streams {
+    let kinds = [
+        Streams::pipes,
+        #[cfg(unix)]
+        || Streams {
+            stdout: small_socket(),
+            ..Streams::pipes()
+        },
+    ];
+    for streams in kinds {
         let scratch = Scratch::new();
         run(LIMIT, async {
             // More than a pipe holds, so its lines wait for the client.
@@ -566,11 +597,7 @@ fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read
                 text_reply("Done."),
             ])
             .await;
-            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-            command.env(TEST_RESPONSES_URL_ENV, server.url());
-            let stdout = stdout.map(|make| make());
-            let mut acp =
-                Acp::launch_on(Stdio::piped(), stdout, &scratch, "chatgpt", command).await;
+            let mut acp = Acp::start_on(streams(), &scratch, &server).await;
             let session = acp.new_session(&scratch).await;
             acp.set_option(3, &session, "mode", "full").await;
 
@@ -660,21 +687,32 @@ fn no_command_outlives_a_cancel_a_close_or_a_killed_cielr() {
 }
 
 #[test]
-fn a_line_past_the_limit_fails_and_the_next_line_works() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let server = FakeServer::start(Vec::new()).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let mut long = vec![b' '; crate::limits::ACP_LINE_MAX_BYTES + 1];
-        long.push(b'\n');
-        let stdin = acp.stdin.as_mut().unwrap();
-        stdin.write_all(&long).await.unwrap();
-        let answer = acp.next().await;
-        assert_eq!(answer["id"], Value::Null, "{answer}");
-        assert_eq!(answer["error"]["data"]["class"], "internal");
-        acp.new_session(&scratch).await;
-        acp.end().await;
-    });
+fn a_prompt_past_the_limit_is_answered_by_its_id_and_the_next_line_works() {
+    for streams in Streams::KINDS {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_reply("Hello.")]).await;
+            let mut acp = Acp::start_on(streams(), &scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            let mut prompt = prompt_request(3, &session, "Look.");
+            let image = "A".repeat(crate::limits::ACP_LINE_MAX_BYTES);
+            prompt["params"]["prompt"][1] =
+                json!({"type": "image", "mimeType": "image/png", "data": image});
+            // As clients write it. `Value` would put the params in another order.
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{}}}\n",
+                prompt["params"]
+            );
+            let stdin = acp.stdin.as_mut().unwrap();
+            stdin.write_all(line.as_bytes()).await.unwrap();
+            let answer = acp.next().await;
+            assert_eq!(answer["id"], 3, "{answer}");
+            assert_eq!(answer["error"]["data"]["class"], "internal");
+            let answer = acp.prompt(4, &session, "Hi.").await;
+            assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+            acp.end().await;
+        });
+    }
 }
 
 #[test]
@@ -3748,6 +3786,53 @@ fn status_cache() -> Value {
     ]})
 }
 
+/// cielR's end of its stdin and stdout, and ours, or `None` when the child gives us ours.
+struct Streams {
+    stdin: (Stdio, Option<ChildStdin>),
+    stdout: (Stdio, Option<ChildStdout>),
+}
+
+impl Streams {
+    /// Each kind that a client gives cielR.
+    const KINDS: &[fn() -> Streams] = match cfg!(unix) {
+        true => &[Streams::pipes, Streams::of_node],
+        false => &[Streams::pipes],
+    };
+
+    fn pipes() -> Streams {
+        Streams {
+            stdin: (Stdio::piped(), None),
+            stdout: (Stdio::piped(), None),
+        }
+    }
+
+    /// Node 24's `spawn` makes a `socketpair(AF_UNIX, SOCK_STREAM)` for each stream, seen with strace.
+    #[cfg(unix)]
+    fn of_node() -> Streams {
+        use std::os::fd::OwnedFd;
+        let pair = || std::os::unix::net::UnixStream::pair().unwrap();
+        let ((our_in, stdin), (our_out, stdout)) = (pair(), pair());
+        let our_in = std::process::ChildStdin::from(OwnedFd::from(our_in));
+        let our_out = std::process::ChildStdout::from(OwnedFd::from(our_out));
+        Streams {
+            stdin: (
+                OwnedFd::from(stdin).into(),
+                Some(ChildStdin::from_std(our_in).unwrap()),
+            ),
+            stdout: (
+                OwnedFd::from(stdout).into(),
+                Some(ChildStdout::from_std(our_out).unwrap()),
+            ),
+        }
+    }
+
+    /// On Windows Node makes pipes.
+    #[cfg(windows)]
+    fn of_node() -> Streams {
+        Streams::pipes()
+    }
+}
+
 /// A running `cielr acp` child.
 struct Acp {
     child: Child,
@@ -3761,27 +3846,26 @@ struct Acp {
 
 impl Acp {
     async fn start(scratch: &Scratch, server: &FakeServer) -> Acp {
+        Acp::start_on(Streams::of_node(), scratch, server).await
+    }
+
+    async fn start_on(streams: Streams, scratch: &Scratch, server: &FakeServer) -> Acp {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command.env(TEST_RESPONSES_URL_ENV, server.url());
-        Acp::launch(scratch, "chatgpt", command).await
+        Acp::launch_on(streams, scratch, "chatgpt", command).await
     }
 
     /// Runs `command`, this test binary with the environment of `route`, as `cielr acp`.
     async fn launch(scratch: &Scratch, route: &str, command: tokio::process::Command) -> Acp {
-        Acp::launch_on(Stdio::piped(), None, scratch, route, command).await
+        Acp::launch_on(Streams::of_node(), scratch, route, command).await
     }
 
-    /// `stdout` is cielR's end and ours, or else a pipe.
     async fn launch_on(
-        stdin: Stdio,
-        stdout: Option<(Stdio, ChildStdout)>,
+        streams: Streams,
         scratch: &Scratch,
         route: &str,
         mut command: tokio::process::Command,
     ) -> Acp {
-        let (theirs, ours) = stdout.map_or((Stdio::piped(), None), |(theirs, ours)| {
-            (theirs, Some(ours))
-        });
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
@@ -3802,14 +3886,14 @@ impl Acp {
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
             .current_dir(scratch.work())
-            .stdin(stdin)
-            .stdout(theirs)
+            .stdin(streams.stdin.0)
+            .stdout(streams.stdout.0)
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take();
-        let stdout = ours.or_else(|| child.stdout.take()).unwrap();
+        let stdin = streams.stdin.1.or_else(|| child.stdin.take());
+        let stdout = streams.stdout.1.or_else(|| child.stdout.take()).unwrap();
         let mut stdout = BufReader::new(stdout).lines();
         loop {
             let line = stdout.next_line().await.unwrap();

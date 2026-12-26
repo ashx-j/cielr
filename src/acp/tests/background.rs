@@ -512,6 +512,37 @@ fn the_end_of_stdin_kills_a_background_command_and_its_children_within_1_s() {
 }
 
 #[test]
+fn a_close_and_a_prompt_right_before_the_end_of_stdin_are_answered_and_the_command_dies() {
+    for (method, stop) in [
+        ("session/close", Value::Null),
+        ("session/prompt", json!("cancelled")),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let sleep = format!("sleep 300 & echo {} > child; wait", os_pid("$!"));
+            let replies = vec![
+                calls_reply(0, json!([background(&sleep)])),
+                text_reply("It runs."),
+            ];
+            let (_server, mut acp, session) = session(&scratch, &[], replies).await;
+            acp.prompt(3, &session, "Start it.").await;
+            let child = read_pid(&scratch.work().join("child")).await;
+            let text = json!([{"type": "text", "text": "Go."}]);
+            let params = json!({"sessionId": session, "prompt": text});
+            let request = json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params});
+            acp.send(&[request]).await;
+            let last = acp.rest().await.pop().expect("an answer");
+            let last: Value = serde_json::from_str(&last).unwrap();
+            assert_eq!(
+                (&last["id"], &last["result"]["stopReason"]),
+                (&json!(4), &stop)
+            );
+            assert!(dead(child), "{method}");
+        });
+    }
+}
+
+#[test]
 fn each_mode_treats_the_background_tools_as_the_contract_says() {
     let start = json!([background("true")]);
     let stop = json!([{"name": "bash_stop", "arguments": {"taskId": "nope"}}]);
