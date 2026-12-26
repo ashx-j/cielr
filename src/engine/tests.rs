@@ -1790,7 +1790,7 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
     fs::write(scratch.home().join("auth.json"), "{}").unwrap();
     std::os::unix::fs::symlink(scratch.home().join("auth.json"), scratch.file("AGENTS.md"))
         .unwrap();
-    run(LIMIT, async {
+    run_on_one_blocking_thread(async {
         let server = FakeServer::start(vec![text_answer("o", "k")]).await;
         let engine = engine(&scratch, &server);
         for broken in [true, false] {
@@ -1801,7 +1801,18 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
                     notices.set(notices.get() + 1);
                 }
             });
-            // The turn reads its files between taking the session lock and its first log line.
+            let mut turn = pin!(thread.turn(prompt(1, "go"), &sink));
+            // The turn reads its files between taking the session lock and its first log line. They
+            // wait until the log broke, as in
+            // `a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop`.
+            let locked = hold_files(LIMIT);
+            tokio::select! {
+                biased;
+                _ = &mut turn => panic!("the turn waits for the lock"),
+                () = async {} => {}
+            }
+            let held = hold_files(LIMIT);
+            drop(locked);
             let break_log = async {
                 while !thread.has_session_lock() {
                     tokio::task::yield_now().await;
@@ -1809,8 +1820,9 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
                 if broken {
                     thread.break_log_after(0);
                 }
+                drop(held);
             };
-            let (ended, ()) = join2(thread.turn(prompt(1, "go"), &sink), break_log).await;
+            let (ended, ()) = join2(turn, break_log).await;
             assert_eq!(ended.result.is_err(), broken);
             assert_eq!(notices.get(), i32::from(!broken));
         }
