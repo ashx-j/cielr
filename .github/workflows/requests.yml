@@ -1,6 +1,6 @@
 name: climb requests
 on: push
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 env: { CARGO_TERM_COLOR: never }
 jobs:
   play:
@@ -9,25 +9,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: Build with symbols and frame pointers
-        run: |
-          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' .github/workflows/ci.yml)"
-          curl -fsSL --retry 5 -o ~/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $HOME/zig.tar.xz" | sha256sum -c
-          mkdir -p ~/.local/zig && tar -xf ~/zig.tar.xz -C ~/.local/zig --strip-components 1; export ZIG=$HOME/.local/zig/zig
-          rustup toolchain install
-          CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --target x86_64-unknown-linux-musl --config 'target.x86_64-unknown-linux-musl.rustflags=["-C","link-arg=--target=x86_64-unknown-linux-musl","-C","link-self-contained=no","-C","force-frame-pointers=yes"]'
-          mkdir -p out && cp target/x86_64-unknown-linux-musl/release/cielr out/traced
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh run download 51932211151 -R ashx-j/cielr -n out -D out && chmod +x out/traced
       - name: Play
         run: |
           sudo sysctl -qw kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.apparmor_restrict_unprivileged_userns=0
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-tools-$(uname -r)" "linux-modules-extra-$(uname -r)" >/dev/null
-          sudo modprobe sch_netem; grep -m1 'model name' /proc/cpuinfo; uname -r
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-tools-$(uname -r)" >/dev/null
+          sudo modprobe sch_netem && echo netem || echo no netem; lsmod | grep -c tls; grep -m1 'model name' /proc/cpuinfo; uname -r
           sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.ipv4.tcp_allowed_congestion_control net.ipv4.tcp_slow_start_after_idle
           B=out/traced
           { for a in "1 0" "20 0" "60 0" "20 1"; do echo "##### on 1 machine, turns and images: $a"; python3 climb/request.py $B $a 0 12; done; } 2>&1 | tee out/near.txt
-          { for ms in 20 60; do for think in 0 1.5; do for a in "1 0" "20 0" "20 1"; do echo "##### $ms ms away, the model thinks $think s, turns and images: $a"; NET_MS=$ms THINK=$think unshare -Urmn python3 climb/request.py $B $a 0 4; done; done; done; } 2>&1 | tee out/away.txt
-          { for a in "20 0" "20 1"; do echo "##### 20 ms away, 20 Mbit/s up, thinks 1.5 s: $a"; NET_MS=20 NET_MBIT=20 THINK=1.5 unshare -Urmn python3 climb/request.py $B $a 0 2; done; } 2>&1 | tee out/slow.txt
           for a in "1 0" "20 0" "20 1"; do
             f=${a/ /-}; echo "##### perf $a"; PERF=perf-$f.data python3 climb/request.py $B $a 0 1
             perf report -i perf-$f.data --no-children -g none --percent-limit 0.4 --stdio -s dso,symbol 2>/dev/null | grep -v '^$' > out/perf-$f.txt; head -70 out/perf-$f.txt
@@ -35,4 +26,4 @@ jobs:
           done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: out, path: out, retention-days: 7 }
+        with: { name: out, path: 'out/*.*', retention-days: 7 }
