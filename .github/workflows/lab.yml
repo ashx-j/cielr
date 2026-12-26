@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy: { max-parallel: 2, matrix: { include: [{ n: base, sha: 28e06b4b91813141cb668c701f88b49f49f63275 }, { n: main, sha: c597cc15b0ebacf12323444deeee34de77796773 }, { n: parse, sha: 95f9589be2768c22f5b496241a5d523bb0b98618 }] } }
+    strategy: { max-parallel: 2, matrix: { include: [{ n: base, sha: 28e06b4b91813141cb668c701f88b49f49f63275 }, { n: main, sha: c597cc15b0ebacf12323444deeee34de77796773 }, { n: parse, sha: 95f9589be2768c22f5b496241a5d523bb0b98618 }, { n: tasks, sha: e1dbc1568a6d0c9acbfbbe4921986e529654e02b }] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -40,7 +40,7 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "95f9589be2768c22f5b496241a5d523bb0b98618"; cd /tmp/src; rustup toolchain install
+          git worktree add -q --detach /tmp/src "e1dbc1568a6d0c9acbfbbe4921986e529654e02b"; cd /tmp/src; rustup toolchain install
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           cd /tmp/src; cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
@@ -60,7 +60,7 @@ jobs:
           git worktree add -q --detach /tmp/src "${{ github.sha }}"; cd /tmp/src; rustup toolchain install
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
-          mkdir -p /tmp/out; for n in base main parse; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D bin; done; chmod +x bin/*
+          mkdir -p /tmp/out; for n in base main parse tasks; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D bin; done; chmod +x bin/*
           sudo apt-get install -y -q valgrind > /dev/null
           cd ${GITHUB_WORKSPACE:-.}; bin=$PWD/bin; cd /tmp/src
           for b in $bin/*.sym; do n=$(basename $b .sym); python3 -B climb/cold/blocks.py $b /tmp/out/$n.blocks.json at_empty at_first at_turn at_long everyday varied reopened | tee -a /tmp/out/log.txt; done
