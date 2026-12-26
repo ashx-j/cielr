@@ -55,6 +55,25 @@ PICTURE = base64.b64encode(b"\x89PNG\r\n\x1a\n" + random.Random(1).randbytes(300
 CLAUDE = Path(os.environ.get("CIELR_CLAUDE_PATH") or Path.home() / ".local/bin/claude").resolve()
 # Under valgrind an answer can take minutes.
 PATIENCE = 900
+# The rules of a project for Node, about as many as people start one with.
+IGNORED = """node_modules/
+*.log
+npm-debug.log*
+report.[0-9]*.[0-9]*.json
+/coverage
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+dist
+build/Release
+.next
+out
+.cache/
+**/.vitepress/dist
+.yarn/*
+!.yarn/releases
+"""
 
 
 def own_network(folder):
@@ -633,6 +652,27 @@ def everyday(start, work, write):
     ciel.end()
 
 
+def project(start, work, write):
+    """Searches in a project whose folders and user have as many ignore rules as real ones. They need other parts of the regex engine."""
+    user = work.folder.parent / "user"
+    chatgpt.write(user / ".gitconfig", "[user]\n\tname = Ada\n\temail = ada@example.com\n[init]\n\tdefaultBranch = main\n")
+    chatgpt.write(user / ".config/git/ignore", ".DS_Store\n*.swp\n.idea/\n")
+    chatgpt.write(work.folder / ".git/info/exclude", "# Only for this clone.\n/notes.txt\n")
+    chatgpt.write(work.folder / ".gitignore", IGNORED)
+    chatgpt.write(work.folder / "src/.gitignore", "*.gen.rs\n!keep.gen.rs\n")
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn(
+        "Where does the parser store it?",
+        [("ls", {})],
+        [("find", {"pattern": "*.rs"}), ("find", {"pattern": "src/**/*.json"})],
+        [work.grep(), ("grep", {"pattern": r"let \w+_\d+ = (parse|store)"}), ("grep", {"pattern": "todo|fixme", "ignoreCase": True})],
+        [write(800)],
+        told=write(5000))
+    ciel.show("searches in a project")
+    ciel.end()
+
+
 def resumed(start, work, write):
     """A long thread that goes on behind a proxy, with a sign-in that is due for its refresh."""
     home = work.folder.parent / "home"
@@ -789,6 +829,7 @@ PLAYS = {
     "answered": answered,
     "returned": returned,
     "everyday": everyday,
+    "project": project,
     "resumed": resumed,
     "varied": varied,
     "careful": careful,
