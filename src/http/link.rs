@@ -6,15 +6,18 @@
 use std::future::poll_fn;
 use std::io::{self, IoSlice, Read, Write};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, IoState};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::spawn_blocking;
+use tokio::time::error::Elapsed;
+use tokio::time::timeout_at;
 
 use super::url::bare;
 
@@ -319,24 +322,97 @@ fn invalid(error: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-/// Lets rustls process what was read of a handshake. Windows checks the server's certificate itself
-/// then, and may ask the network about it for up to 10 s, so that runs on the blocking pool. Only 1
-/// runs at a time, since it goes on when its request is cancelled, and many would fill the pool.
+/// The checks of servers' certificates that Windows makes itself. One may ask the network for up to
+/// 10 s, so it runs on the blocking pool. Only 1 runs at a time, since it goes on when its request is
+/// cancelled, and many would fill the pool.
+pub struct Checks {
+    turn: Semaphore,
+    /// How long the checks before took, and when the one that runs began.
+    took: Mutex<(Duration, Option<Instant>)>,
+}
+
+pub static CHECKS: Checks = Checks::new();
+
+/// A check that runs.
+struct Check {
+    checks: &'static Checks,
+    _turn: SemaphorePermit<'static>,
+}
+
+impl Checks {
+    const fn new() -> Checks {
+        Checks {
+            turn: Semaphore::const_new(1),
+            took: Mutex::new((Duration::ZERO, None)),
+        }
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &'static self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let turn = self.turn.acquire().await.map_err(io::Error::other)?;
+        self.took().1 = Some(Instant::now());
+        let check = Check {
+            checks: self,
+            _turn: turn,
+        };
+        let done = spawn_blocking(move || {
+            let _check = check;
+            work()
+        });
+        Ok(done.await?)
+    }
+
+    /// `timeout` for a connection that is made. The time in which a check runs, its own or another
+    /// one's, does not count.
+    pub async fn timeout<T>(
+        &self,
+        limit: Duration,
+        mut connected: impl Future<Output = T> + Unpin,
+    ) -> Result<T, Elapsed> {
+        let (start, before) = (tokio::time::Instant::now(), self.all_took());
+        let mut checked = Duration::ZERO;
+        loop {
+            match timeout_at(start + limit + checked, &mut connected).await {
+                Err(_) if self.all_took() - before > checked => {
+                    checked = self.all_took() - before;
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn all_took(&self) -> Duration {
+        let (before, since) = *self.took();
+        before + since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    fn took(&self) -> MutexGuard<'_, (Duration, Option<Instant>)> {
+        self.took.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        let all = self.checks.all_took();
+        *self.checks.took() = (all, None);
+    }
+}
+
+/// Lets rustls process what was read of a handshake, the server's certificate among it.
 async fn processed_flight(
     mut tls: Box<Tls>,
 ) -> io::Result<(Box<Tls>, Result<IoState, rustls::Error>)> {
-    static CHECKING: Semaphore = Semaphore::const_new(1);
     if !cfg!(windows) {
         let processed = tls.session.process_new_packets();
         return Ok((tls, processed));
     }
-    let checking = CHECKING.acquire().await.map_err(io::Error::other)?;
     let process = move || {
-        let _checking = checking;
         let processed = tls.session.process_new_packets();
         (tls, processed)
     };
-    Ok(spawn_blocking(process).await?)
+    CHECKS.run(process).await
 }
 
 /// A link as rustls reads and writes it. `WouldBlock` stands for a wait, whose waker is set.
@@ -376,13 +452,35 @@ mod tests {
     use std::io::{ErrorKind, IoSlice};
     use std::net::TcpListener;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::net::TcpStream;
 
-    use super::{Link, Tls, tls_session};
+    use super::{Checks, Link, Tls, tls_session};
     use crate::model::testkit::run;
     use crate::tls;
+
+    #[test]
+    fn a_slow_check_of_a_certificate_takes_no_time_from_a_connection() {
+        static CHECKS: Checks = Checks::new();
+        const LIMIT: Duration = Duration::from_millis(200);
+        const CHECK: Duration = Duration::from_millis(300);
+        run(Duration::from_secs(10), async {
+            let check = || CHECKS.run(|| std::thread::sleep(CHECK));
+            // The check of another server comes first.
+            let other = tokio::spawn(check());
+            tokio::task::yield_now().await;
+            let connected = CHECKS.timeout(LIMIT, Box::pin(check())).await;
+            assert!(connected.is_ok());
+            other.await.unwrap().unwrap();
+
+            let started = Instant::now();
+            tokio::spawn(check());
+            let silent = CHECKS.timeout(LIMIT, std::future::pending::<()>()).await;
+            assert!(silent.is_err());
+            assert!(started.elapsed() >= LIMIT + CHECK);
+        });
+    }
 
     #[test]
     fn bytes_that_tls_does_not_take_fail_the_request() {
