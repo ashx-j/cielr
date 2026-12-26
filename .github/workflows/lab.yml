@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy: { max-parallel: 2, matrix: { include: [{ n: s7, sha: 37d3b5444c6c69f05e0e6bbd981cf0c87dafc25b }, { n: new, sha: e4a553691c21260a5094cea76bfc7b5598f145d3 }, { n: new-lines, sha: e4a553691c21260a5094cea76bfc7b5598f145d3 }] } }
+    strategy: { max-parallel: 2, matrix: { include: [{ n: s7, sha: 37d3b5444c6c69f05e0e6bbd981cf0c87dafc25b }, { n: new, sha: 4f31eeaa8bf85af15ab587e59fd8d2a37167bed5 }, { n: new-lines, sha: 4f31eeaa8bf85af15ab587e59fd8d2a37167bed5 }] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -31,6 +31,20 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "${{ matrix.n }}", path: /tmp/out, retention-days: 7 }
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          git worktree add -q --detach /tmp/src "4f31eeaa8bf85af15ab587e59fd8d2a37167bed5"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cd /tmp/src; git apply /tmp/lab/climb/cold/probe.patch; cargo test --locked --bin cielr array_probe -- --nocapture --test-threads 1
   look:
     needs: build
     runs-on: ubuntu-24.04

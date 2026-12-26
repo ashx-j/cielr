@@ -1,0 +1,85 @@
+diff --git a/src/acp/client.rs b/src/acp/client.rs
+index 8dd1a5b1..6c8ba871 100644
+--- a/src/acp/client.rs
++++ b/src/acp/client.rs
+@@ -622,3 +622,37 @@ mod tests {
+         assert!(serde_json::from_str::<McpServer>(no_url).is_err());
+     }
+ }
++#[cfg(test)]
++mod array_probe {
++    use super::*;
++    #[test]
++    fn arrays_for_objects() {
++        fn show<T: serde::de::DeserializeOwned>(text: &str) {
++            let read = serde_json::from_str::<T>(text).map(|_| "read");
++            println!("{} {text}: {read:?}", std::any::type_name::<T>());
++        }
++        show::<InitializeRequest>("[]");
++        show::<InitializeRequest>(r#"{"clientCapabilities":[]}"#);
++        show::<InitializeRequest>(r#"{"clientCapabilities":{"session":[],"elicitation":[]}}"#);
++        show::<InitializeRequest>(r#"{"clientCapabilities":{"elicitation":{"form":[]}}}"#);
++        show::<SessionRef>("[]");
++        show::<SessionRef>(r#"["s"]"#);
++        show::<PromptRequest>(r#"["s",[]]"#);
++        show::<PromptRequest>(r#"{"sessionId":"s","prompt":[],"_meta":[]}"#);
++        show::<PromptRequest>(r#"{"sessionId":"s","prompt":[],"_meta":{"cielr":[]}}"#);
++        show::<PromptRequest>(r#"{"sessionId":"s","prompt":[["text",{"text":"x"}]]}"#);
++        show::<PromptRequest>(r#"{"sessionId":"s","prompt":[["text","x"]]}"#);
++        show::<NewSessionRequest>(r#"{"cwd":"/","mcpServers":[[]]}"#);
++        show::<NewSessionRequest>(r#"{"cwd":"/","mcpServers":[{"type":"http","name":"a","url":"b","headers":[["n","v"]]}]}"#);
++        show::<NewSessionRequest>(r#"{"cwd":"/","mcpServers":[{"type":"http","name":"a","url":"b","headers":[[]]}]}"#);
++        println!("Envelope {:?}", serde_json::from_str::<crate::acp::jsonrpc::Envelope>(r#"[1,"initialize",{},null,null]"#).map(|_| "read"));
++        println!("Envelope {:?}", serde_json::from_str::<crate::acp::jsonrpc::Envelope>(r#"[{"id":1,"method":"initialize"}]"#).map(|_| "read"));
++        for (tool, text) in [
++            ("edit", r#"{"path":"a","edits":[["old","new"]]}"#),
++            ("todo_write", r#"{"todos":[["x","pending"]]}"#),
++            ("read", r#"["a",null,null]"#),
++        ] {
++            println!("{tool} {text}: {:?}", crate::tools::Input::parse(crate::tools::find(tool), text));
++        }
++    }
++}
+diff --git a/src/mcp/client.rs b/src/mcp/client.rs
+index bc6040d2..f953940c 100644
+--- a/src/mcp/client.rs
++++ b/src/mcp/client.rs
+@@ -1174,3 +1174,38 @@ fn words(text: &str, max: usize) -> String {
+         None => text.to_owned(),
+     }
+ }
++#[cfg(test)]
++mod array_probe {
++    use super::*;
++    #[test]
++    fn arrays_for_objects() {
++        for text in ["[]", r#"[[{"type":"text","text":"x"}],null,false]"#] {
++            println!("CallResult {text}: {:?}", serde_json::from_str::<CallResult>(text));
++        }
++        for text in [
++            r#"{"name":"a","inputSchema":{},"annotations":[]}"#,
++            r#"{"name":"a","inputSchema":{},"annotations":[true]}"#,
++            "[]",
++            r#"["a","b",{}]"#,
++            r#"["a","b",{},null]"#,
++        ] {
++            println!("Tool {text}: {:?}", serde_json::from_str::<Tool>(text));
++        }
++        for text in [r#"["text",{"text":"x"}]"#, r#"["text","x"]"#, "[]"] {
++            println!("Content {text}: {:?}", serde_json::from_str::<Content>(text));
++        }
++        for text in [
++            "[]",
++            r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#,
++            r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]"#,
++            r#"[1,null,{},null]"#,
++        ] {
++            let said = match incoming(text) {
++                Incoming::Request { .. } => "request",
++                Incoming::Answer(..) => "answer",
++                Incoming::Other => "other",
++            };
++            println!("Message {text}: {said}");
++        }
++    }
++}
