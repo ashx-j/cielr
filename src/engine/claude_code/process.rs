@@ -469,7 +469,11 @@ impl Process {
                     } else if reason.contains("No message found") {
                         StartError::NoLine
                     } else {
-                        StartError::Failed(exited(&reason))
+                        StartError::Failed(Failure {
+                            // A broken install ends like this at every start.
+                            retryable: about.is_some(),
+                            ..exited(&reason)
+                        })
                     });
                 }
             }

@@ -243,7 +243,8 @@ fn only_a_claude_code_that_can_work_again_by_itself_is_worth_a_retry() {
             ("not a program", false),
             ("too old", false),
             ("another provider", false),
-            ("exits", true),
+            ("exits at its start", false),
+            ("exits in a turn", true),
         ] {
             let scratch = Scratch::new();
             let program = match case {
@@ -254,6 +255,13 @@ fn only_a_claude_code_that_can_work_again_by_itself_is_worth_a_retry() {
                 }
                 "too old" => scripted_as(&scratch, &about("2.1.200", "firstParty"), ""),
                 "another provider" => scripted_as(&scratch, &about("2.1.322", "bedrock"), ""),
+                "exits at its start" => {
+                    let program = scripted(&scratch, "");
+                    let script = fs::read_to_string(&program).unwrap();
+                    let broken = script.replace("import sys, json", "import nothing");
+                    fs::write(&program, broken).unwrap();
+                    program
+                }
                 _ => scripted(&scratch, "        sys.exit(1)"),
             };
             let server = FakeServer::start(vec![]).await;
@@ -749,6 +757,7 @@ fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
             let lines = cielr.turn(1, &session, "Hello.").await;
             let answer = lines.last().unwrap();
             assert_eq!(answer["error"]["data"]["class"], "internal", "{name}");
+            assert_eq!(answer["error"]["data"]["retryable"], false, "{name}");
             assert_eq!(kept(answer), echoed, "{name}");
             if name == "an unreadable tool call" {
                 assert_eq!(answer["error"]["message"], "error r1");
