@@ -93,14 +93,16 @@ impl Client {
         if !matches!(input, Input::Write(_) | Input::Edit(_)) {
             return;
         }
-        if self.stood_at.load(Ordering::SeqCst) == self.read_lines.load(Ordering::SeqCst) {
+        let has_few = || self.unread_bytes.load(Ordering::SeqCst) <= UNREAD_MAX_BYTES;
+        let stood_at = self.stood_at.load(Ordering::SeqCst);
+        if has_few() || stood_at == self.read_lines.load(Ordering::SeqCst) {
             return;
         }
         let few = async {
             loop {
                 // Hears of every line read from here on.
                 let fewer = self.fewer.notified();
-                if self.unread_bytes.load(Ordering::SeqCst) <= UNREAD_MAX_BYTES {
+                if has_few() {
                     return;
                 }
                 fewer.await;
@@ -188,6 +190,18 @@ mod tests {
             client.read(1);
             assert!(wait(&|| cancel.cancel()).await < UNREAD_WAIT);
         });
+    }
+
+    /// A new timer wakes tokio's loop. Making one outside of a runtime, as here, panics.
+    #[test]
+    fn a_write_makes_no_timer_while_few_bytes_are_unread() {
+        let client = Client::new();
+        client.queued(UNREAD_MAX_BYTES);
+        let write = Input::parse(tools::find("write"), r#"{"path": "a", "content": ""}"#);
+        let cancel = CancelSignal::default();
+        let mut call = pin!(client.before_call(&write, &cancel));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_ready());
     }
 
     #[test]
