@@ -25,7 +25,8 @@ another compiler rename them. cielR's own unnamed ones get new names with every 
 listed. The others are in the order of the functions, the simplest session first.
 
 The list starts with what a thread of the sessions held when it was new. That is what `check` goes by
-for the constants.
+for the constants. A processor without VAES runs another version of the encryption, so there each session
+with a connection holds 0.06 MiB more than a list from a CI runner says, and `check` can fail where CI passes.
 """
 
 import json
