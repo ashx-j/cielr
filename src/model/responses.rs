@@ -1298,8 +1298,8 @@ impl Stream {
 enum Next {
     /// Retry after the backoff, or after the wait the provider asked for.
     Retry(Option<Duration>),
-    /// Retry after the backoff, though the provider may have worked on this attempt. At most
-    /// `Client::resends` times.
+    /// Retry after the backoff, though the provider may have worked on this attempt, if
+    /// `Client::takes_resend`.
     Resend,
     /// Refresh the token and retry, once per request. A second time it is `Stop`.
     Refresh,
@@ -1604,6 +1604,8 @@ struct Way<'a> {
     kept: bool,
     /// Set when the provider's rate limit was hit or it asked for a wait before the next attempt.
     limited: Option<&'a Cell<bool>>,
+    /// The resends so far, when more than this request counts them.
+    resent: Option<&'a Cell<u32>>,
 }
 
 /// What 1 attempt of a request has besides its way.
@@ -1676,25 +1678,47 @@ impl<C: Credentials> Client<C> {
     ///
     /// Before the first output, a refused, reset or silent connection, a 429 without a usage
     /// limit, a 408, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
-    /// retried, up to `Timing::max_retries` times, `Client::resends` of them after the provider had
-    /// the whole request. A 401 refreshes the token once and retries, where a token renews.
+    /// retried, up to `Timing::max_retries` times, fewer of them after the provider had the whole
+    /// request (`takes_resend`). A 401 refreshes the token once and retries, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_signed(None, request, on_event).await
+        self.send_on(self.way(), None, request, on_event).await
     }
 
     /// Like `send`, with the token that `Credentials::stored` read, unless that is too old.
+    /// `resent` counts the resends of all requests for the same answer.
     pub async fn send_signed(
         &self,
         stored: Option<Stored>,
+        resent: &Cell<u32>,
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), stored, request, on_event).await
+        let way = Way {
+            resent: Some(resent),
+            ..self.way()
+        };
+        self.send_on(way, stored, request, on_event).await
+    }
+
+    /// The wait before an answer that failed with `error` after output is asked for again. `None`
+    /// when it is not.
+    pub fn resend_after(&self, error: &ModelError, resent: &Cell<u32>) -> Option<Duration> {
+        let before = resent.get();
+        self.takes_resend(error, resent)
+            .then(|| self.timing.delay(before, None))
+    }
+
+    /// Whether an answer may be asked for again after `resent` times in a row, and counts it.
+    fn takes_resend(&self, error: &ModelError, resent: &Cell<u32>) -> bool {
+        let most = self.api.resends().min(self.timing.max_retries);
+        let takes = error.retryable && resent.get() < most;
+        resent.update(|count| count + u32::from(takes));
+        takes
     }
 
     /// What `read` gives, which a request needs before it goes out. It gets as long as all tries of a
@@ -1734,6 +1758,7 @@ impl<C: Credentials> Client<C> {
             session: self.session.as_deref(),
             kept: true,
             limited: None,
+            resent: None,
         }
     }
 
@@ -1751,6 +1776,7 @@ impl<C: Credentials> Client<C> {
             session: None,
             kept: false,
             limited: None,
+            resent: None,
         };
         self.send_on(way, None, request, on_event).await
     }
@@ -1769,7 +1795,8 @@ impl<C: Credentials> Client<C> {
                 token.map_err(before_attempts)?
             }
         };
-        let (mut retries, mut resends) = (0, 0);
+        let (mut retries, own_resends) = (0, Cell::new(0));
+        let resent = way.resent.unwrap_or(&own_resends);
         let (mut reached, mut sent) = (false, false);
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
@@ -1807,11 +1834,11 @@ impl<C: Credentials> Client<C> {
                     retries += 1;
                 }
                 Next::Resend
-                    if retries < self.timing.max_retries && resends < self.api.resends() =>
+                    if retries < self.timing.max_retries
+                        && self.takes_resend(&failure.error, resent) =>
                 {
                     sleep(self.timing.delay(retries, None)).await;
                     retries += 1;
-                    resends += 1;
                 }
                 _ => return Err(failure.error),
             }
@@ -3465,7 +3492,9 @@ mod tests {
                 };
                 let prefix = &prefix();
                 let request = Request { prefix, items: &[] };
-                let sent = client.send_signed(Some(stored), &request, |_| {}).await;
+                let sent = client
+                    .send_signed(Some(stored), &Cell::new(0), &request, |_| {})
+                    .await;
                 sent.expect("the request finished");
                 let seen = server.seen();
                 assert_eq!(seen[seen.len() - 1].header("authorization"), Some(token));
