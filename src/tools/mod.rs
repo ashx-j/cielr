@@ -134,18 +134,22 @@ impl CancelSignal {
     }
 }
 
+/// Takes the end of the output of a command that still runs, and replaces what it took before.
+pub type Show<'s> = Option<&'s dyn Fn(&str)>;
+
 /// Runs one call with `input`.
 ///
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
-/// started. A background command keeps running. The tools that talk to the user run through
+/// started. A background command keeps running. `show` gets what a foreground one prints. The tools that talk to the user run through
 /// [`user::run`] instead.
 pub async fn run(
     input: Input,
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
+    show: Show<'_>,
 ) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
@@ -161,7 +165,7 @@ pub async fn run(
             Input::Grep(args) => blocking(move || grep::run(&args, &ctx, &cancel)).await,
             Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
             Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
-            Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
+            Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel, show).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
             Input::Write(args) => blocking(move || write::run(args, &ctx)).await,
@@ -451,6 +455,7 @@ pub(crate) mod test_support {
             "call_1",
             ctx,
             &CancelSignal::default(),
+            None,
         )
         .await
     }

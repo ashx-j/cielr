@@ -393,6 +393,11 @@ pub trait Sink {
         None
     }
 
+    /// Whether it wants `Event::ToolOutput`.
+    fn shows_output(&self) -> bool {
+        false
+    }
+
     /// Whether the user may approve a project's MCP server for longer than the session. That approval
     /// also counts in the other clients of this computer.
     fn approves_for_good(&self) -> bool {
@@ -482,6 +487,12 @@ pub enum Event<'a> {
     /// The call started running (ACP `in_progress`).
     ToolRunning {
         call_id: &'a str,
+    },
+    /// The end of what a running `bash` call printed so far, only to a sink that `shows_output`. It
+    /// replaces the one before.
+    ToolOutput {
+        call_id: &'a str,
+        text: &'a str,
     },
     /// The call ended. `output.is_error` makes it `failed`.
     ToolDone {

@@ -2078,7 +2078,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 return error_output(unfit.clone());
             }
             let loads_once = *loads_once;
-            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
+            let show = |text: &str| self.emit(Event::ToolOutput { call_id: id, text });
+            let show = self.sink.shows_output().then_some(&show as &dyn Fn(&str));
+            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel, show);
             let output = self.run_changing(input, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);

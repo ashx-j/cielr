@@ -119,6 +119,18 @@ pub fn running(call_id: &str) -> ToolCallUpdate<'_> {
     }
 }
 
+/// The `tool_call_update` with what a running command printed last. `fenced` as in `output_text`.
+pub fn printed<'a>(call_id: &'a str, text: &'a str, fenced: bool) -> ToolCallUpdate<'a> {
+    let text = output_text(text, fenced);
+    ToolCallUpdate {
+        status: None,
+        content: Some(vec![ToolCallContent::Content {
+            content: ContentBlock::Text { text },
+        }]),
+        ..running(call_id)
+    }
+}
+
 /// The `tool_call_update` of a call that started a background command.
 pub fn background_started<'a>(call_id: &'a str, task_id: &'a str) -> ToolCallUpdate<'a> {
     ToolCallUpdate {

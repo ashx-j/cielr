@@ -180,6 +180,11 @@ pub const LS_DEFAULT_ENTRIES: usize = 500;
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How often the output of a running `bash` call goes to a client that wants it, and the bytes of its
+/// end that go.
+pub const LIVE_OUTPUT_EVERY: Duration = Duration::from_secs(1);
+pub const LIVE_OUTPUT_BYTES: usize = 2 * KIB;
+
 /// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
 /// fails the call.
 pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
