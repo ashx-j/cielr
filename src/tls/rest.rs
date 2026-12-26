@@ -1,7 +1,6 @@
 //! Roots that are read only once a server needs them.
 
 use std::fmt;
-use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustls::client::danger::ServerCertVerifier;
@@ -71,10 +70,4 @@ impl Rest {
         };
         let _ = task::spawn_blocking(read).await;
     }
-}
-
-/// Whether a handshake ended because the server's certificate is not trusted.
-pub fn is_refusal(error: &io::Error) -> bool {
-    let cause = error.get_ref().and_then(|cause| cause.downcast_ref());
-    matches!(cause, Some(rustls::Error::InvalidCertificate(_)))
 }

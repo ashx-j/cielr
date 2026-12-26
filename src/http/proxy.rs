@@ -5,9 +5,11 @@
 //! lower case, and the upper case one counts when both are set.
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::net::IpAddr;
 
 use super::url::{bare, basic, default_port};
+use crate::identity::NAME;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proxy {
@@ -46,25 +48,49 @@ enum Rule {
 }
 
 impl Proxies {
+    /// Warns on stderr about variables it cannot read, by name, because a value may hold a password.
     pub fn from_env() -> Proxies {
-        Proxies::read(|name| std::env::var_os(name))
+        let mut ignored = Vec::new();
+        let proxies = Proxies::read(|name| std::env::var_os(name), &mut ignored);
+        if !ignored.is_empty() {
+            let names = ignored.join(", ");
+            let why = "no proxy address can be read from it";
+            let _ = writeln!(io::stderr(), "{NAME}: ignoring {names}, because {why}");
+        }
+        proxies
     }
 
-    fn read(variable: impl Fn(&str) -> Option<OsString>) -> Proxies {
+    /// Adds the name of each proxy variable that is set to something else to `ignored`.
+    fn read(variable: impl Fn(&str) -> Option<OsString>, ignored: &mut Vec<String>) -> Proxies {
         // In a CGI script, HTTP_PROXY is the `proxy` header of whoever sent the request.
         if variable("REQUEST_METHOD").is_some() {
             return Proxies::default();
         }
-        let first = |upper: &str| {
-            let text = |name: &str| variable(name)?.into_string().ok();
-            let value = text(upper).or_else(|| text(&upper.to_ascii_lowercase()));
-            value.unwrap_or_default()
+        let mut named = |upper: &str| {
+            let mut unread = None;
+            for name in [upper, &upper.to_ascii_lowercase()] {
+                match variable(name).map(OsString::into_string) {
+                    None => {}
+                    Some(Err(_)) => unread = Some(name.to_owned()),
+                    Some(Ok(value)) => {
+                        let read = proxy(&value);
+                        if read.is_none() && !value.is_empty() {
+                            ignored.push(name.to_owned());
+                        }
+                        return read;
+                    }
+                }
+            }
+            ignored.extend(unread);
+            None
         };
-        let all = proxy(&first("ALL_PROXY"));
+        let text = |name: &str| variable(name)?.into_string().ok();
+        let hosts = text("NO_PROXY").or_else(|| text("no_proxy"));
+        let all = named("ALL_PROXY");
         Proxies {
-            http: proxy(&first("HTTP_PROXY")).or_else(|| all.clone()),
-            https: proxy(&first("HTTPS_PROXY")).or(all),
-            without: (first("NO_PROXY").split(','))
+            http: named("HTTP_PROXY").or_else(|| all.clone()),
+            https: named("HTTPS_PROXY").or(all),
+            without: (hosts.unwrap_or_default().split(','))
                 .filter_map(|entry| rule(entry.trim()))
                 .collect(),
         }
@@ -81,10 +107,16 @@ impl Proxies {
 
     #[cfg(test)]
     pub fn of_variables(variables: &[(&str, &str)]) -> Proxies {
-        Proxies::read(|name| {
+        Proxies::of_variables_or(variables, &mut Vec::new())
+    }
+
+    #[cfg(test)]
+    fn of_variables_or(variables: &[(&str, &str)], ignored: &mut Vec<String>) -> Proxies {
+        let variable = |name: &str| {
             let value = variables.iter().find(|(set, _)| *set == name)?.1;
             Some(value.into())
-        })
+        };
+        Proxies::read(variable, ignored)
     }
 
     pub fn of(&self, https: bool, host: &str) -> Option<&Proxy> {
@@ -244,16 +276,46 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let with = |odd: &str| {
-            Proxies::read(|name| match name {
+            let mut ignored = Vec::new();
+            let variable = |name: &str| match name {
                 _ if name == odd => Some(OsString::from_vec(vec![0xff])),
                 "http_proxy" => Some("proxy".into()),
                 _ => None,
-            })
+            };
+            (Proxies::read(variable, &mut ignored), ignored)
         };
-        assert_eq!(host(&with("REQUEST_METHOD"), false, "a"), None);
+        assert_eq!(host(&with("REQUEST_METHOD").0, false, "a"), None);
         // One that nobody can read gives way to the one in lower case.
-        let proxies = with("HTTP_PROXY");
+        let (proxies, ignored) = with("HTTP_PROXY");
         assert_eq!(host(&proxies, false, "a").as_deref(), Some("proxy"));
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(with("HTTPS_PROXY").1, ["HTTPS_PROXY"]);
+    }
+
+    #[test]
+    fn a_variable_that_holds_no_proxy_is_named() {
+        for (variables, names) in [
+            (
+                &[("HTTPS_PROXY", "ftp://me:secret@proxy")][..],
+                &["HTTPS_PROXY"][..],
+            ),
+            (
+                &[("http_proxy", "%HTTP_PROXY%"), ("ALL_PROXY", "all")],
+                &["http_proxy"],
+            ),
+            (
+                &[("ALL_PROXY", "a proxy"), ("HTTP_PROXY", "*")],
+                &["ALL_PROXY", "HTTP_PROXY"],
+            ),
+            (
+                &[("HTTPS_PROXY", ""), ("HTTP_PROXY", "socks5://proxy")],
+                &[],
+            ),
+        ] {
+            let mut ignored = Vec::new();
+            Proxies::of_variables_or(variables, &mut ignored);
+            assert_eq!(ignored, names, "{variables:?}");
+        }
     }
 
     /// What `http` 1.5.0 and hyper-util 0.1.21 do with each value.

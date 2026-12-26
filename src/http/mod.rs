@@ -55,7 +55,7 @@ use link::Link;
 use proxy::{Proxies, Proxy};
 
 use crate::limits::MODEL_CONNECT;
-use crate::tls::rest::{self, Rest};
+use crate::tls::rest::Rest;
 use crate::{identity, tls};
 
 /// Sends requests and keeps the connections between them. Clones share the connections.
@@ -154,6 +154,14 @@ impl Client {
     pub fn direct(tls: bool) -> Result<Client, Error> {
         let tls = tls.then(Tls::of_the_system).transpose()?;
         Ok(Client::with(tls, Proxies::default()))
+    }
+
+    /// A client whose requests to `https` addresses go through the proxy at `address`.
+    #[cfg(test)]
+    pub fn through(address: &str) -> Client {
+        let tls = Tls::of_the_system().expect("the certificates load");
+        let proxies = Proxies::of_variables(&[("HTTPS_PROXY", address)]);
+        Client::with(Some(tls), proxies)
     }
 
     fn with(tls: Option<Tls>, proxies: Proxies) -> Client {
@@ -261,7 +269,7 @@ impl Client {
         let due = rest.filter(|rest| rest.is_due());
         let opened = connect::open(url, proxy, tls, addresses).await;
         match (&opened, due) {
-            (Err(error), Some(rest)) if rest::is_refusal(error) => rest.read().await,
+            (Err(error), Some(rest)) if connect::is_untrusted(error) => rest.read().await,
             _ => return opened,
         }
         let (host, port) = connect::first_hop(url, proxy)?;
@@ -587,16 +595,16 @@ pub enum Error {
 }
 
 impl Error {
-    /// What failed, without the address.
+    /// What failed, without the address and the cause.
     pub fn what(&self) -> &'static str {
         match self {
-            Error::Unusable(..) => "builder error",
+            Error::Unusable(..) => "cannot send the request",
             Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
         }
     }
 
-    /// Why, such as `Connection refused (os error 111)`.
+    /// Why, such as `Connection refused (os error 111)`. It holds no password, token or header.
     pub fn cause(&self) -> String {
         match self {
             Error::Unusable(why, _) => why.clone(),
@@ -616,10 +624,11 @@ impl fmt::Display for Error {
             | Error::Stale(url, _)
             | Error::Send(url, _)
             | Error::Unusable(_, Some(url)) => {
-                write!(f, " for url ({url})")
+                write!(f, " for url ({url})")?;
             }
-            Error::Unusable(_, None) | Error::Body(_) => Ok(()),
+            Error::Unusable(_, None) | Error::Body(_) => {}
         }
+        write!(f, ": {}", self.cause())
     }
 }
 

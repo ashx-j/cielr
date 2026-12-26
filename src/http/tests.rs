@@ -191,7 +191,10 @@ fn a_host_that_nobody_filled_in_fails_before_any_connection() {
     let request = Request::new("GET", url("http://{host}/a"));
     let error = run(LIMIT, async { plain().send(request, b"").await.map(drop) }).unwrap_err();
     assert!(matches!(error, Error::Unusable(..)), "{error:?}");
-    assert_eq!(error.to_string(), "builder error for url (http://{host}/a)");
+    assert_eq!(
+        error.to_string(),
+        "cannot send the request for url (http://{host}/a): Parsed Url is not a valid Uri"
+    );
     assert_eq!(error.cause(), "Parsed Url is not a valid Uri");
 }
 
@@ -498,7 +501,10 @@ fn a_request_goes_out_once() {
         assert_eq!(sent.cause(), "connection closed before message completed");
         assert_eq!(
             sent.to_string(),
-            format!("error sending request for url (http://127.0.0.1:{port}/)")
+            format!(
+                "error sending request for url (http://127.0.0.1:{port}/): {}",
+                sent.cause()
+            )
         );
     });
     server.join().unwrap();
