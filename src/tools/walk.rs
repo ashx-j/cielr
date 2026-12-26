@@ -9,8 +9,8 @@
 
 use std::cell::{LazyCell, OnceCell};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, FileType, ReadDir};
-use std::io::{self, BufRead, BufReader};
+use std::fs::{self, FileType, ReadDir};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
@@ -18,6 +18,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::ignore_file::{IgnoreFile, user_excludes};
+use crate::project::read_file;
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -277,8 +278,8 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         return Some(git.to_owned());
     }
     let first_line = |file: &Path| {
-        let mut lines = BufReader::new(File::open(file).ok()?).lines();
-        lines.next()?.ok().filter(|line| !line.is_empty())
+        let line = read_file(file)?.lines().next()?.ok()?;
+        (!line.is_empty()).then_some(line)
     };
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
     let shared = first_line(&own.join("commondir"))?;
@@ -408,5 +409,38 @@ mod tests {
             }
         }
         assert!(seen > 1000, "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_does_not_wait_for_a_pipe() {
+        use crate::tools::test_support::{in_time, make_pipe};
+
+        let scratch = Scratch::new();
+        let own = scratch.path("own");
+        for folder in ["plain/.git/info", "worktree", "own"] {
+            fs::create_dir_all(scratch.path(folder)).unwrap();
+        }
+        write_file(
+            &scratch.path("worktree/.git"),
+            format!("gitdir: {}", own.display()),
+        );
+        for pipe in [
+            "plain/.ignore",
+            "plain/.gitignore",
+            "plain/.git/info/exclude",
+            "own/commondir",
+        ] {
+            make_pipe(&scratch.path(pipe));
+        }
+        for folder in ["plain", "worktree"] {
+            write_file(&scratch.path(folder).join("a"), "");
+            let root = scratch.path(folder);
+            let names = in_time(move || {
+                let walk = Walk::all(&root, Private::of_prompt(&[]), Override::empty());
+                walk.map(|entry| entry.name).collect::<Vec<_>>()
+            });
+            assert!(names.contains(&"a".into()), "{folder}");
+        }
     }
 }

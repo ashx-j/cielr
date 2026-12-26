@@ -7,8 +7,8 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::{env, ffi::OsStr, slice};
@@ -20,6 +20,7 @@ use memchr::memmem;
 use crate::limits::{
     IGNORE_FILE_BYTES, IGNORE_FILE_WILD_RULES, IGNORE_QUESTION_LOOKS, IGNORE_RULE_LOOKS,
 };
+use crate::project::read_file;
 
 /// The rules of 1 file.
 #[derive(Default)]
@@ -64,16 +65,16 @@ struct NameParts {
 impl IgnoreFile {
     /// The rules in `file` for what `folder` holds. A file or line that cannot be read adds none.
     pub fn read(folder: &Path, file: &Path) -> IgnoreFile {
-        let Ok(file) = File::open(file) else {
+        let Some(text) = read_file(file) else {
             return IgnoreFile::default();
         };
         let mut lines = Vec::new();
-        for (at, line) in BufReader::new(file).lines().enumerate() {
+        for (at, line) in text.lines().enumerate() {
             match line {
                 Ok(line) if at == 0 => lines.push(line.trim_start_matches('\u{FEFF}').to_owned()),
                 Ok(line) => lines.push(line),
-                Err(error) if error.kind() == ErrorKind::InvalidData => {}
-                Err(_) => break,
+                // It is no Unicode.
+                Err(_) => {}
             }
         }
         lines.retain(|line| !line.starts_with('#') && !line.trim_end_matches(' ').is_empty());
@@ -252,7 +253,7 @@ fn skip_class(chars: &mut Chars) -> Option<()> {
 /// The user's own git excludes. As in the crate, they are for what the current folder holds.
 pub fn user_excludes() -> IgnoreFile {
     match (env::current_dir(), user_excludes_path()) {
-        (Ok(folder), Some(file)) if file.is_file() => IgnoreFile::read(&folder, &file),
+        (Ok(folder), Some(file)) => IgnoreFile::read(&folder, &file),
         _ => IgnoreFile::default(),
     }
 }
@@ -392,6 +393,22 @@ mod tests {
             );
         }
         seen
+    }
+
+    #[test]
+    fn a_file_has_rules_only_when_it_is_a_regular_one() {
+        let scratch = Scratch::new();
+        let file = scratch.path("rules");
+        let has_rules = |file: &Path| !IgnoreFile::read(&scratch.0, file).is_empty();
+        fs::write(&file, "a").unwrap();
+        assert!(!has_rules(&scratch.0));
+        #[cfg(unix)]
+        for (target, expected) in [(file.as_path(), true), (Path::new("/dev/zero"), false)] {
+            let link = scratch.path("link");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert_eq!(has_rules(&link), expected, "{target:?}");
+        }
     }
 
     /// Up to `most` of `parts` in a row.
