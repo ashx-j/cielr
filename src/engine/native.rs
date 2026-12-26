@@ -826,6 +826,7 @@ impl<C: Credentials> NativeThread<C> {
             wrote: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
+            lockless: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let work = async {
@@ -862,9 +863,11 @@ impl<C: Credentials> NativeThread<C> {
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
         drop(running);
-        // A model or level change made during the turn is logged only once the turn is over. The lock
-        // of a stopped turn may still hold the log up.
-        let _ = turn.unless_stopped_for_long(self.log_settings()).await;
+        // A model or level change made during the turn is logged only once the turn is over. While a
+        // stopped turn's wait for the lock still holds the log up, the next turn logs it.
+        if !turn.lockless.get() {
+            let _ = turn.unless_stopped_for_long(self.log_settings()).await;
+        }
         Ended {
             result,
             turn_id: Some(turn.id),
@@ -1135,6 +1138,8 @@ struct Turn<'t, C, S> {
     proposed: Cell<bool>,
     /// The turn's last event is out, so an exit that comes now waits for the next turn.
     closed: Cell<bool>,
+    /// The user stopped the turn before it got the session lock.
+    lockless: Cell<bool>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -1460,6 +1465,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 if resumed {
                     self.thread.resumed.set(true);
                 }
+                self.lockless.set(true);
                 Ok(false)
             }
         }

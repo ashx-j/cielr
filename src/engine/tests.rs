@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -22,7 +22,8 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::http;
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES, STOPPED_TURN_WAIT};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
 use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
@@ -715,9 +716,16 @@ fn a_stop_ends_a_prompt_that_waits_for_the_lock_of_another_process() {
             let stop = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 thread.interrupt();
+                Instant::now()
             };
-            let (ended, ()) = tokio::join!(turn(&thread, text), stop);
-            assert_eq!(ended.0, Ok(Stop::Cancelled), "{text}");
+            let ended = async { (turn(&thread, text).await.0, Instant::now()) };
+            let ((ended, at), stopped) = tokio::join!(ended, stop);
+            assert_eq!(ended, Ok(Stop::Cancelled), "{text}");
+            let took = at - stopped;
+            assert!(
+                took < STOPPED_TURN_WAIT * 9 / 5,
+                "it waited twice: {took:?}"
+            );
         }
         drop(lock);
         assert_eq!(turn(&thread, "third").await.0, Ok(Stop::EndTurn));
