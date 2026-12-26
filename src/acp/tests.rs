@@ -648,8 +648,9 @@ fn a_resumed_thread_whose_account_signed_out_succeeds_and_its_prompt_fails_with_
         assert_eq!(answer["error"]["data"]["class"], "auth");
         assert_eq!(answer["error"]["data"]["kept"], false);
         assert!(answer["error"]["data"].get("turnId").is_none());
+        second.new_session(&scratch).await;
         second.end().await;
-        assert_eq!(server.seen().len(), 1);
+        assert_eq!((server.seen().len(), server.connections()), (1, 1));
     });
 }
 
@@ -3415,6 +3416,46 @@ fn a_prewarm_opens_the_connection_the_next_request_reuses() {
             .collect();
         assert_eq!(seen, [("HEAD".to_owned(), 0), ("POST".to_owned(), 0)]);
         assert!(server.seen()[0].header("authorization").is_none());
+    });
+}
+
+#[test]
+fn an_activation_opens_the_connection_of_the_first_prompt() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Again.")]).await;
+        let connections = async |count| {
+            while server.connections() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        let session = acp.new_session(&scratch).await;
+        connections(1).await;
+        acp.prompt(1073741826, &session, "Hello.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(1073741825, &session).await;
+        connections(2).await;
+        acp.prompt(1073741826, &session, "Again.").await;
+        acp.end().await;
+
+        let seen: Vec<usize> = server.seen().iter().map(|seen| seen.connection).collect();
+        assert_eq!((seen, server.connections()), (vec![0, 1], 2));
+    });
+}
+
+#[test]
+fn initialize_opens_no_connection() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        acp.end().await;
+        assert_eq!(server.connections(), 0);
     });
 }
 

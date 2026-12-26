@@ -40,6 +40,7 @@ use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
 use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
+use crate::session::history::read_header;
 use crate::session::prune;
 use crate::status::Route;
 
@@ -279,6 +280,11 @@ impl<E: Engine + 'static> Agent<E> {
         cwd: PathBuf,
         servers: Vec<HttpServer>,
     ) {
+        if let Some(sign_in) = self.sign_in.clone() {
+            // First, so that it runs beside the syncs of the new log.
+            self.engine
+                .connect_ahead(move || sign_in.can_send(sign_in.current().as_deref()));
+        }
         let read_route = self.route_reader(cwd.clone());
         let plan = move || {
             let (models, catalog, registration) = read_route();
@@ -382,6 +388,13 @@ impl<E: Engine + 'static> Agent<E> {
             self.peer
                 .answer(request, ConfigOptionsResponse { config_options });
             return session.send_commands();
+        }
+        if let Some(sign_in) = self.sign_in.clone() {
+            let (home, id) = (self.home.clone(), id.0.to_string());
+            self.engine.connect_ahead(move || {
+                let header = read_header(&home, &id);
+                header.is_ok_and(|header| sign_in.can_send(header.registration.as_deref()))
+            });
         }
         // The cwd is the thread's own, from its log, so the catalog is read once it is known.
         let models = {

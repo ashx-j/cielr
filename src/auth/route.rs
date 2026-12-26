@@ -59,6 +59,12 @@ impl SignIn {
         }
     }
 
+    /// Whether a thread made under `registration` can send a request without a refresh. Blocks.
+    pub fn can_send(&self, registration: Option<&str>) -> bool {
+        let stored = self.credentials(registration).stored();
+        stored().is_some()
+    }
+
     /// Waits for the token refreshes that run (`ChatGpt::finish_refreshes`).
     pub async fn finish_refreshes(&self) {
         if let SignIn::ChatGpt(chatgpt) = self {

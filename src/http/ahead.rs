@@ -1,4 +1,4 @@
-//! Opening a connection while its request is still being prepared.
+//! Opening a connection before its request is ready.
 
 use std::future::ready;
 use std::io;
@@ -9,19 +9,21 @@ use std::thread;
 
 use tokio::sync::oneshot;
 use tokio::task::{self, JoinHandle};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::connect::first_hop;
 use super::connection::Connection;
 use super::link::Link;
-use super::{Client, Origin, Shared, Stop, Url};
+use super::{Client, Home, Origin, Shared, Stop, Url};
 
-use crate::limits::HTTP_AHEAD_ALONE;
+use crate::limits::{HTTP_AHEAD_ALONE, MODEL_CONNECT};
 
 /// A connection that a task opens for the next request to `origin`.
 pub(super) struct Opening {
     origin: Origin,
     since: Instant,
+    /// Once open, it waits for that request among the idle ones.
+    kept: bool,
     task: JoinHandle<io::Result<Link>>,
 }
 
@@ -59,10 +61,11 @@ impl Drop for Ahead {
 }
 
 impl Client {
-    /// Whether a request to `url` finds an idle connection.
+    /// Whether a request to `url` finds a connection that is idle, or that `open_to_keep` opens.
     pub fn is_connected(&self, url: &Url) -> bool {
         let origin = Origin::of(url);
-        self.0.idle().iter().any(|idle| idle.origin == origin)
+        let idle = self.0.idle().iter().any(|idle| idle.origin == origin);
+        idle || (self.0.opening().iter()).any(|opening| opening.kept && opening.origin == origin)
     }
 
     /// Opens a connection for a request to `url` that is about to come, if `wanted` says so.
@@ -73,6 +76,25 @@ impl Client {
         url: Url,
         wanted: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<Ahead> {
+        let task = self.start_opening(url, wanted, false)?;
+        Some(Ahead {
+            client: self.clone(),
+            task,
+        })
+    }
+
+    /// Like `open_ahead`, for a request that may come much later or never. The connection stays
+    /// until its server closes it, like one that a request left.
+    pub fn open_to_keep(&self, url: Url, wanted: impl FnOnce() -> bool + Send + 'static) {
+        self.start_opening(url, wanted, true);
+    }
+
+    fn start_opening(
+        &self,
+        url: Url,
+        wanted: impl FnOnce() -> bool + Send + 'static,
+        kept: bool,
+    ) -> Option<task::Id> {
         let (host, port) = first_hop(&url, self.proxy(&url)).ok()?;
         let host = host.to_owned();
         let looking = Arc::clone(&self.0.looking).try_acquire_owned().ok()?;
@@ -90,19 +112,43 @@ impl Client {
         let origin = Origin::of(&url);
         let client = self.clone();
         let task = task::spawn(async move {
-            let addresses = addresses.await.map_err(io::Error::other)?;
-            client.link_to(&url, ready(addresses)).await
+            let link = async {
+                let addresses = addresses.await.map_err(io::Error::other)?;
+                client.link_to(&url, ready(addresses)).await
+            };
+            if !kept {
+                return link.await;
+            }
+            let link = timeout(MODEL_CONNECT, link).await;
+            client.keep_unless_taken(link.unwrap_or_else(|late| Err(late.into())))
         });
-        let ahead = Ahead {
-            client: self.clone(),
-            task: task.id(),
-        };
+        let id = task.id();
         self.0.opening().push(Opening {
             origin,
             since: Instant::now(),
+            kept,
             task,
         });
-        Some(ahead)
+        Some(id)
+    }
+
+    /// Puts the link of the `Opening` whose task runs this among the idle connections. Hands it back
+    /// when a request took the `Opening` and waits for it.
+    fn keep_unless_taken(self, link: io::Result<Link>) -> io::Result<Link> {
+        let me = task::id();
+        let mut opening = self.0.opening();
+        let Some(place) = opening.iter().position(|other| other.task.id() == me) else {
+            drop(opening);
+            return link;
+        };
+        let origin = opening.remove(place).origin.clone();
+        drop(opening);
+        Home {
+            client: self,
+            origin,
+        }
+        .keep(Connection::new(link?));
+        Err(io::Error::other("the connection is an idle one"))
     }
 
     /// The connection of `open_ahead` to `origin`, or a new one to `url`. The network may have come
