@@ -37,6 +37,16 @@ The bytes of a request and the texts of errors are the same, except here.
 - An MCP server whose address is neither `http` nor `https` is left out with a warning when the thread starts. With reqwest its first request failed.
 - The head of an answer is refused at a slightly different size, right at its limit.
 
+## When cielR reads the root certificates
+
+This is about Linux. Elsewhere the system checks the certificates.
+
+The file with all roots is read when the process starts. The folder with a file for each root takes most of the time and rarely adds a root, so cielR reads it only once a certificate is refused, whatever the reason. That connection ends. The file and the folder are then read on the thread pool, within the deadline of the request, and a stop of the turn ends the wait. After that cielR connects once more, and from then on all roots decide together. A process does this once, and only when it meets a server that the file does not trust. When there is no folder, or no root in the file, cielR reads everything at the start.
+
+- **A process trusts what the disk holds at the first refusal, not at its start.** A root that is added to the folder before that refusal counts, and one that is removed from it does not. What the file held at the start stays trusted.
+- **A failed read is not kept.** When something that is there cannot be read, the roots that were read decide about this connection, and the next refusal reads again.
+- When 2 roots have the same name, `rustls-platform-verifier` decides, because rustls tries 100 roots of a name and their order can matter. It does not decide about a server that the file alone trusts.
+
 ## How to test it
 
 - `agent-build cargo test --bin cielr http::` runs its tests. `src/http/golden.rs` holds the bytes of every kind of request, recorded from reqwest. A provider may count a change there as another client, so change them only on purpose.
@@ -49,6 +59,7 @@ These files use it:
 
 - `src/http/link.rs` moves the bytes through a `ClientConnection`. It switches off rustls' buffer limit with `set_buffer_limit(None)`, and `Link::queue` relies on that: with a limit, rustls takes only a part of the bytes and gives no error.
 - `src/tls/sessions.rs` is cielR's own store of TLS sessions, after rustls' `ClientSessionStore`.
+- `src/tls/rest.rs` holds the roots that are read after a refusal, and `Client::link_to` in `src/http/mod.rs` reads them and connects again.
 - `src/roots.rs` checks certificates on Linux, and answers in the words and alerts of `rustls-platform-verifier`. Its tests compare it with that crate and with `rustls-native-certs`.
 - `src/tls.rs` builds the settings.
 

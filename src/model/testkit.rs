@@ -189,6 +189,28 @@ fn scripted(replies: Vec<Reply>) -> Answer {
     Box::new(move |_| replies.pop_front().unwrap_or_else(ran_out))
 }
 
+/// Runs the test `name` again in a process of its own, which gets a folder from here and trusts the
+/// roots in its file `bundle.pem` and its folder `certs`. The process that started it gets `None`.
+#[cfg(target_os = "linux")]
+pub fn with_own_roots(name: &str) -> Option<std::path::PathBuf> {
+    const FOLDER: &str = "CIELR_TEST_ROOTS";
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        return Some(folder.into());
+    }
+    let scratch = crate::tools::test_support::Scratch::new();
+    std::fs::create_dir(scratch.0.join("certs")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", name])
+        .env(FOLDER, &scratch.0)
+        .env("SSL_CERT_FILE", scratch.0.join("bundle.pem"))
+        .env("SSL_CERT_DIR", scratch.0.join("certs"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{child:?}");
+    None
+}
+
 /// The scripted server. It runs on the test's runtime until the runtime ends.
 pub struct FakeServer {
     addr: SocketAddr,

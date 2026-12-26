@@ -228,7 +228,7 @@ impl Default for Timing {
 
 /// The HTTP clients of the process's MCP connections, each made at its first use. Neither uses
 /// a proxy or follows a redirect. The one for `http` URLs, which Ciel's server has, loads no
-/// root certificates, which cost about 70 KiB and 3 ms.
+/// root certificates, so a thread of Claude Code has none.
 #[derive(Clone, Default)]
 pub struct HttpClients {
     plain: Rc<OnceCell<http::Client>>,
