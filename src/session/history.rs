@@ -16,8 +16,8 @@ use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
 use super::record::{
-    Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, start_kind,
+    Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
+    ToolResult, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -148,28 +148,43 @@ impl LogFile {
         );
         #[cfg(windows)]
         {
-            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
-            const LOCKED: i32 = 33;
-            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
-            let (mut buffer, mut at) = (buffer, at);
-            while !buffer.is_empty() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
-                    Ok(0) => return Err(self.has_changed()),
-                    Ok(read) => {
-                        buffer = &mut buffer[read..];
-                        at += read as u64;
+            let mut read = 0;
+            once_unlocked(|| {
+                while read < buffer.len() {
+                    let (rest, at) = (&mut buffer[read..], at + read as u64);
+                    match std::os::windows::fs::FileExt::seek_read(&self.file, rest, at) {
+                        Ok(0) => return Err(self.has_changed()),
+                        Ok(more) => read += more,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
-                        if Instant::now() >= give_up {
-                            return Err(io::Error::other("another program keeps it locked"));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(error) => return Err(error),
                 }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// Does `work` on a log. On Windows it does it again while another program, such as a backup, has
+/// the log open for itself or its bytes locked.
+fn once_unlocked<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(not(windows))]
+    return work();
+    #[cfg(windows)]
+    {
+        /// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION, which std gives no kind.
+        const LOCKED: [Option<i32>; 2] = [Some(32), Some(33)];
+        let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
+        loop {
+            match work() {
+                Err(error) if LOCKED.contains(&error.raw_os_error()) => {
+                    if Instant::now() >= give_up {
+                        return Err(io::Error::other("another program keeps it locked"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
             }
-            Ok(())
         }
     }
 }
@@ -231,8 +246,11 @@ fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
 type Stamp = (u64, SystemTime);
 
 fn stamp(file: &File) -> io::Result<Stamp> {
-    let metadata = file.metadata()?;
-    Ok((metadata.len(), metadata.modified()?))
+    stamp_of(&file.metadata()?)
+}
+
+fn stamp_of(log: &fs::Metadata) -> io::Result<Stamp> {
+    Ok((log.len(), log.modified()?))
 }
 
 /// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
@@ -259,13 +277,16 @@ pub struct History<B = Box<RawValue>> {
 
 impl<B: Body> History<B> {
     /// Writes the log of a new session with only its header, through a temp file. For
-    /// `session/new`. Takes no lock: the id is new.
+    /// `session/new`. Takes no lock: the id is new. Only a `synced` log and its images are on the
+    /// disk before cielR counts on it.
     pub fn create(
         home: &Path,
         header: Header,
         interrupted: InterruptedResult,
+        synced: bool,
     ) -> Result<Self, Error> {
-        let paths = Paths::new(home, &header.session_id)?;
+        let mut paths = Paths::new(home, &header.session_id)?;
+        paths.synced = synced;
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
@@ -357,11 +378,22 @@ impl<B: Body> History<B> {
                 unreadable_record = None;
             }
             match entry {
-                Some(entry) => add(&mut entries, seq, entry.record, |record| {
-                    B::loaded(record, line, at)
-                }),
+                Some(entry) => {
+                    let mut has_lines = true;
+                    add(&mut entries, seq, entry.record, |record| {
+                        has_lines &= has_readable_lines(&record);
+                        B::loaded(record, line, at)
+                    });
+                    if !has_lines {
+                        unreadable_record.get_or_insert(reader.bad_line());
+                    }
+                }
                 None => {
-                    unreadable_record.get_or_insert(reader.bad_line());
+                    let error = match is_known_kind(line) {
+                        true => reader.bad_line(),
+                        false => bad(&reader.path, "was written by a newer cielR"),
+                    };
+                    unreadable_record.get_or_insert(error);
                 }
             }
         }
@@ -402,9 +434,18 @@ impl<B: Body> History<B> {
     fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
         // A long thread's vector is full after a resume. `push` would double it for the next record.
         // A short one doubles, because every size on the way may take a page of the heap.
+        let spare = Some(self.entries.len() / 8).filter(|spare| *spare >= 8);
+        // While a read of the log holds the entries, the copy gets its room at once.
+        if Arc::get_mut(&mut self.entries).is_none() {
+            let room = records.len() + spare.unwrap_or(0);
+            let mut copy = Vec::with_capacity(self.entries.len() + room);
+            copy.extend_from_slice(&self.entries);
+            self.entries = Arc::new(copy);
+        }
         let entries = Arc::make_mut(&mut self.entries);
-        let spare = entries.len() / 8;
-        if spare >= 8 && entries.capacity() - entries.len() < records.len() {
+        if let Some(spare) = spare
+            && entries.capacity() - entries.len() < records.len()
+        {
             entries.reserve_exact(records.len() + spare);
         }
         let mut lines = NewLines::new(lines, at);
@@ -495,14 +536,19 @@ impl<B: Body> History<B> {
     }
 
     /// The latest `prefix`: the exact system prompt and tool list to send.
-    pub fn prefix(&self) -> Option<&RawValue> {
+    pub fn prefix(&self) -> Option<&B> {
         self.entries
             .iter()
             .rev()
             .find_map(|entry| match &entry.record {
-                Record::Prefix(prefix) => Some(&**prefix),
+                Record::Prefix(prefix) => Some(prefix),
                 _ => None,
             })
+    }
+
+    /// The JSON of `prefix`, which a native thread reads from the log.
+    pub fn read_prefix(&self) -> io::Result<Option<Box<RawValue>>> {
+        self.prefix().map(|prefix| self.read(prefix)).transpose()
     }
 
     /// Takes the session lock for a thread's first prompt or settings change, waiting up to
@@ -553,10 +599,32 @@ impl<B: Body> History<B> {
         Ok(writer.has_place(len)? && self.is_unchanged())
     }
 
-    /// Whether the log still has every item of the history.
+    /// Whether something else deleted the log that `writer` writes to, or put another file in its
+    /// place. What `writer` writes is gone then once cielR closes the file.
+    pub fn is_replaced(&self, writer: &LogWriter) -> bool {
+        let named = fs::metadata(self.paths.log());
+        match named.and_then(|named| Ok((stamp_of(&named)?, stamp(&writer.log.file)?))) {
+            Ok((named, written)) => named != written,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Gives up the lock that `writer` holds. The next `lock` reads the log again only if something
+    /// else wrote to it since.
+    pub(super) fn unlock(&mut self, writer: LogWriter) {
+        (self.seen, self.whole_len) = (stamp(&writer.log.file).ok(), writer.committed);
+    }
+
+    /// Whether the log still has every item of the history, and the lines of its changed files.
     fn is_unchanged(&self) -> bool {
-        let mut items = self.entries.iter().filter_map(|entry| entry.record.item());
-        items.all(|item| self.read(item).is_ok())
+        self.entries.iter().all(|entry| {
+            let kept = match &entry.record {
+                Record::Changed(changed) => changed.before(),
+                Record::Prefix(prefix) => Some(prefix),
+                record => record.item(),
+            };
+            kept.is_none_or(|kept| self.read(kept).is_ok())
+        })
     }
 
     fn open(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
@@ -568,7 +636,8 @@ impl<B: Body> History<B> {
     }
 
     fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
-        let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
+        let open = || private_file().read(true).write(true).open(self.paths.log());
+        let mut file = match once_unlocked(open) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(&self.paths));
             }
@@ -576,7 +645,7 @@ impl<B: Body> History<B> {
         };
         let path = self.paths.log();
         let replaced = self.seen != Some(stamp(&file)?);
-        if replaced || appended_since(&mut file, self.whole_len)? {
+        if replaced || once_unlocked(|| appended_since(&mut file, self.whole_len))? {
             file.rewind()?;
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
@@ -593,7 +662,7 @@ impl<B: Body> History<B> {
             log.write_all_at(&self.unwritten, self.whole_len)?;
             changed = true;
         }
-        if changed {
+        if changed && self.paths.synced {
             log.file.sync_data()?;
         }
         self.whole_len += self.unwritten.len() as u64;
@@ -603,10 +672,13 @@ impl<B: Body> History<B> {
             committed: self.whole_len,
             blobs: self.paths.blobs(),
             sessions: self.paths.dir.clone(),
+            synced: self.paths.synced,
             next_blob: None,
             broken: false,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            appends_left: usize::MAX,
             lock,
         })
     }
@@ -706,6 +778,15 @@ fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
     lines
 }
 
+/// Whether a `changed` record has line hashes, where it has any. A review needs them, and nothing
+/// but the log has them.
+fn has_readable_lines(record: &Record<&RawValue>) -> bool {
+    match record {
+        Record::Changed(changed) => (changed.before()).is_none_or(|l| Lines::from_json(l).is_ok()),
+        _ => true,
+    }
+}
+
 /// Adds a record to a history, as `keep` makes it. A compaction clears the history first, and the
 /// records of its `start` follow it as entries of their own.
 fn add<B, C>(
@@ -775,6 +856,8 @@ pub struct LogWriter {
     committed: u64,
     blobs: PathBuf,
     sessions: PathBuf,
+    /// As in `Paths`.
+    synced: bool,
     /// Number of the next image file, found on the first `write_blob`.
     next_blob: Option<u64>,
     /// A failed line could not be cut off. A later line would leave it in the middle of the
@@ -784,6 +867,9 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
+    /// How many more times `append` works.
+    #[cfg(test)]
+    appends_left: usize,
     lock: SessionLock,
 }
 
@@ -825,10 +911,11 @@ impl LogWriter {
         })
     }
 
-    /// Makes every later `append` fail, as after a failed line that could not be cut off.
+    /// Makes every `append` after the next `appends` fail, as after a failed line that could not be
+    /// cut off.
     #[cfg(test)]
-    pub fn break_now(&mut self) {
-        self.broken = true;
+    pub fn break_after(&mut self, appends: usize) {
+        self.appends_left = appends;
     }
 
     #[cfg(test)]
@@ -842,6 +929,11 @@ impl LogWriter {
         mut records: Vec<Record>,
         write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.broken |= self.appends_left == 0;
+            self.appends_left = self.appends_left.saturating_sub(1);
+        }
         if self.broken {
             return Err(io::Error::other(
                 "an earlier write or sync of the session log failed",
@@ -886,6 +978,9 @@ impl LogWriter {
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
     /// unsynced lines, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
+        if !self.synced {
+            return Ok(());
+        }
         let synced = self.log.file.sync_data();
         #[cfg(test)]
         let synced = match mem::take(&mut self.fail_sync) {
@@ -904,8 +999,10 @@ impl LogWriter {
             Some(number) => number,
             None => {
                 private_dir(&self.blobs)?;
-                // The images folder may be new.
-                sync_dir(&self.sessions)?;
+                if self.synced {
+                    // The images folder may be new.
+                    sync_dir(&self.sessions)?;
+                }
                 last_blob_number(&self.blobs)? + 1
             }
         };
@@ -914,10 +1011,12 @@ impl LogWriter {
         let mut file = private_file().write(true).create_new(true).open(&path)?;
         // The number is used from here on, so a failed write doesn't block every later image.
         self.next_blob = Some(number + 1);
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| sync_dir(&self.blobs));
+        let mut written = file.write_all(bytes);
+        if self.synced {
+            written = written
+                .and_then(|()| file.sync_data())
+                .and_then(|()| sync_dir(&self.blobs));
+        }
         if written.is_err() {
             let _ = fs::remove_file(&path);
         }
@@ -983,7 +1082,7 @@ impl LogReader {
     /// Opens the log and reads its header.
     pub(super) fn open(paths: &Paths) -> Result<(LogReader, Header), Error> {
         let path = paths.log();
-        let file = match File::open(&path) {
+        let file = match once_unlocked(|| File::open(&path)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(paths));
             }
@@ -1095,7 +1194,11 @@ impl LogReader {
         loop {
             let held = self.buffer.len();
             let more = (stop - at - held as u64).min((LOG_READ_BYTES - held) as u64);
-            let read = (&self.file).take(more).read_to_end(&mut self.buffer)? as u64;
+            once_unlocked(|| {
+                let left = more - (self.buffer.len() - held) as u64;
+                (&self.file).take(left).read_to_end(&mut self.buffer)
+            })?;
+            let read = (self.buffer.len() - held) as u64;
             let last = read < more || at + self.buffer.len() as u64 == stop;
             // The kind of a line that this piece cuts off is whole in the next one.
             let len = match last {
@@ -1214,7 +1317,7 @@ impl LogReader {
         // The start of the next line moves to the front, so no more than a piece.
         let end = self.buffer.len().min(self.filled + LOG_READ_BYTES);
         let read = loop {
-            match self.file.read(&mut self.buffer[self.filled..end]) {
+            match once_unlocked(|| self.file.read(&mut self.buffer[self.filled..end])) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 read => break read?,
             }
@@ -1249,7 +1352,9 @@ pub(super) fn write_new_log(
             .open(&temp)?;
         file.write_all(&header.0)?;
         body(&mut file)?;
-        file.sync_all()?;
+        if paths.synced {
+            file.sync_all()?;
+        }
         rename_retrying(&temp, &paths.log())?;
         Ok(())
     })();
@@ -1257,7 +1362,9 @@ pub(super) fn write_new_log(
         let _ = fs::remove_file(&temp);
     }
     written?;
-    if let Err(error) = sync_dir(&paths.dir) {
+    if paths.synced
+        && let Err(error) = sync_dir(&paths.dir)
+    {
         let _ = fs::remove_file(paths.log());
         return Err(error.into());
     }
@@ -1268,7 +1375,7 @@ fn missing_log(paths: &Paths) -> Error {
     Error::Missing(format!("no session log at {}", paths.log().display()))
 }
 
-fn unreadable(path: &Path, error: &io::Error) -> Error {
+pub fn unreadable(path: &Path, error: &io::Error) -> Error {
     Error::Missing(format!(
         "cannot read session log {}: {error}",
         path.display()

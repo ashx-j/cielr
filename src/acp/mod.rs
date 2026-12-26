@@ -108,6 +108,7 @@ async fn serve_native(api: Api, home: PathBuf, homes: Homes) -> Result<(), Strin
     let sign_in = SignIn::of(api, Store::new(&home), http.clone());
     let config = native::Config {
         home: home.clone(),
+        resumable: true,
         homes: homes.clone(),
         api,
         url: responses::url(api)?,
@@ -128,7 +129,7 @@ async fn serve_claude(home: PathBuf, homes: Homes) -> Result<(), String> {
         homes: homes.clone(),
         timing: claude_code::Timing::of_build(),
         status: Some(home.clone()),
-        transcripts: true,
+        resumable: true,
     });
     let agent = Agent::new(engine, None, home, homes, Route::Claude);
     Rc::new(agent).serve().await;

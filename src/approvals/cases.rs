@@ -23,7 +23,7 @@ use crate::limits::REVIEW_TIMEOUT;
 use crate::model::Usage;
 use crate::model::responses::{Finished, Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, join2, run};
-use crate::session::record::{ChangeState, Changed};
+use crate::session::record::{ChangeState, Changed, Lines};
 use crate::tools::test_support::Scratch;
 use crate::tools::{Private, find};
 
@@ -256,6 +256,7 @@ impl Case {
         let reply = crate::tools::user::Reply {
             order: arrived(),
             by_user,
+            by_other: !by_user,
             answers: vec![vec!["yes".to_owned()]],
         };
         self.asked.extend(answered(&questions, &reply));
@@ -302,7 +303,7 @@ impl Case {
             std::fs::write(&path, text).unwrap();
         }
 
-        let mut changed: Vec<Changed> = Vec::new();
+        let mut changed: Vec<Changed<Lines>> = Vec::new();
         let mut actions: Vec<Action> = Vec::new();
         for file in &self.files {
             let path = project.join(&file.path);
@@ -388,7 +389,10 @@ impl Case {
                         unreachable!("a judged file gives a changed record")
                     };
                     changed.retain(|changed| changed.path != seen.path);
-                    changed.push(seen);
+                    changed.push(Changed {
+                        path: seen.path,
+                        state: ChangeState::Seen,
+                    });
                 }
             }
             actions.push(ran(step.tool, &input));

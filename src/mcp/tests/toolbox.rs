@@ -1,8 +1,10 @@
 //! The toolbox against the fake server of `testkit.rs`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::json;
+use tokio::sync::Notify;
 
 use super::*;
 use crate::approvals::Owner;
@@ -149,6 +151,34 @@ fn a_server_that_hangs_holds_a_turn_for_the_list_limit_and_is_tried_again() {
         assert_eq!(offered(&new), ["tool_search"], "the other server's tools");
         toolbox.offer(new);
         assert_eq!(offered(&toolbox.connect().await), ["preview_open"]);
+    });
+}
+
+#[test]
+fn servers_are_listed_at_once_and_their_tools_keep_the_servers_order() {
+    run(LIMIT, async {
+        // The first server answers once the second one gave its list.
+        let listed = Arc::new(Notify::new());
+        let held = listed.clone();
+        let first = FakeMcp::start(move |seen| match seen.method() {
+            "tools/list" => Reply::Held(held.clone(), Box::new(standard(seen, "s1", FOUND))),
+            _ => standard(seen, "s1", FOUND),
+        })
+        .await;
+        let second = FakeMcp::start(move |seen| {
+            if seen.method() == "tools/list" {
+                listed.notify_one();
+            }
+            standard(
+                seen,
+                "s2",
+                r#"[{"name":"last","inputSchema":{"type":"object"}}]"#,
+            )
+        })
+        .await;
+        let toolbox = toolbox(&[&first, &second], TIMING);
+        let new = toolbox.connect().await;
+        assert_eq!(offered(&new), ["tool_search", "preview_open", "last"]);
     });
 }
 

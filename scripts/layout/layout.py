@@ -66,9 +66,10 @@ LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
-# The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then what
-# each tool adds, so a thread holds little of the tools that it does not call. Longer threads come last.
-SIMPLE = ["answered", *TOOLS, "returned", "everyday", "claude"]
+# The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then the
+# rest of a long thread, because many stay open after 1 turn. Then comes what each tool adds, so a thread
+# holds little of the tools that it does not call, and then what longer work adds.
+SIMPLE = ["answered", "resumed", *TOOLS, "returned", "everyday", "project", "claude"]
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
@@ -122,6 +123,8 @@ def shipped(program):
     for binary in program.path, path:
         sections = subprocess.run(["readelf", "-SW", binary], check=True, capture_output=True, text=True).stdout
         sizes.append(int(re.search(r" \.text\.hot +\S+ +\S+ +\S+ +(\S+)", sections)[1], 16))
+        if " .rodata.cold " not in sections:
+            raise SystemExit(f"All of cielR's constants are among those of the C library, which every thread holds, because build.rs expects another name of cielR's object file. See it with `{MAP}`.")
     if sizes[0] != sizes[1]:
         raise SystemExit(f"The listed code has {sizes[0]} bytes, but {sizes[1]} in the shipped binary, where zig names its sections in another way than build.rs expects. See the names with `{MAP}`.")
     return path
@@ -276,7 +279,7 @@ def constant_groups(used, places, before):
     # Neighbours of a constant that fills whole pieces of 64 KiB gain nothing from it, and it pushes them apart.
     small = {name for _, size, name in places if size < PIECE}
     order = sorted(steady(dict.fromkeys(name for names in used.values() for name in names if name in small), before),
-                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "returned", "everyday", "claude"]])
+                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "resumed", "returned", "everyday", "project", "claude"]])
     common = {name for play in [*STARTS, "answered"] for name in used[play]}
     return [COMMON, *(name for name in order if name in common), READ, *(name for name in order if name not in common)]
 

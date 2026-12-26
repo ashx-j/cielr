@@ -23,11 +23,12 @@ use std::time::Duration;
 use memchr::memchr;
 #[cfg(target_os = "linux")]
 use tokio::io::{Interest, unix::AsyncFd};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[cfg(target_os = "linux")]
 use super::nonblocking::Socket;
-use crate::limits::THREAD_STACK;
+use crate::limits::{ACP_LONG_LINE_START_BYTES, THREAD_STACK};
 use crate::unread::UnreadLine;
 
 /// One line of stdin.
@@ -35,8 +36,8 @@ use crate::unread::UnreadLine;
 pub enum Line {
     /// Without its line break.
     Text(Vec<u8>),
-    /// A line longer than the limit, which was skipped.
-    TooLong,
+    /// The start of a line longer than the limit, whose rest was skipped.
+    TooLong(Vec<u8>),
 }
 
 /// Stdin, as batches of the lines one read completed.
@@ -50,10 +51,16 @@ impl Input {
     /// Reads stdin in lines of at most `max` bytes. Call it in the runtime.
     pub fn start(max: usize) -> Input {
         #[cfg(target_os = "linux")]
-        if let Some(input) = Input::polled(standard(libc::STDIN_FILENO), max) {
-            return input;
+        {
+            let stdin = standard(libc::STDIN_FILENO);
+            if let Some(input) = Input::polled(stdin, max) {
+                return input;
+            }
+            if let Ok(stdin) = stdin.try_clone_to_owned() {
+                return Input::Thread(read_lines(File::from(stdin), max));
+            }
         }
-        Input::Thread(read_lines(max))
+        Input::Thread(read_lines(io::stdin(), max))
     }
 
     /// `None` when the runtime cannot wait for `fd`.
@@ -75,12 +82,7 @@ impl Input {
                 match read {
                     Ok(Some(lines)) if lines.is_empty() => {}
                     Ok(Some(lines)) => return Some(lines),
-                    // The end can follow the last batch at once, and its requests start only when
-                    // the runtime turns to their tasks.
-                    Ok(None) | Err(_) => {
-                        tokio::task::yield_now().await;
-                        return None;
-                    }
+                    Ok(None) | Err(_) => return None,
                 }
             },
             Input::Thread(lines) => lines.recv().await,
@@ -96,16 +98,15 @@ fn standard(fd: RawFd) -> BorrowedFd<'static> {
     unsafe { BorrowedFd::borrow_raw(fd) }
 }
 
-/// Starts the thread that reads stdin. Each message holds the lines one read completed. The
+/// Starts the thread that reads `stdin`. Each message holds the lines one read completed. The
 /// receiver ends when stdin closes or fails.
-fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
+fn read_lines(stdin: impl Read + Send + 'static, max: usize) -> UnboundedReceiver<Vec<Line>> {
     let (sender, receiver) = unbounded_channel();
     thread::Builder::new()
         .name("stdin".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let stdin = io::stdin();
-            let mut reader = Lines::new(stdin.lock(), max);
+            let mut reader = Lines::new(stdin, max);
             while let Ok(Some(lines)) = reader.read() {
                 if !lines.is_empty() && sender.send(lines).is_err() {
                     return;
@@ -125,7 +126,7 @@ pub struct Lines<R> {
     max: usize,
     /// The start of a line whose end has not arrived yet.
     partial: Vec<u8>,
-    /// The current line passed `max`: its bytes are dropped until its end.
+    /// The current line passed `max`: only its start is kept.
     skipping: bool,
 }
 
@@ -166,19 +167,28 @@ impl<R: Read> Lines<R> {
                     lines.push(Line::Text(whole));
                 }
             } else {
-                lines.push(Line::TooLong);
-                self.partial.clear();
+                self.skip(line);
+                lines.push(Line::TooLong(std::mem::take(&mut self.partial)));
             }
             self.skipping = false;
             rest = after;
         }
-        if self.partial.len() + rest.len() > self.max {
-            self.partial.clear();
-            self.skipping = true;
-        } else if !self.skipping {
+        if self.skipping || self.partial.len() + rest.len() > self.max {
+            self.skip(rest);
+        } else {
             self.partial.extend_from_slice(rest);
         }
         Ok(Some(lines))
+    }
+
+    /// Takes the next bytes of a line that is too long.
+    fn skip(&mut self, bytes: &[u8]) {
+        self.skipping = true;
+        self.partial.truncate(ACP_LONG_LINE_START_BYTES);
+        self.partial.shrink_to_fit();
+        let room = ACP_LONG_LINE_START_BYTES - self.partial.len();
+        self.partial
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 }
 
@@ -274,6 +284,11 @@ impl Out {
         self.writer.unpark();
     }
 
+    /// Completes once a write failed, because the client closed stdout.
+    pub async fn broken(&self) {
+        self.queue.ended.notified().await;
+    }
+
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: Duration) {
         self.queue.waiting().closed = true;
@@ -289,6 +304,8 @@ struct Queue {
     waiting: Mutex<Waiting>,
     /// Lines the writer thread was given and has not written.
     unwritten: AtomicUsize,
+    /// Signalled when the writer thread ends.
+    ended: Notify,
 }
 
 #[derive(Default)]
@@ -342,6 +359,8 @@ impl Drop for Writer {
         let mut waiting = self.queue.waiting();
         waiting.closed = true;
         waiting.lines = Vec::new();
+        drop(waiting);
+        self.queue.ended.notify_one();
     }
 }
 
@@ -380,7 +399,19 @@ mod tests {
         let input = b"{\"a\":1}\nxxxxxxxxxx\r\n{}\r\n";
         // A small buffer makes the long line arrive in pieces.
         let lines: Vec<Line> = read_all(input, 8, 4).into_iter().flatten().collect();
-        assert_eq!(lines, [text("{\"a\":1}"), Line::TooLong, text("{}")]);
+        let long = Line::TooLong(b"xxxxxxxxxx\r".to_vec());
+        assert_eq!(lines, [text("{\"a\":1}"), long, text("{}")]);
+    }
+
+    #[test]
+    fn a_line_past_the_limit_keeps_its_first_256_bytes() {
+        let long: Vec<u8> = (0..1000).map(|at| b'a' + (at % 26) as u8).collect();
+        let input = [&long[..], b"\n{}\n"].concat();
+        for piece in [7, 100, 256, 300, 5000] {
+            let lines: Vec<Line> = (read_all(&input, 300, piece).into_iter().flatten()).collect();
+            let start = Line::TooLong(long[..256].to_vec());
+            assert_eq!(lines, [start, text("{}")], "{piece}");
+        }
     }
 
     #[test]
@@ -659,7 +690,8 @@ mod tests {
                 lines.extend(batch);
             }
             writes.join().unwrap();
-            assert!(lines == [text("{\"c\":3}"), Line::Text(long), Line::TooLong]);
+            let skipped = Line::TooLong(vec![b'y'; 256]);
+            assert!(lines == [text("{\"c\":3}"), Line::Text(long), skipped]);
         }
 
         #[tokio::test]

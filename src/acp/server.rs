@@ -4,10 +4,10 @@
 //! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
-//! session is closed, which kills its background commands, a token refresh still running is
-//! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
-//! within 1 s.
+//! When stdin closes, when a write to stdout fails, or at a SIGTERM, every turn is cancelled, which
+//! kills the commands its tools run, every session is closed, which kills its background commands, a
+//! token refresh still running is awaited so a rotated token is saved, and the process exits. Without
+//! such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::value::RawValue;
+use tokio::sync::Notify;
 
 use super::agent::{
     AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
@@ -41,6 +42,8 @@ use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
+#[cfg(unix)]
+use crate::signals::Signals;
 use crate::status::Route;
 
 /// The process's state: its engine, the client, and the open sessions by id.
@@ -53,6 +56,10 @@ pub struct Agent<E: Engine> {
     homes: Homes,
     route: Route,
     sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
+    /// How many `session/close` requests run, whose sessions are no longer in `sessions`.
+    closes: Cell<usize>,
+    /// Signalled when one of them was answered.
+    closed: Notify,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
     /// The client offered the `session.notices` capability in `initialize`.
@@ -77,13 +84,15 @@ impl<E: Engine + 'static> Agent<E> {
             homes,
             route,
             sessions: RefCell::new(HashMap::new()),
+            closes: Cell::new(0),
+            closed: Notify::new(),
             compaction: Cell::new(false),
             notices: Cell::new(false),
             unprompted: RefCell::new(None),
         }
     }
 
-    /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
+    /// Serves stdin until it closes, stdout breaks or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = Input::start(ACP_LINE_MAX_BYTES);
         let terminated = terminated();
@@ -91,6 +100,7 @@ impl<E: Engine + 'static> Agent<E> {
         loop {
             let batch = tokio::select! {
                 batch = lines.next() => batch,
+                () = self.peer.broken() => None,
                 () = &mut terminated => None,
             };
             let Some(batch) = batch else {
@@ -99,8 +109,8 @@ impl<E: Engine + 'static> Agent<E> {
             for line in batch {
                 match line {
                     Line::Text(line) => self.dispatch(line),
-                    Line::TooLong => self.peer.fail(
-                        None,
+                    Line::TooLong(start) => self.peer.fail(
+                        RequestId::of_cut_request(&start),
                         RpcError::Failed(error_data(&Failure::internal(format!(
                             "A line is longer than {ACP_LINE_MAX_BYTES} bytes."
                         )))),
@@ -108,12 +118,20 @@ impl<E: Engine + 'static> Agent<E> {
                 }
             }
         }
+        // The requests of the last batch start only when the runtime turns to their tasks.
+        tokio::task::yield_now().await;
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
             session.stop().await;
             let _ = session.thread.close().await;
         });
-        let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
+        let ending = async {
+            futures_join(closing).await;
+            while self.closes.get() > 0 {
+                self.closed.notified().await;
+            }
+        };
+        let _ = tokio::time::timeout(ACP_EXIT_WAIT, ending).await;
         if let Some(sign_in) = &self.sign_in {
             sign_in.finish_refreshes().await;
         }
@@ -194,7 +212,12 @@ impl<E: Engine + 'static> Agent<E> {
                 spawn(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
-                spawn(async move { agent.close(id, close.session_id).await });
+                self.closes.set(self.closes.get() + 1);
+                spawn(async move {
+                    agent.close(id, close.session_id).await;
+                    agent.closes.set(agent.closes.get() - 1);
+                    agent.closed.notify_one();
+                });
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
@@ -406,7 +429,7 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    async fn close(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
+    async fn close(&self, request: RequestId, id: SessionId<'static>) {
         self.no_longer_unprompted(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
@@ -462,9 +485,8 @@ impl<E: Engine + 'static> Agent<E> {
 /// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
 #[cfg(unix)]
 async fn terminated() {
-    use tokio::signal::unix::{SignalKind, signal};
-    match signal(SignalKind::terminate()) {
-        Ok(mut signal) => drop(signal.recv().await),
+    match Signals::handle(&[libc::SIGTERM]) {
+        Ok(mut signals) => signals.next().await,
         Err(_) => std::future::pending().await,
     }
 }

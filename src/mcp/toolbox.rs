@@ -45,7 +45,7 @@ use crate::identity;
 use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
 use crate::model::{Api, schema};
 use crate::tools::user::{Question, Reply};
-use crate::tools::{CancelSignal, ToolOutput, failure};
+use crate::tools::{CancelSignal, ToolOutput, failure, join_all};
 
 /// The namespace of Ciel's tools, and the name Ciel gives its server in every activation
 /// (`packages/provider-acp/src/server/adapter.ts`, `acpMcpContext`). It sends no other server.
@@ -175,6 +175,8 @@ pub struct Toolbox {
     user: RefCell<Rc<[UserServer]>>,
     /// What searches found and no `find_new` returned yet.
     found: RefCell<Offers>,
+    /// A list ran, and what it found did not reach `offer`, such as when the user stopped the turn.
+    unoffered: Cell<bool>,
 }
 
 impl Toolbox {
@@ -191,6 +193,7 @@ impl Toolbox {
             has_folders: Cell::new(false),
             user: RefCell::new(Rc::new([])),
             found: RefCell::default(),
+            unoffered: Cell::default(),
         }
     }
 
@@ -260,8 +263,8 @@ impl Toolbox {
         }
     }
 
-    /// Lists the servers that have no list yet or failed to give one, and returns the tools the
-    /// thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
+    /// Lists the servers that have no list yet or failed to give one, or all when the thread did not
+    /// get the tools of the last lists. Returns the tools the thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
     /// turn starts.
     pub async fn connect(&self) -> Offers {
         let folders = self.folders.borrow().clone();
@@ -276,7 +279,8 @@ impl Toolbox {
             let mut found = self.found.borrow_mut();
             found.put(SEARCH, find_tools);
         }
-        let new = self.list(|server| server.stale.get() || server.tries.get() > 0);
+        let all = self.unoffered.get();
+        let new = self.list(|server| all || server.stale.get() || server.tries.get() > 0);
         self.with_found(new.await)
     }
 
@@ -315,6 +319,7 @@ impl Toolbox {
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
     pub fn offer(&self, new: Offers) {
+        self.unoffered.set(false);
         self.offers.borrow_mut().extend(new);
     }
 
@@ -464,14 +469,18 @@ impl Toolbox {
         .await;
     }
 
-    /// Lists the servers `due` picks. A tool the thread is offered already takes the
-    /// definition listed now, and is not returned.
+    /// Lists the servers `due` picks, all at the same time, and takes their answers in the order of
+    /// the servers. A tool the thread is offered already takes the definition listed now, and is
+    /// not returned.
     async fn list(&self, due: impl Fn(&Server) -> bool) -> Offers {
         let servers = self.servers.borrow().clone();
         let mut new = Offers::default();
-        for server in servers.iter().filter(|server| due(server)) {
+        let due: Vec<&Server> = servers.iter().filter(|server| due(server)).collect();
+        let lists = due.iter().map(|server| server.client.list_tools());
+        let listed = join_all(lists.map(|list| timeout(self.timing.list, list))).await;
+        for (server, listed) in due.into_iter().zip(listed) {
+            self.unoffered.set(true);
             let name = server.client.name();
-            let listed = timeout(self.timing.list, server.client.list_tools()).await;
             server.stale.set(!matches!(listed, Ok(Ok(_))));
             server.tries.set(match server.stale.get() {
                 true => server.tries.get().saturating_sub(1),
@@ -527,6 +536,9 @@ impl Toolbox {
                     Some(_) => offers.put(&server.namespace, tool),
                 }
             }
+        }
+        if new.is_empty() {
+            self.unoffered.set(false);
         }
         new
     }

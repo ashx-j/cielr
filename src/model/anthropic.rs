@@ -702,11 +702,11 @@ pub fn view(item: &RawValue) -> serde_json::Result<ItemView<'_>> {
     let fields: Fields<'_> = serde_json::from_str(item.get())?;
     Ok(match &*fields.kind {
         "text" => ItemView::Message {
-            text: fields.text.into_owned(),
+            text: fields.text,
             refused: false,
         },
         "thinking" | "redacted_thinking" => ItemView::Reasoning {
-            summary: fields.thinking.into_owned(),
+            summary: fields.thinking,
         },
         "tool_use" => {
             let (namespace, name) = split_name(&fields.name);

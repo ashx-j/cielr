@@ -349,6 +349,7 @@ fn answer_lines(questions: Value, values: &[&str], by_user: bool) -> String {
     let reply = user::Reply {
         order: 1,
         by_user,
+        by_other: false,
         answers: values.iter().map(|text| vec![(*text).to_owned()]).collect(),
     };
     let action = input("bash", json!({"command": "git push"}));
@@ -796,6 +797,20 @@ fn plan_mode_refuses_file_changes_and_asks_for_commands() {
     assert_eq!(decide(Mode::Plan, "bash"), Decision::Ask);
     assert_eq!(decide(Mode::Full, "bash"), Decision::Allow);
     assert_eq!(decide(Mode::Ask, "read"), Decision::Allow);
+}
+
+/// Such a fetch has neither a tool nor a namespace. The engine asks here only about one the user
+/// rejected or whose review ran.
+#[test]
+fn plan_mode_asks_about_claude_codes_own_fetch_and_refuses_a_users_mcp_tool() {
+    let decide = |namespace| {
+        let arguments = json!({"url": "https://a.example/"});
+        with_call("WebFetch", arguments, Path::new("/project"), |call| {
+            Answers::default().decide(Mode::Plan, &ToolCall { namespace, ..*call })
+        })
+    };
+    assert_eq!(decide(None), Decision::Ask);
+    assert!(matches!(decide(Some("notes")), Decision::Refuse(_)));
 }
 
 #[test]

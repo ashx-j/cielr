@@ -217,12 +217,13 @@ impl Answers {
             return Decision::Allow;
         }
         let bash = call.tool.is_some_and(|tool| tool.id == ToolId::Bash);
-        if mode == Mode::Plan && (!bash || call.input.is_background()) {
+        // Claude Code's own `WebFetch`. Every other call has a namespace.
+        let fetch = call.tool.is_none() && call.namespace.is_none();
+        if mode == Mode::Plan && !fetch && (!bash || call.input.is_background()) {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);
-        let covered = (self.allowed.contains_key(&Subject::of(call))
-            && self.changed_since(mode, call).is_empty())
+        let covered = (self.has(&Subject::of(call)) && self.changed_since(mode, call).is_empty())
             || (mode == Mode::Ask && self.workspace && ordinary)
             || (mode == Mode::Ask && call.grant.is_some_and(|grant| self.tools.contains(grant)));
         if covered && !call.rejected {
@@ -230,6 +231,12 @@ impl Answers {
         } else {
             Decision::Ask
         }
+    }
+
+    /// Whether an `allow_always` was for a call like `subject`, so that `changed_since` reads the
+    /// `ToolCall::changed` of such a call.
+    pub fn has(&self, subject: &Subject) -> bool {
+        self.allowed.contains_key(subject)
     }
 
     /// The files the command of `call` may name that changed since an `allow_always` covered it, so

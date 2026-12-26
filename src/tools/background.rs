@@ -43,6 +43,9 @@ use crate::session::record::{BackgroundExit, BackgroundStart, ExitReason};
 /// Bytes read from a command at once. Each running command keeps a buffer of this size.
 const READ_BYTES: usize = 16 * 1024;
 
+/// What the 2 pipes of a command that ended may still hold, 64 KiB each on Linux.
+const PIPES_HOLD_BYTES: usize = 128 * 1024;
+
 /// The arguments of `bash_output` and `bash_stop`.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -154,7 +157,10 @@ impl Commands {
         let file = OutputFile::open(&ctx.output_dir, &path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
-        let child = proc::spawn(command).map_err(bash::could_not_start)?;
+        let child = match proc::spawn_apart(command) {
+            Ok(child) => child,
+            Err(error) => return Err(bash::could_not_start(error, &ctx.cwd).await),
+        };
         let task_id = new_task_id();
         let (written, stop) = (Arc::default(), CancelSignal::default());
         let mut text = format!(
@@ -234,7 +240,7 @@ impl Commands {
         })?;
         let counts = written.counts.clone();
         let tail = written.last(path.clone(), TAIL_BYTES).await;
-        let (mut text, _) = counts.show(&tail, &path);
+        let (mut text, _) = counts.show(&tail, Some(&path));
         let Some(exit) = self.exit(&args.task_id) else {
             if text.is_empty() {
                 text.push_str("(no output yet)");
@@ -525,13 +531,21 @@ async fn follow(
     if reason != ExitReason::Exited {
         child.kill_group();
     }
-    let rest = async {
-        while let Some(bytes) = pipes.next().await {
-            save(&mut file, written, bytes).await;
+    // A process the command left running may hold the pipes open, and may print without a pause. The
+    // command's own last output may have to wait for a busy disk.
+    let until = Instant::now() + PIPE_GRACE;
+    let (mut grace, mut late) = (PIPE_GRACE, 0);
+    while !grace.is_zero() && late < PIPES_HOLD_BYTES {
+        let waits = Instant::now();
+        let Ok(Some(bytes)) = tokio::time::timeout(grace, pipes.next()).await else {
+            break;
+        };
+        grace = grace.saturating_sub(waits.elapsed());
+        if waits > until {
+            late += bytes.len();
         }
-    };
-    // A process the command left running may hold the pipes open.
-    let _ = tokio::time::timeout(PIPE_GRACE, rest).await;
+        save(&mut file, written, bytes).await;
+    }
     child.kill_group();
     let status = child.wait().await;
     match reason {
@@ -577,10 +591,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::Commands;
+    use super::{Commands, PIPE_GRACE};
     use crate::limits::{
-        BACKGROUND_COMMANDS_PER_THREAD, BACKGROUND_EXIT_OUTPUT_BYTES, COMMAND_OUTPUT_MAX_BYTES,
-        TOOL_RESULT_MAX_BYTES,
+        BACKGROUND_COMMANDS_PER_THREAD, BACKGROUND_EXIT_OUTPUT_BYTES, BLOCKING_THREADS,
+        COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES,
     };
     use crate::session::record::ExitReason;
     use crate::tools::test_support::{Scratch, call, dead, os_pid, run_test, text};
@@ -641,6 +655,25 @@ mod tests {
             for name in ["held", "free"] {
                 gone(pid(&scratch.path(name)).await).await;
             }
+        });
+    }
+
+    #[test]
+    fn the_last_output_is_kept_while_the_disk_is_busy() {
+        run_test(Duration::from_secs(30), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let print = "head -c 60000 /dev/zero | tr '\\0' a";
+            let command = format!("sleep 0.1; {print}; {{ {print}; echo end; }} >&2");
+            let task = start(&ctx, &command).await;
+            for _ in 0..BLOCKING_THREADS {
+                tokio::spawn(async {
+                    let busy = || std::thread::sleep(PIPE_GRACE + Duration::from_millis(50));
+                    while tokio::task::spawn_blocking(busy).await.is_ok() {}
+                });
+            }
+            let exit = ended(&ctx.commands, &task).await;
+            assert!(exit.output.ends_with("aend\n"), "{}", exit.output.len());
         });
     }
 

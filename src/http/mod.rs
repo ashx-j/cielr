@@ -141,6 +141,14 @@ impl Client {
         Ok(Client::with(config, Proxies::default()))
     }
 
+    /// A client whose requests to `https` addresses go through the proxy at `address`.
+    #[cfg(test)]
+    pub fn through(address: &str) -> Client {
+        let config = tls::client_config().expect("the certificates load");
+        let proxies = Proxies::of_variables(&[("HTTPS_PROXY", address)]);
+        Client::with(Some(config), proxies)
+    }
+
     fn with(config: Option<ClientConfig>, proxies: Proxies) -> Client {
         Client(Arc::new(Shared {
             tls: config.map(Tls::from),
@@ -175,8 +183,9 @@ impl Client {
             return Err(Error::Unusable(why, Some(url.to_string())));
         }
         let origin = Origin::of(url);
-        let connection = match self.idle(&origin) {
-            Some(connection) => connection,
+        let kept = |connection: Connection| (Some(connection.link.sent()), connection);
+        let (kept_at, connection) = match self.idle(&origin) {
+            Some(connection) => kept(connection),
             None => {
                 let mut freed = self.0.wait_for(&origin);
                 let (client, to, at) = (self.clone(), url.clone(), origin.clone());
@@ -186,16 +195,18 @@ impl Client {
                     biased;
                     Ok(connection) = &mut freed => {
                         self.keep_once_open(origin.clone(), opened);
-                        connection
+                        kept(connection)
                     }
                     opened = &mut opened => {
-                        opened.map_err(|cause| Error::Connect(url.to_string(), cause))?
+                        let opened = opened.map_err(|cause| Error::Connect(url.to_string(), cause));
+                        (None, opened?)
                     }
                 }
             }
         };
         Ok(Connected {
             connection,
+            kept_at,
             home: Home {
                 client: self.clone(),
                 origin,
@@ -455,6 +466,8 @@ fn user_agent() -> String {
 pub struct Connected {
     request: Request,
     connection: Connection,
+    /// How many bytes had left on a connection from before the request, `None` on a new one.
+    kept_at: Option<u64>,
     home: Home,
 }
 
@@ -526,8 +539,13 @@ impl Connected {
             .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
     }
 
+    /// The server may close a kept connection right before the request goes out.
     fn failed(&self, cause: io::Error) -> Error {
-        Error::Send(self.request.url.to_string(), cause)
+        let url = self.request.url.to_string();
+        match self.kept_at == Some(self.connection.link.sent()) {
+            true => Error::Stale(url, cause),
+            false => Error::Send(url, cause),
+        }
     }
 }
 
@@ -539,6 +557,8 @@ pub enum Error {
     Unusable(String, Option<String>),
     /// No connection, so the server got nothing.
     Connect(String, io::Error),
+    /// A kept connection ended before any byte of the request left, so the server got nothing.
+    Stale(String, io::Error),
     /// The connection broke, or no HTTP came back, before the answer's body.
     Send(String, io::Error),
     /// The answer's body broke off.
@@ -550,8 +570,17 @@ impl Error {
     pub fn what(&self) -> &'static str {
         match self {
             Error::Unusable(..) => "builder error",
-            Error::Connect(..) | Error::Send(..) => "error sending request",
+            Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
+        }
+    }
+
+    /// Whether the same request would fail the same way again.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Error::Unusable(..) => true,
+            Error::Connect(_, cause) => connect::is_final(cause),
+            Error::Stale(..) | Error::Send(..) | Error::Body(_) => false,
         }
     }
 
@@ -559,9 +588,10 @@ impl Error {
     pub fn cause(&self) -> String {
         match self {
             Error::Unusable(why, _) => why.clone(),
-            Error::Connect(_, cause) | Error::Send(_, cause) | Error::Body(cause) => {
-                cause.to_string()
-            }
+            Error::Connect(_, cause)
+            | Error::Stale(_, cause)
+            | Error::Send(_, cause)
+            | Error::Body(cause) => cause.to_string(),
         }
     }
 }
@@ -570,7 +600,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.what())?;
         match self {
-            Error::Connect(url, _) | Error::Send(url, _) | Error::Unusable(_, Some(url)) => {
+            Error::Connect(url, _)
+            | Error::Stale(url, _)
+            | Error::Send(url, _)
+            | Error::Unusable(_, Some(url)) => {
                 write!(f, " for url ({url})")
             }
             Error::Unusable(_, None) | Error::Body(_) => Ok(()),

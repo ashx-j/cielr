@@ -116,7 +116,7 @@ fn write_call(id: &str) -> Record {
 
 /// A new locked session with `records` written and synced.
 fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) {
-    let mut history = History::create(home, header(id), interrupted).unwrap();
+    let mut history = History::create(home, header(id), interrupted, true).unwrap();
     let mut writer = history.lock().unwrap();
     for record in records {
         writer.append(&mut history, record).unwrap();
@@ -356,13 +356,42 @@ fn an_item_changed_in_the_log_is_never_read() {
     });
 }
 
+/// Else the history would keep hashes that no review and no compaction can read.
+#[test]
+fn a_log_with_broken_line_hashes_does_not_load_and_ends_an_open_thread() {
+    // The quote before the hashes, which leaves no JSON, or the first character of their base64.
+    for (at, broken) in [(0, b'x'), (1, b'*')] {
+        within(LIMIT, move || {
+            let home = TempHome::new();
+            let changed = Record::Changed(Changed {
+                path: "/a".into(),
+                state: ChangeState::Unseen {
+                    before: Some(Lines::of("a\n").to_json()),
+                },
+            });
+            drop(session(&home, "s1", vec![user("one"), changed]));
+            let load = || History::<LogItem>::load(&home, "s1", interrupted);
+            let mut history = load().unwrap();
+            let writer = history.lock().unwrap();
+            let log = Paths::new(&home, "s1").unwrap().log();
+            let mut bytes = fs::read(&log).unwrap();
+            let key = br#""before":"#;
+            let hashes = bytes.windows(key.len()).position(|part| part == key);
+            bytes[hashes.unwrap() + key.len() + at] = broken;
+            fs::write(&log, bytes).unwrap();
+            assert!(history.read_again(writer).is_err());
+            assert!(load().is_err());
+        });
+    }
+}
+
 /// Windows renames no folder with an open file in it.
 #[test]
 fn a_thread_without_a_prompt_holds_no_file_open() {
     within(LIMIT, || {
         let home = TempHome::new();
         drop(session(&home, "s1", vec![user("one")]));
-        let new = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let new = History::<LogItem>::create(&home, header("s2"), interrupted, true).unwrap();
         let loaded = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
         let (sessions, moved) = (home.join("sessions"), home.join("moved"));
         fs::rename(&sessions, &moved).unwrap();
@@ -396,6 +425,47 @@ fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
     log.read_exact_at(&mut read, 0).unwrap();
     held.join().unwrap();
     assert_eq!(&read, b"a line");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_resume_waits_for_a_program_that_has_the_log_for_itself() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let home = TempHome::new();
+    // The end of a long log is read first.
+    let records = (0..2000).map(|index| user(&format!("message {index}")));
+    drop(session(&home, "s1", records.collect()));
+    let log = Paths::new(&home, "s1").unwrap().log();
+    let locks = || {
+        let file = File::open(&log).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let alone = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&log)
+            .unwrap()
+    };
+    for hold in [&locks as &dyn Fn() -> File, &alone] {
+        let held_for_a_while = || {
+            let file = hold();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let held = held_for_a_while();
+        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        held.join().unwrap();
+        assert_eq!(history.entries().len(), 2000);
+        // As the first prompt after the resume does.
+        let held = held_for_a_while();
+        drop(history.lock().unwrap());
+        held.join().unwrap();
+    }
 }
 
 /// Memory pressure takes a log out of the page cache at any time, so also in the middle of a request.
@@ -502,6 +572,23 @@ fn a_bad_line_before_the_last_fails_session_missing_naming_the_file() {
             panic!("a bad line loaded");
         };
         assert!(message.contains(&log.display().to_string()), "{message}");
+    });
+}
+
+#[test]
+fn a_record_this_version_does_not_know_names_the_reason() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, b"{\"seq\":2,\"hologram\":{}}\n");
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
+            panic!("an unknown record loaded");
+        };
+        assert!(
+            message.ends_with("was written by a newer cielR"),
+            "{message}"
+        );
     });
 }
 
@@ -835,6 +922,23 @@ fn a_failed_sync_refuses_appends_also_after_the_log_was_read_again() {
 }
 
 #[test]
+fn a_log_that_ends_with_its_process_is_not_synced() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        for synced in [true, false] {
+            let id = format!("synced-{synced}");
+            let mut history = <History>::create(&home, header(&id), interrupted, synced).unwrap();
+            let mut writer = history.lock().unwrap();
+            writer.append(&mut history, user("one")).unwrap();
+            writer.write_blob(b"image", "png").unwrap();
+            writer.fail_next_sync();
+            assert_eq!(writer.sync().is_err(), synced);
+            assert_eq!(summary(&load(&home, &id).unwrap()), ["one"]);
+        }
+    });
+}
+
+#[test]
 fn what_something_else_adds_to_an_open_log_is_cut_off() {
     within(LIMIT, || {
         let long = format!("{}\n", "junk ".repeat(2000));
@@ -917,7 +1021,7 @@ fn a_log_of_another_format_version_fails_session_missing() {
         let home = TempHome::new();
         let mut newer = header("s1");
         newer.version = LOG_VERSION + 1;
-        drop(<History>::create(&home, newer, interrupted).unwrap());
+        drop(<History>::create(&home, newer, interrupted, true).unwrap());
 
         let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a log of another version loaded");
@@ -962,7 +1066,7 @@ fn memory_holds_the_bytes_the_log_does() {
     within(LIMIT, || {
         let home = TempHome::new();
         let item = RawValue::from_string("{\"a\":\r\n1}".to_owned()).unwrap();
-        let (history, writer) = session(&home, "s1", vec![Record::Prefix(item)]);
+        let (history, writer) = session(&home, "s1", vec![Record::Prefix(item.clone())]);
         drop(writer);
 
         let loaded = load(&home, "s1").unwrap();
@@ -971,6 +1075,13 @@ fn memory_holds_the_bytes_the_log_does() {
             loaded.prefix().unwrap().get()
         );
         assert_eq!(loaded.prefix().unwrap().get(), "{\"a\":  1}");
+
+        // A native thread's first request reads it right after the append.
+        let mut native =
+            History::<LogItem>::create(&home, header("s2"), interrupted, true).unwrap();
+        let mut writer = native.lock().unwrap();
+        writer.append(&mut native, Record::Prefix(item)).unwrap();
+        assert_eq!(native.read_prefix().unwrap().unwrap().get(), "{\"a\":  1}");
     });
 }
 
@@ -1021,6 +1132,31 @@ fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
         assert!(message.contains(&odd.display().to_string()), "{message}");
         let fk = Paths::new(&home, "fk").unwrap();
         assert!(!fk.log().exists() && !fk.blobs().exists());
+    });
+}
+
+#[test]
+fn the_first_prompt_of_a_fork_does_not_read_its_log_again() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
+        let copy = ForkCopy::History;
+        let forked = fork(&home, "src", header("fk"), None, copy, interrupted).unwrap();
+        let mut forked = fork::finish(&home, forked, Ok(vec![user("own")])).unwrap();
+        let read = forked.entries().as_ptr();
+        let mut writer = forked.lock().unwrap();
+        assert_eq!(forked.entries().as_ptr(), read, "it made new entries");
+        writer.append(&mut forked, user("two")).unwrap();
+        drop(writer);
+
+        let mut stale = load(&home, "fk").unwrap();
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two"]);
+        // What something else wrote since is still read.
+        let mut writer = forked.lock().unwrap();
+        writer.append(&mut forked, user("three")).unwrap();
+        drop(writer);
+        drop(stale.lock().unwrap());
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two", "three"]);
     });
 }
 
@@ -1239,10 +1375,10 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         turn_id: turn.to_owned(),
         used: None,
         used_seq: None,
-        claude: Some(ClaudeTurn {
+        claude: Some(Box::new(ClaudeTurn {
             resume_at: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),
-        }),
+        })),
     })
 }
 

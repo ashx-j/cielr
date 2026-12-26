@@ -42,6 +42,9 @@ use crate::limits::{
 /// How much of a file is read at once.
 const READ_BYTES: usize = 64 * 1024;
 
+// `clamp` panics when its least value is over its most.
+const _: () = assert!(READ_BYTES <= GREP_LINE_MAX_BYTES);
+
 /// How much of the lines read is searched at once. Where that finds something, each of these lines
 /// is searched alone.
 const SEARCH_BYTES: usize = 4 * 1024;

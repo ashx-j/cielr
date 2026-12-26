@@ -10,6 +10,10 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// What is kept of a line past `ACP_LINE_MAX_BYTES`, to answer it by its id. ACP's clients write the
+/// id before the params.
+pub const ACP_LONG_LINE_START_BYTES: usize = 256;
+
 /// A line of this many bytes is read without the images in it, which are taken out before. A
 /// shorter one has no image worth that.
 pub const ACP_IMAGES_CUT_FROM_BYTES: usize = 64 * KIB;
@@ -184,6 +188,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a stopped turn still waits for the session lock and for the instruction files. Usually
+/// they come at once, and the log then keeps the settings of the turn.
+pub const STOPPED_TURN_WAIT: Duration = Duration::from_millis(250);
+
 /// How long a read of the session log waits on Windows while another program has the bytes locked.
 #[cfg(windows)]
 pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
@@ -214,7 +222,7 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
-/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
+/// How long `cielr run` and a status refresh wait at exit for blocking work that still runs, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
@@ -238,6 +246,10 @@ pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 /// another refresh's lock, a token refresh and the model list. Past it the refresh fails and
 /// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
 pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
+
+/// How long a status refresh past its deadline still waits until a token refresh saved its tokens.
+/// With `RUN_SHUTDOWN_WAIT` after it the command still ends before Ciel's limit.
+pub const STATUS_TOKEN_SAVE_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
@@ -298,6 +310,10 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// Time a model stream may go without an event. Past it the attempt fails as a broken
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
+
+/// Text or thinking events that came together go to the client in 1 piece, and in more than 1 past
+/// this. It keeps the first of them from waiting for the last.
+pub const MODEL_PIECE_BYTES: usize = 256;
 
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
@@ -394,6 +410,10 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Past it the call's outcome is unknown.
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 
+/// How long an event stream of an MCP server has to end after its answer, so that the next request
+/// can have the connection. Past it cielR closes the connection.
+pub const MCP_STREAM_END_WAIT: Duration = Duration::from_secs(1);
+
 /// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
 /// the turn runs without that server's new tools, and a later list tries again.
 pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -442,6 +462,10 @@ pub const SCHEMA_MAX_BYTES: usize = 256 * 1024;
 /// The `$ref`s and union branches one schema rewrite follows. Past it the tool is left out,
 /// since a small schema can lead to itself along millions of paths.
 pub const SCHEMA_MAX_STEPS: usize = 1_000;
+
+/// How many credentials of an MCP server a tool's result is searched for one after the other, before
+/// an automaton that finds them all at once and stays in memory is worth it.
+pub const MCP_SECRETS_ONE_BY_ONE: usize = 8;
 
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.

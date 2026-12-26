@@ -164,8 +164,9 @@ pub async fn run(
             Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
-            Input::Write(args) => blocking(move || write::run(args, &ctx)).await,
-            Input::Edit(args) => blocking(move || edit::run(args, &ctx)).await,
+            input @ (Input::Write(_) | Input::Edit(_)) => {
+                blocking(move || Ok(change(input, &ctx, &cancel))).await
+            }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
                 Err("This tool does not run here".into())
@@ -175,6 +176,19 @@ pub async fn run(
     let result = tokio::select! {
         result = work => result,
         () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
+    };
+    result.unwrap_or_else(failure)
+}
+
+/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks.
+pub fn change(input: Input, ctx: &ToolContext, cancel: &CancelSignal) -> ToolOutput {
+    if cancel.is_cancelled() {
+        return failure("Operation aborted".into());
+    }
+    let result = match input {
+        Input::Write(args) => write::run(args, ctx),
+        Input::Edit(args) => edit::run(args, ctx),
+        _ => unreachable!("only a `write` or an `edit` changes a file"),
     };
     result.unwrap_or_else(failure)
 }
@@ -253,7 +267,11 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
 /// A path under `root` as the search tools print it: relative, with `/` between parts.
 fn relative(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
-    relative.to_string_lossy().replace('\\', "/")
+    // First, because it checks 16 bytes at a time and `to_string_lossy` 1.
+    match relative.to_str() {
+        Some(text) => text.replace('\\', "/"),
+        None => relative.to_string_lossy().replace('\\', "/"),
+    }
 }
 
 /// A glob with `/` between folders. On Windows a model also writes `\`, which elsewhere escapes

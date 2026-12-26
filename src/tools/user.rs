@@ -53,6 +53,8 @@ pub struct Reply {
     pub order: u64,
     /// The client said that the user gave the answers.
     pub by_user: bool,
+    /// The client said that someone else did, such as another agent.
+    pub by_other: bool,
     /// One per question, or several where it takes several, and none for one left blank.
     pub answers: Vec<Vec<String>>,
 }

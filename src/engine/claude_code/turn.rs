@@ -651,9 +651,11 @@ impl<S: Sink> Turn<'_, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: None,
-                claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
-                    resume_at: point.line.clone(),
-                    claude_session_id: point.session.clone(),
+                claude: point.filter(|_| state.in_step).map(|point| {
+                    Box::new(ClaudeTurn {
+                        resume_at: point.line.clone(),
+                        claude_session_id: point.session.clone(),
+                    })
                 }),
             }
         };
@@ -744,7 +746,7 @@ impl<S: Sink> Turn<'_, S> {
             opening: None,
             ..asked
         });
-        records.extend(asked.map(Record::Asked));
+        records.extend(asked.map(Box::new).map(Record::Asked));
         let uuid = new_id();
         let before = before.map(|before| before.text);
         process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
@@ -1400,7 +1402,8 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
-    /// Decides whether a fetch may run. Only mode `auto` asks about one.
+    /// Decides whether a fetch may run. Mode `auto` has every one reviewed, and `ask` and `plan` ask
+    /// about one the user rejected.
     async fn fetch(
         &self,
         request_id: String,
@@ -1423,12 +1426,19 @@ impl<S: Sink> Turn<'_, S> {
             writes: 0,
             grant: None,
         };
-        let mode = self.thread.state.borrow().want.mode;
+        let (mode, rejected) = {
+            let state = self.thread.state.borrow();
+            let rejected = state.rejections.contains(&Subject::of(&asked));
+            (state.want.mode, rejected)
+        };
         let refused = match mode {
             _ if self.proposed.get() => Some(AFTER_PLAN.to_owned()),
             _ if cancel.is_cancelled() => Some(CANCELLED.to_owned()),
-            Mode::Auto => (self.granted(Callee::Unknown, &asked, check, &cancel).await).err(),
-            Mode::Ask | Mode::Full | Mode::Plan => None,
+            Mode::Ask | Mode::Plan if !rejected => None,
+            Mode::Auto | Mode::Ask | Mode::Plan => {
+                (self.granted(Callee::Unknown, &asked, check, &cancel).await).err()
+            }
+            Mode::Full => None,
         };
         if refused.is_none() {
             self.emit(Event::ToolRunning { call_id: &call.id });
@@ -1535,7 +1545,7 @@ impl<S: Sink> Turn<'_, S> {
                 if tool.id == ToolId::ProposePlan && !output.is_error {
                     self.proposed.set(true);
                 }
-                let asked = asked.map(Record::Asked).into_iter().collect();
+                let asked = asked.map(Box::new).map(Record::Asked).into_iter().collect();
                 match self.append(asked, false).await {
                     Ok(()) => output,
                     Err(broken) => failure(broken.message),
@@ -1543,7 +1553,8 @@ impl<S: Sink> Turn<'_, S> {
             } else {
                 let context = &self.thread.context;
                 let run = tools::run(call.input.clone(), call.call_id, context, cancel);
-                self.run_changing(call.input, granted, run).await
+                let is_write = matches!(call.input, Input::Write(_));
+                self.run_changing(is_write, granted, run).await
             }
         };
         let lane = match callee {
@@ -1874,12 +1885,12 @@ fn failed(result: ResultLine, live: &Live) -> Failure {
         ErrorClass::Auth
     } else if refused && (live.limit.is_some() || text.starts_with("You've hit your")) {
         ErrorClass::UsageLimit
-    } else if result.terminal_reason.as_deref() == Some("prompt_too_long") {
+    } else if let Some("prompt_too_long" | REFILLED) = result.terminal_reason.as_deref() {
         ErrorClass::ContextOverflow
     } else {
         match status {
             Some(429) => ErrorClass::RateLimit,
-            Some(503 | 529) => ErrorClass::Overloaded,
+            Some(500 | 502 | 503 | 504 | 529) => ErrorClass::Overloaded,
             _ => ErrorClass::Internal,
         }
     };

@@ -15,12 +15,11 @@ use std::ffi::OsString;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -350,7 +349,16 @@ impl Process {
                     executable(claude).to_string_lossy()
                 )),
             ),
-            _ => StartError::Failed(unavailable(format!("Claude Code did not start: {error}."))),
+            kind => StartError::Failed(Failure {
+                // An update writes the program, or the machine is out of processes or memory.
+                retryable: matches!(
+                    kind,
+                    io::ErrorKind::ExecutableFileBusy
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::OutOfMemory
+                ),
+                ..unavailable(format!("Claude Code did not start: {error}."))
+            }),
         })?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -419,9 +427,10 @@ impl Process {
                 Err(StartError::Failed(failure))
             }
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(StartError::Failed(unavailable(
-                "Claude Code did not finish starting in time.".to_owned(),
-            ))),
+            Err(_) => Err(StartError::Failed(Failure {
+                retryable: true,
+                ..unavailable("Claude Code did not finish starting in time.".to_owned())
+            })),
         }
     }
 
@@ -459,7 +468,11 @@ impl Process {
                     } else if reason.contains("No message found") {
                         StartError::NoLine
                     } else {
-                        StartError::Failed(exited(&reason))
+                        StartError::Failed(Failure {
+                            // A broken install ends like this at every start.
+                            retryable: about.is_some(),
+                            ..exited(&reason)
+                        })
                     });
                 }
             }
@@ -825,21 +838,26 @@ fn signed_out(message: String) -> Failure {
     }
 }
 
+/// The failure of a Claude Code that does not work until the user changes something.
 fn unavailable(message: String) -> Failure {
     Failure {
         class: ErrorClass::ClaudeUnavailable,
         message,
-        retryable: true,
+        retryable: false,
         reset_at: None,
     }
 }
 
 /// The failure of an exit whose stderr ended in `reason`.
 fn exited(reason: &str) -> Failure {
-    unavailable(match reason.lines().next_back() {
+    let message = match reason.lines().next_back() {
         Some(line) => format!("Claude Code exited: {}.", line.trim_end_matches('.')),
         None => "Claude Code exited.".to_owned(),
-    })
+    };
+    Failure {
+        retryable: true,
+        ..unavailable(message)
+    }
 }
 
 /// The `claude` to run: `CIELR_CLAUDE_PATH`, else the one on `PATH`.
@@ -998,7 +1016,7 @@ pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
     let mut command = Command::new(executable(claude));
     environment(&mut command, claude);
     command.arg("--version").stdin(Stdio::null());
-    let printed = command.into_std().output().ok()?;
+    let printed = command.output().ok()?;
     match supported(Some(&String::from_utf8_lossy(&printed.stdout))) {
         Err(StartError::Refused(_, failure)) => Some(failure.message),
         _ => None,
@@ -1006,11 +1024,11 @@ pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
 }
 
 /// The command of Claude Code's own `claude auth <action>`, for a terminal.
-pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
+pub fn auth_command(action: &str, claude: &ClaudeEnv) -> Command {
     let mut command = Command::new(executable(claude));
     environment(&mut command, claude);
     command.args(["auth", action]);
-    command.into_std()
+    command
 }
 
 /// The failure when this process has one of `CONFLICTING_ENV`.
