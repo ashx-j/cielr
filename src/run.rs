@@ -66,6 +66,7 @@ use crate::prompt::instructions::Homes;
 #[cfg(unix)]
 use crate::signals::Signals;
 use crate::status::Route;
+use crate::tasks;
 use crate::tools::Content;
 use print::PrintHome;
 
@@ -443,7 +444,7 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     let mut signals = Signals::handle(&[libc::SIGTERM, libc::SIGINT])?;
     Ok(async move {
         signals.next().await;
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             signals.next().await;
             exit_at_second_signal();
         });
@@ -458,7 +459,7 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
     Ok(async move {
         ctrl_c.recv().await;
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             ctrl_c.recv().await;
             exit_at_second_signal();
         });

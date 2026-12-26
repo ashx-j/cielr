@@ -683,9 +683,10 @@ async fn with_wait<T>(step: impl Future<Output = T>) -> (T, bool) {
 }
 
 /// Inlined, so that a large step is made on the heap and no stack frame holds it. A process keeps
-/// every stack page it ever reached.
+/// every stack page it ever reached. The box hides the step's type, so the code of a step that few
+/// turns take also stays out of its caller's, which every turn loads.
 #[inline(always)]
-fn on_heap<'f, T>(step: impl Future<Output = T> + 'f) -> Pin<Box<dyn Future<Output = T> + 'f>> {
+pub fn on_heap<'f, T>(step: impl Future<Output = T> + 'f) -> Pin<Box<dyn Future<Output = T> + 'f>> {
     Box::pin(step)
 }
 

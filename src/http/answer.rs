@@ -11,6 +11,7 @@ use super::connection::Connection;
 use super::head::{Head, Headers};
 use super::{Error, Home};
 use crate::limits::HTTP_READS_AT_DROP_MAX;
+use crate::tasks;
 
 pub struct Answer {
     head: Head,
@@ -120,7 +121,7 @@ impl Answer {
     pub fn finish(mut self, limit: Duration) {
         self.read_what_arrived();
         if self.connection.is_some() && self.home.is_some() {
-            tokio::spawn(tokio::time::timeout(limit, async move {
+            tasks::spawn(tokio::time::timeout(limit, async move {
                 while let Ok(Some(_)) = self.chunk().await {}
             }));
         }
