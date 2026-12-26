@@ -180,6 +180,10 @@ struct Slab {
 
 /// The head of a chunk, at its start. Threads read `part` without the lock of the part, so a
 /// reference may only cover 1 of the other fields, never the whole head.
+///
+/// Every block needs the fields before `slabs`, which has 14 KiB. In this order they share the first
+/// page with the slabs of the first pages. The compiler would put `slabs` first, and use 1 page more.
+#[repr(C)]
 struct Chunk {
     next: *mut Chunk,
     free_pages: usize,
@@ -188,10 +192,10 @@ struct Chunk {
     kept: Bits,
     /// For each page of a slab, the slab's first page.
     slab_of: [u8; PAGES],
-    /// For each first page of a slab.
-    slabs: [Slab; PAGES],
     /// The part of the heap it belongs to, as long as it exists.
     part: u8,
+    /// For each first page of a slab.
+    slabs: [Slab; PAGES],
 }
 
 /// A part of the heap.
