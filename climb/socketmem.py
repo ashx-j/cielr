@@ -103,7 +103,7 @@ def report(checkout, plays=9):
     totals = sizes(checkout, plays, f"shipped={shipped}")
     layout.HERE = folder
     marked = sizes(checkout, plays, f"with symbols={program.path}")
-    sections = [(int(a, 16), int(s, 16), n) for n, a, s in re.findall(r"\] (\S+) +\S+ +(\w+) +\w+ +(\w+)", "\n".join(program.readelf("-S"))) if int(a, 16)]
+    sections = [(int(a, 16), int(s, 16), n) for n, a, s in re.findall(r"\[ *\d+\] (\S+) +\S+ +(\w+) +\w+ +(\w+)", "\n".join(program.readelf("-S"))) if int(a, 16)]
     ran = {way: set(layout.session(program, f"memory-{way}")) for way in ("off", "on")}
     read = {way: layout.reads(program, places, f"memory-{way}") for way in ("off", "on")}
     json.dump({"ran": {w: sorted(v) for w, v in ran.items()}, "read": {w: [*v] for w, v in read.items()}, "marked": marked, "totals": totals,
