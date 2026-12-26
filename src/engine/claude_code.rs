@@ -753,7 +753,11 @@ impl Inner {
                 None
             }
         };
-        self.lock_log().await?;
+        match self.lock_log().await {
+            // The wait for the lock goes on after a cancel, or `State::moved` would be lost.
+            Err(_) if turn.cancel.is_cancelled() => return Ok(Stop::Cancelled),
+            locked => locked?,
+        }
         if matches!(work, Work::Wake) && turn.ends_silently(wake).await? {
             return Ok(match turn.cancel.is_cancelled() {
                 true => Stop::Cancelled,
