@@ -14,6 +14,7 @@ Numbers of the exam. "Now" is an estimate for 545c2f96, whose exam still runs.
 Known floors: the bodies (346 MB) cost at least 219 ms of CPU, 6,000 paced pieces 246 to 456 ms on top. 77% of the paced pieces are tool arguments.
 
 - `costs-mix.md`: where level 3's CPU goes in the exam's mix.
+- `tool-table.md`: what 1 call of each tool costs in 3 real folders, and in which step.
 - `inventory.md`, `inventory-2.md`: what an open thread holds.
 - `live-plan.md`: the WebSocket mode that sends only new items.
 - `climb-log.md`: every attempt so far, also the rejected ones.
