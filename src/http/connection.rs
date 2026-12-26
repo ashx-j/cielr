@@ -148,6 +148,27 @@ impl Connection {
         }
     }
 
+    /// Sends what is queued, and keeps what arrives meanwhile.
+    pub fn poll_flushed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match self.poll_fill(cx) {
+                Poll::Ready(Ok(0)) => {
+                    let why = "the server closed the connection";
+                    return Poll::Ready(Err(self.ended_early(why)));
+                }
+                Poll::Ready(Ok(_)) if self.unread.len() > HTTP_EARLY_ANSWER_MAX_BYTES => {
+                    return Poll::Ready(Err(io::Error::other("too much to read")));
+                }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending if self.link.is_flushed() && self.failed.is_none() => {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
     /// The head of the answer, after any interim ones.
     pub fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Head>> {
         loop {

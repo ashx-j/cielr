@@ -32,6 +32,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::{Credentials, ErrorClass, ModelError, ReadStored, Stored};
 
+mod socket;
+
+pub use socket::{Came, Shake, a_moment};
+
 /// Answers with an event stream of `start` and then comments, until the client goes away. Windows
 /// has the next ones ready at each read. On Linux a client finds short pauses.
 pub fn send_comments(mut stream: std::net::TcpStream, start: &str) {
@@ -56,6 +60,8 @@ pub enum Reply {
     Close,
     /// Never answer, not even the head.
     Hang,
+    /// These texts as they are, on a WebSocket. The others get the ids of their response there.
+    Texts(Vec<String>),
 }
 
 /// A part of a `Reply::Sse` body.
@@ -68,6 +74,8 @@ pub enum Part {
     Hang,
     /// Close the connection in the middle of the body.
     Cut,
+    /// On a WebSocket, send a ping and wait for its answer.
+    Ping,
 }
 
 impl Reply {
@@ -158,6 +166,7 @@ pub struct Seen {
     /// In the order sent, names in lowercase.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub came: Came,
 }
 
 impl Seen {
@@ -174,6 +183,14 @@ struct Shared {
     answer: Answer,
     seen: Vec<Seen>,
     first: Option<Box<First>>,
+    shakes: VecDeque<Shake>,
+    handshakes: usize,
+    forgets: bool,
+    /// WebSockets that are open now.
+    open: usize,
+    /// See `FakeServer::compares`.
+    compares: bool,
+    refused: Option<Reply>,
 }
 
 /// See `FakeServer::answer_first`.
@@ -219,6 +236,12 @@ impl FakeServer {
             answer,
             seen: Vec::new(),
             first: None,
+            shakes: VecDeque::new(),
+            handshakes: 0,
+            forgets: false,
+            open: 0,
+            compares: crate::identity::uses_websocket(),
+            refused: None,
         }));
         let accepting = shared.clone();
         tokio::spawn(async move {
@@ -259,31 +282,46 @@ impl FakeServer {
     }
 }
 
+/// Notes `seen` and gives its number and what it gets.
+fn next_reply(shared: &Mutex<Shared>, seen: Seen) -> (usize, Reply) {
+    let mut shared = shared.lock().expect("no test panicked");
+    if let Some(refused) = shared.refused.take() {
+        let last = shared.seen.len() - 1;
+        if seen.body == shared.seen[last].body {
+            shared.seen[last] = seen;
+            return (last + 1, refused);
+        }
+    }
+    shared.seen.push(seen);
+    let Shared {
+        answer,
+        seen,
+        first,
+        ..
+    } = &mut *shared;
+    let reply = first.as_ref().and_then(|first| first(seen));
+    let reply = reply.unwrap_or_else(|| answer(&seen[seen.len() - 1]));
+    (seen.len(), reply)
+}
+
 async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     while let Some((method, path, headers, body)) = read_request(&mut read).await {
-        let head = method == "HEAD";
-        let reply = {
-            let mut shared = shared.lock().expect("no test panicked");
-            let seen = Seen {
-                connection,
-                method,
-                path,
-                headers,
-                body,
-            };
-            shared.seen.push(seen);
-            let Shared {
-                answer,
-                seen,
-                first,
-            } = &mut *shared;
-            let first = first.as_ref().filter(|_| !head);
-            let reply = first.and_then(|first| first(seen));
-            reply.or_else(|| (!head).then(|| answer(&seen[seen.len() - 1])))
+        let seen = Seen {
+            connection,
+            method,
+            path,
+            headers,
+            body,
+            came: Came::OverHttp,
         };
-        let Some(reply) = reply else {
+        if seen.header("upgrade").is_some() {
+            let _ = socket::serve(read, write, seen, &shared).await;
+            return;
+        }
+        if seen.method == "HEAD" {
+            shared.lock().expect("no test panicked").seen.push(seen);
             if write
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
                 .await
@@ -292,8 +330,11 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                 return;
             }
             continue;
-        };
+        }
+        let is_openai = seen.path.ends_with("/responses");
+        let (_, reply) = next_reply(&shared, seen);
         match reply {
+            Reply::Texts(_) => unreachable!("a reply for a WebSocket"),
             Reply::Close => return,
             Reply::Hang => std::future::pending::<()>().await,
             Reply::Status {
@@ -325,6 +366,9 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                 let count = parts.len();
                 let mut ended = false;
                 for (index, part) in parts.into_iter().enumerate() {
+                    if is_openai && index + 1 == count {
+                        socket::opened(&shared).await;
+                    }
                     match part {
                         Part::Bytes(bytes) => {
                             let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
@@ -341,6 +385,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                         Part::Delay(wait) => tokio::time::sleep(wait).await,
                         Part::Hang => std::future::pending::<()>().await,
                         Part::Cut => return,
+                        Part::Ping => unreachable!("a part for a WebSocket"),
                     }
                 }
                 if !ended && write.write_all(b"0\r\n\r\n").await.is_err() {

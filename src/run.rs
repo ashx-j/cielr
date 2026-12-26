@@ -299,6 +299,7 @@ async fn run_native(
         api,
         url: responses::url(api).map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
+        websocket: identity::uses_websocket(),
     };
     let threads = sign_in.clone();
     let engine = Native::new(config, http, move |registration| {

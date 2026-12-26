@@ -48,6 +48,9 @@ pub(super) struct Items {
     with_images: Vec<(usize, LogSlice)>,
     /// The image files left out of the request.
     left_out: HashSet<String>,
+    /// How many items an earlier response must hold for a request to go on from it. The last one
+    /// that changes a setting is among them, so what changes goes out in a whole request.
+    pub(super) settled: usize,
 }
 
 impl Items {
@@ -58,11 +61,13 @@ impl Items {
             list: Vec::with_capacity(history.entries().len()),
             with_images: Vec::new(),
             left_out: left_out(history.entries()),
+            settled: 0,
         };
         for entry in history.entries() {
             if let Record::Config(body) = &entry.record {
                 if is_taken_level(body, &takes) {
                     items.list.push(InputItem::Raw(body.clone()));
+                    items.settled = items.list.len();
                 }
                 continue;
             }
@@ -78,6 +83,9 @@ impl Items {
                 _ => None,
             };
             items.list.push(InputItem::Logged { slice, kind });
+            if matches!(entry.record, Record::ToolsOffered(_)) {
+                items.settled = items.list.len();
+            }
         }
         items
     }

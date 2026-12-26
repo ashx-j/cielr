@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
@@ -40,6 +40,40 @@ pub struct LogFile {
     file: File,
     /// Whether `cached::read` may read it.
     never_waits: bool,
+    /// What cielR left, from the first `is_as_left` on.
+    left: Mutex<Option<Left>>,
+}
+
+/// A log after cielR last wrote to it or looked at it.
+#[derive(Debug)]
+struct Left {
+    look: Option<Look>,
+    /// Something else wrote to it before that.
+    touched: bool,
+}
+
+/// What a write to a file changes.
+#[derive(Debug, PartialEq)]
+struct Look {
+    len: u64,
+    modified: SystemTime,
+    /// Nobody can set this time back.
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Look {
+    fn of(file: &File) -> Option<Look> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        Some(Look {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
 impl LogFile {
@@ -53,7 +87,45 @@ impl LogFile {
             path,
             never_waits: cached::never_waits(&file),
             file,
+            left: Mutex::new(None),
         }
+    }
+
+    fn left(&self) -> MutexGuard<'_, Option<Left>> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether only cielR wrote to the file since the last call. `false` at the first one. A write that
+    /// leaves the length and falls into the same step of the file system's clock as cielR's last one
+    /// does not show. Whoever gets `false` has to read what it needs again.
+    pub fn is_as_left(&self) -> bool {
+        let (mut left, look) = (self.left(), Look::of(&self.file));
+        let same = (left.as_ref()).is_some_and(|left| !left.touched && left.look == look);
+        *left = Some(Left {
+            touched: look.is_none(),
+            look,
+        });
+        same
+    }
+
+    /// Whether `is_as_left` may run where nothing may wait.
+    pub fn never_waits(&self) -> bool {
+        self.never_waits
+    }
+
+    /// Runs a `write` of cielR's own, after which the file ends at `end`.
+    fn own_write(&self, end: u64, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut left = self.left();
+        let Some(left) = &mut *left else {
+            return write();
+        };
+        let before = Look::of(&self.file);
+        let written = write();
+        let after = Look::of(&self.file);
+        let is_whole = written.is_ok() && after.as_ref().is_some_and(|look| look.len == end);
+        left.touched |= before != left.look || !is_whole;
+        left.look = after;
+        written
     }
 
     pub fn path(&self) -> &Path {
@@ -617,6 +689,11 @@ impl History<LogItem> {
         self.log.as_ref().expect("`lock` opened the log")
     }
 
+    /// The file that requests read.
+    pub fn file(&self) -> Arc<LogFile> {
+        self.locked().clone()
+    }
+
     /// `item` for a request, which reads it as it goes out. Only once `lock` wrote what loading
     /// made.
     pub fn slice(&self, item: &LogItem) -> LogSlice {
@@ -855,12 +932,14 @@ impl LogWriter {
         if lines.len() > limits::LOG_LINE_MAX_BYTES {
             return Err(io::Error::other("the new lines are too long"));
         }
-        if let Err(error) = write(&self.log, &lines, self.committed) {
+        let end = self.committed + lines.len() as u64;
+        let write = || write(&self.log, &lines, self.committed);
+        if let Err(error) = self.log.own_write(end, write) {
             self.broken = self.log.file.set_len(self.committed).is_err();
             return Err(error);
         }
         history.push(records, &lines, self.committed);
-        self.committed += lines.len() as u64;
+        self.committed = end;
         if len > self.committed {
             self.cut();
         }

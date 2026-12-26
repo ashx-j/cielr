@@ -574,7 +574,7 @@ fn a_large_tool_result_in_the_kept_tail_keeps_its_start_and_end() {
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const REMOVED: &str = "[An image was here. A compaction removed it.]";
 
-fn write_png(scratch: &Scratch, name: &str) {
+pub(super) fn write_png(scratch: &Scratch, name: &str) {
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG)
         .unwrap();

@@ -6,6 +6,7 @@
 //!   `answer` hands it out.
 //! - `upload` sends a request body while it is written.
 //! - `ahead` opens a connection before its request is ready.
+//! - `socket` is the WebSocket that a connection can become.
 //!
 //! A request runs only while its caller waits for it, who sets the deadlines. An idle connection
 //! stays open until its next use or until the server closes it, which is all that a task waits
@@ -24,6 +25,7 @@ mod link;
 mod proxy;
 #[cfg(test)]
 mod recorder;
+mod socket;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -45,6 +47,9 @@ use tokio::time::{Instant, timeout};
 pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
+#[cfg(test)]
+pub use socket::accept as accept_key;
+pub use socket::{Socket, Upgraded};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
 pub use url::{BadUrl, Url, file_url};
 
@@ -86,8 +91,14 @@ struct Waiting {
     offer: oneshot::Sender<Connection>,
 }
 
-/// Stops a task when nobody needs it any more.
-struct Stop(AbortHandle);
+/// Stops a task when it is dropped.
+pub struct Stop(AbortHandle);
+
+impl Stop {
+    pub fn new(task: AbortHandle) -> Stop {
+        Stop(task)
+    }
+}
 
 impl Drop for Stop {
     fn drop(&mut self) {
