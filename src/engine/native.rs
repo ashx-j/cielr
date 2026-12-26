@@ -95,7 +95,7 @@ use crate::limits::{
 };
 use crate::mcp;
 use crate::mcp::client::HttpClients;
-use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{self, Found, Offers, Servers, Toolbox};
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
@@ -948,8 +948,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.resumed.set(true);
     }
 
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
-        self.mcp.set_servers(servers);
+    fn set_mcp_servers(&self, servers: Servers) {
+        self.mcp.activate(servers);
         self.mcp.use_folders(mcp::user::Folders {
             home: self.shared.config.home.clone(),
             cwd: self.context.cwd.clone(),

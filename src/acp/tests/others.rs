@@ -1,6 +1,7 @@
 //! What cielR does only for clients other than Ciel.
 
 use super::*;
+use crate::mcp::testkit::{starts, stdio_entry};
 
 /// The content of each update of a running call without a status.
 fn printed(lines: &[Value]) -> Vec<String> {
@@ -53,4 +54,97 @@ fn a_running_command_shows_the_end_of_its_output_but_not_to_ciel() {
             acp.end().await;
         });
     }
+}
+
+#[test]
+fn a_clients_stdio_and_http_servers_are_like_the_users_own() {
+    let scratch = Scratch::new();
+    let log = scratch.dir.join("starts");
+    let mut stdio = stdio_entry(&log);
+    let variables = stdio["env"].as_object().unwrap().iter();
+    let variables: Vec<Value> = variables
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    (stdio["name"], stdio["env"]) = (json!("files"), variables.into());
+    run(LIMIT, async {
+        let tools = r#"[{"name":"look","description":"Looks.","inputSchema":{"type":"object"}}]"#;
+        let web = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let http = json!({"type": "http", "name": "web", "url": web.url(), "headers": []});
+        let call = |namespace: &str, name: &str, arguments: Value| json!({"namespace": namespace, "name": name, "arguments": arguments});
+        let both = || {
+            let calls = [("files", "echo"), ("web", "look")];
+            json!(calls.map(|(server, tool)| call(server, tool, json!({}))))
+        };
+        let find = call("mcp", "find_tools", json!({"query": "echo look"}));
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find])),
+            calls_reply(1, both()),
+            text_reply("Done."),
+            calls_reply(3, both()),
+            text_reply("Done."),
+            calls_reply(5, both()),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let new = json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": [stdio, http]}});
+        acp.send(&[new]).await;
+        let session = acp.next().await["result"]["sessionId"].clone();
+        let session = session.as_str().unwrap();
+        acp.next().await;
+
+        acp.send(&[prompt_request(2, session, "Look.")]).await;
+        for title in ["files.echo", "web.look"] {
+            let asked = acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["title"], title);
+            acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        }
+        acp.next_where(|line| line["id"] == 2).await;
+        let child = *starts(&log).last().unwrap();
+
+        // The allow holds, and the child runs on when the client sends the same servers again.
+        let resume = |servers: Value| {
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/resume",
+                "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": servers}})
+        };
+        acp.send(&[prompt_request(4, session, "Again.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 4).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        let calls = web
+            .methods()
+            .into_iter()
+            .filter(|method| method == "tools/call");
+        assert_eq!(calls.count(), 2);
+        acp.send(&[resume(json!([stdio, http]))]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.next().await;
+        acp.send(&[prompt_request(5, session, "Again.")]).await;
+        // The resume ended the allows.
+        for _ in 0..2 {
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        }
+        acp.next_where(|line| line["id"] == 5).await;
+        assert_eq!(starts(&log).last(), Some(&child));
+        assert!(!dead(child));
+
+        // One that the client still sends runs on when another is gone.
+        acp.send(&[resume(json!([stdio]))]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.prompt(7, session, "With 1.").await;
+        assert_eq!(starts(&log).last(), Some(&child));
+        assert!(!dead(child));
+
+        acp.send(&[resume(json!([]))]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.prompt(6, session, "Without them.").await;
+        while !dead(child) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        acp.end().await;
+    });
 }

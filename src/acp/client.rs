@@ -231,17 +231,17 @@ impl ForkSessionRequest {
     }
 }
 
-/// An MCP server of an activation. cielR uses HTTP servers only. Any other kind (stdio, SSE)
-/// is kept by name for the warning cielR writes on stderr. An HTTP entry cielR cannot read
-/// fails the activation.
+/// An MCP server of an activation. Any other kind, such as SSE, is kept by name for the warning cielR
+/// writes on stderr. An entry of the 2 kinds that cielR cannot read fails the activation.
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(untagged))]
 pub enum McpServer {
     Http(HttpMcpServer),
+    /// ACP sends it without a `type`.
+    Stdio(StdioMcpServer),
     Other {
-        /// `None` for stdio, which ACP sends without a `type`.
         #[cfg_attr(test, serde(rename = "type"))]
-        kind: Option<String>,
+        kind: String,
         name: String,
     },
 }
@@ -251,19 +251,21 @@ impl<'de> Deserialize<'de> for McpServer {
         #[derive(Deserialize)]
         struct Other {
             #[serde(rename = "type")]
-            kind: Option<String>,
+            kind: String,
             name: String,
         }
 
         // Activations are rare, so reading the entry twice through a `Value` costs nothing.
         let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("type").and_then(|kind| kind.as_str()) == Some("http") {
-            return serde_json::from_value(value)
-                .map(Self::Http)
-                .map_err(D::Error::custom);
+        let kind = value.get("type").and_then(|kind| kind.as_str());
+        match kind {
+            Some("http") => serde_json::from_value(value).map(Self::Http),
+            None | Some("stdio") => serde_json::from_value(value).map(Self::Stdio),
+            Some(_) => {
+                serde_json::from_value(value).map(|Other { kind, name }| Self::Other { kind, name })
+            }
         }
-        let Other { kind, name } = serde_json::from_value(value).map_err(D::Error::custom)?;
-        Ok(Self::Other { kind, name })
+        .map_err(D::Error::custom)
     }
 }
 
@@ -277,7 +279,19 @@ pub struct HttpMcpServer {
     pub url: String,
     /// Sent unchanged with every request to the server, and never stored.
     #[serde(default)]
-    pub headers: Vec<HttpHeader>,
+    pub headers: Vec<NamedValue>,
+}
+
+/// An MCP server cielR starts.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct StdioMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<NamedValue>,
 }
 
 /// `"type": "http"`.
@@ -288,10 +302,10 @@ enum HttpKind {
     Http,
 }
 
-/// One header of an HTTP MCP server.
+/// One header of an HTTP MCP server, or a variable of a stdio one.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-pub struct HttpHeader {
+pub struct NamedValue {
     pub name: String,
     pub value: String,
 }
@@ -629,12 +643,12 @@ mod tests {
     }
 
     #[test]
-    fn mcp_servers_other_than_http_are_kept_by_name_and_a_bad_http_entry_fails() {
-        let stdio = r#"{"name": "files", "command": "mcp-files", "args": [], "env": []}"#;
-        let Ok(McpServer::Other { kind: None, name }) = serde_json::from_str(stdio) else {
-            panic!("a stdio server is not Other");
+    fn mcp_servers_of_an_unknown_kind_are_kept_by_name_and_a_bad_http_entry_fails() {
+        let sse = r#"{"type": "sse", "name": "files", "url": "http://a.example/", "headers": []}"#;
+        let Ok(McpServer::Other { kind, name }) = serde_json::from_str(sse) else {
+            panic!("an SSE server is not Other");
         };
-        assert_eq!(name, "files");
+        assert_eq!((kind.as_str(), name.as_str()), ("sse", "files"));
         let no_url = r#"{"type": "http", "name": "ciel", "headers": []}"#;
         assert!(serde_json::from_str::<McpServer>(no_url).is_err());
     }

@@ -4,7 +4,7 @@
 //!
 //! An engine keeps one `Toolbox` per thread:
 //!
-//! 1. Each activation gives it the servers with `set_servers`, which sends nothing.
+//! 1. Each activation gives it the servers with `activate`, which sends nothing.
 //! 2. Under the session lock, `restore` takes the tools the thread's log says it was offered. A
 //!    thread keeps those whether or not a server still lists them.
 //! 3. When a turn starts, `connect` lists the servers that have no list yet. After each round
@@ -18,7 +18,8 @@
 //!
 //! 5. When the thread closes, `close` ends the servers' sessions and stops their children.
 //!
-//! The user's own servers (`user`) join with `use_folders`. `connect` reads their files once and
+//! The user's own servers (`user`) join with `use_folders`, and those of a client other than Ciel join
+//! them with `activate`. `connect` reads their files once and
 //! offers the model `find_tools`, which it answers itself. The next `find_new` returns what a
 //! search found. The engine calls `approve` before `call`, which asks the user about a server
 //! that a project's file brought. Such a server never has Ciel's trust: `find` gives that to
@@ -34,6 +35,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::time::timeout;
 
@@ -49,8 +51,8 @@ use crate::tools::{CancelSignal, ToolOutput, failure};
 
 /// The namespace of Ciel's tools, and the name Ciel gives its server in every activation
 /// (`packages/provider-acp/src/server/adapter.ts`, `acpMcpContext`). It sends no other server.
-/// Its tools run without a permission, so a server of the user's own must never get this name, nor
-/// does the name give any other client's server that.
+/// Its tools run without a permission, so no server of the user's own or of another client gets this
+/// name.
 pub const CIEL: &str = "ciel";
 
 /// The namespace of cielR's `find_tools`.
@@ -59,13 +61,18 @@ pub const SEARCH: &str = "mcp";
 /// Ciel's tool that makes its server list more tools.
 const TOOL_SEARCH: &str = "tool_search";
 
-/// An HTTP server of an activation. Its headers are never stored.
+/// An HTTP server that Ciel sent with an activation. Its headers are never stored.
 pub struct HttpServer {
     pub name: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// Ciel sent it. Only then do the tools of the namespace `CIEL` have Ciel's trust.
-    pub from_ciel: bool,
+}
+
+/// The servers of an activation.
+pub enum Servers {
+    Ciel(Vec<HttpServer>),
+    /// Of any other client, by name, each as an entry of an `mcp.json`. They count as the user's own.
+    Client(Vec<(String, Value)>),
 }
 
 /// The tools of one namespace.
@@ -156,7 +163,6 @@ pub struct Call<'a> {
 
 struct Server {
     namespace: String,
-    from_ciel: bool,
     client: Client,
     /// The names of the tools it owns: it was the first of its namespace to list them. Their
     /// definitions come from it, and their calls go to it.
@@ -169,7 +175,7 @@ struct Server {
 
 impl Server {
     fn is_ciels(&self) -> bool {
-        self.from_ciel && self.namespace == CIEL
+        self.namespace == CIEL
     }
 }
 
@@ -184,10 +190,13 @@ pub struct Toolbox {
     servers: RefCell<Rc<[Server]>>,
     /// Every tool the thread is offered, with the latest definition a server gave.
     offers: RefCell<Offers>,
-    /// Where the user's servers are read from, until the first `connect` did.
+    /// Where the user's servers are read from.
     folders: RefCell<Option<Folders>>,
-    has_folders: Cell<bool>,
-    user: RefCell<Rc<[UserServer]>>,
+    /// What a client other than Ciel sent.
+    sent: RefCell<Vec<(String, Value)>>,
+    /// The next `connect` reads the user's servers.
+    unread: Cell<bool>,
+    user: RefCell<Rc<[Rc<UserServer>]>>,
     /// What searches found and no `find_new` returned yet.
     found: RefCell<Offers>,
 }
@@ -203,7 +212,8 @@ impl Toolbox {
             servers: RefCell::new(Rc::new([])),
             offers: RefCell::default(),
             folders: RefCell::default(),
-            has_folders: Cell::new(false),
+            sent: RefCell::default(),
+            unread: Cell::new(false),
             user: RefCell::new(Rc::new([])),
             found: RefCell::default(),
         }
@@ -212,8 +222,22 @@ impl Toolbox {
     /// Adds the user's own servers. The first `connect` reads their files. A later activation
     /// changes nothing, so a running child and the user's answers stay.
     pub fn use_folders(&self, folders: Folders) {
-        if !self.has_folders.replace(true) {
-            self.folders.replace(Some(folders));
+        if self.folders.replace(Some(folders)).is_none() {
+            self.unread.set(true);
+        }
+    }
+
+    /// Takes the servers of an activation. When a client other than Ciel sends others than before, the
+    /// next `connect` reads the user's files again too.
+    pub fn activate(&self, servers: Servers) {
+        let (own, sent) = match servers {
+            Servers::Ciel(servers) => (servers, Vec::new()),
+            Servers::Client(sent) => (Vec::new(), sent),
+        };
+        self.set_servers(own);
+        if *self.sent.borrow() != sent {
+            self.sent.replace(sent);
+            self.unread.set(true);
         }
     }
 
@@ -229,7 +253,7 @@ impl Toolbox {
         self
     }
 
-    /// Replaces the servers with an activation's. Sends nothing to those. A server whose name,
+    /// Replaces the servers Ciel sent. Sends nothing to those. A server whose name,
     /// URL or headers cannot be used is left out with a warning. The session of a replaced
     /// server ends with its last running call. Its new list is still due after a `tool_search`
     /// that ran before.
@@ -249,7 +273,6 @@ impl Toolbox {
             match Client::http(&self.http, &server.name, &server.url, headers, self.timing) {
                 Ok(client) => Some(Server {
                     namespace,
-                    from_ciel: server.from_ciel,
                     client,
                     owns: RefCell::default(),
                     stale: Cell::new(true),
@@ -280,11 +303,18 @@ impl Toolbox {
     /// thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
     /// turn starts.
     pub async fn connect(&self) -> Offers {
-        let folders = self.folders.borrow().clone();
+        let folders = self.folders.borrow().clone().filter(|_| self.unread.get());
         if let Some(folders) = folders {
-            let user = user::read(folders, &self.http, self.timing).await;
+            let (sent, old) = (self.sent.borrow().clone(), self.user.borrow().clone());
+            let user = user::read(folders, sent, &old, &self.http, self.timing).await;
+            for gone in old
+                .iter()
+                .filter(|old| !user.iter().any(|new| Rc::ptr_eq(old, new)))
+            {
+                gone.end_session();
+            }
             self.user.replace(user);
-            self.folders.take();
+            self.unread.set(false);
         }
         let user = self.user.borrow().clone();
         if !user.is_empty() {
@@ -391,7 +421,7 @@ impl Toolbox {
             }
         }
         let server = user.iter().find(|server| server.namespace == namespace);
-        match server.and_then(UserServer::refusal) {
+        match server.and_then(|server| server.refusal()) {
             Some(refusal) => Err(refusal.to_string()),
             None => Ok(()),
         }
@@ -476,7 +506,7 @@ impl Toolbox {
         // Each task runs on its own, so a server that hangs does not keep the others waiting.
         let ending: Vec<_> = (servers.iter())
             .filter_map(|server| server.client.end_session())
-            .chain(user.iter().filter_map(UserServer::end_session))
+            .chain(user.iter().filter_map(|server| server.end_session()))
             .collect();
         let _ = timeout(MCP_CLOSE_TIMEOUT, async {
             for task in ending {

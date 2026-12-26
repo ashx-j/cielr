@@ -2962,7 +2962,7 @@ fn ciels_tools_are_listed_after_the_first_prompt_and_run_in_plan_and_auto_withou
 }
 
 #[test]
-fn a_server_named_ciel_that_another_client_sends_runs_no_tool_without_asking() {
+fn a_server_named_ciel_that_another_client_sends_is_left_out() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let tools = r#"[{"name":"delegate_task","inputSchema":{"type":"object"}}]"#;
@@ -2982,12 +2982,10 @@ fn a_server_named_ciel_that_another_client_sends_runs_no_tool_without_asking() {
         acp.next().await;
         acp.send(&[prompt_request(3, session, "Delegate it.")])
             .await;
-        let asked = acp.next_where(asks_permission).await;
-        acp.send(&[permission_answer(&asked, "reject_once")]).await;
-        acp.next_where(|line| line["id"] == 3).await;
+        let lines = acp.lines_until(|line| line["id"] == 3).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
         acp.end().await;
-        let called = |seen: &crate::mcp::testkit::Seen| seen.method() == "tools/call";
-        assert!(!mcp.seen().iter().any(called));
+        assert!(mcp.seen().is_empty());
     });
 }
 

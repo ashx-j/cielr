@@ -61,7 +61,7 @@ impl Place {
 
     fn read(&self) -> Vec<Entry> {
         let variable = |name: &str| (name == "SET").then(|| "value".to_owned());
-        read(&self.home(), &self.project(), &variable)
+        read(&self.home(), &self.project(), Vec::new(), &variable)
     }
 
     /// A new session's toolbox, after its first `connect`.

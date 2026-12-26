@@ -56,7 +56,7 @@ use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
-use crate::mcp::toolbox::HttpServer;
+use crate::mcp::toolbox::Servers;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
@@ -151,7 +151,7 @@ pub trait Thread {
     /// Replaces the MCP servers the thread's tools come from with those of an activation, and
     /// lets the next turn read the user's own (`mcp::user`). Sends nothing: the next turn lists
     /// their tools. The thread keeps every tool it was offered.
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>);
+    fn set_mcp_servers(&self, servers: Servers);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
     /// resume restores them. While a turn runs it logs only the mode, since the turn logs the

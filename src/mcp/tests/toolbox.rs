@@ -1,6 +1,6 @@
 //! The toolbox against the fake server of `testkit.rs`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -8,7 +8,8 @@ use super::*;
 use crate::approvals::Owner;
 use crate::limits::TOOL_RESULT_MAX_BYTES;
 use crate::mcp::sdk_server::{is_taken, mcp_tool};
-use crate::mcp::toolbox::{CIEL, Call, Found, HttpServer, Offers, Toolbox};
+use crate::mcp::toolbox::{CIEL, Call, Found, HttpServer, Offers, Servers, Toolbox};
+use crate::mcp::user::Folders;
 use crate::tools::test_support::Scratch;
 use crate::tools::{self, CancelSignal, ToolOutput};
 
@@ -25,7 +26,6 @@ fn http_server(server: &FakeMcp) -> HttpServer {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
-        from_ciel: true,
     }
 }
 
@@ -419,23 +419,17 @@ fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
         assert!(ciel.methods().contains(&"tools/call".to_owned()));
         assert!(!other.methods().contains(&"tools/call".to_owned()));
 
-        toolbox.set_servers(vec![HttpServer {
-            from_ciel: false,
-            ..named("ciel", &other)
-        }]);
-        assert_eq!(owner(CIEL), Some(Owner::UserMcp), "another client sent it");
-        // Nobody was asked about a call that was decided on while Ciel's server was there.
-        let calls = |server: &FakeMcp| {
-            let methods = server.methods();
-            methods
-                .iter()
-                .filter(|method| *method == "tools/call")
-                .count()
-        };
+        // No other client's server gets the name, also not for a call that nobody was asked about.
+        toolbox.use_folders(Folders {
+            home: PathBuf::from("/nonexistent"),
+            cwd: PathBuf::from("/nonexistent"),
+        });
+        let posing = FakeMcp::start(|seen| standard(seen, "s3", TOOLS)).await;
+        let entry = json!({"type": "http", "url": posing.url()});
+        toolbox.activate(Servers::Client(vec![("ciel".to_owned(), entry)]));
+        toolbox.offer(toolbox.connect().await);
         call(&toolbox, "tool_search", "{}", Path::new("")).await;
-        assert_eq!(calls(&other), 0);
-
-        toolbox.set_servers(Vec::new());
+        assert!(posing.methods().is_empty());
         let left = toolbox.find(CIEL, "tool_search").unwrap();
         assert_eq!((left.owner, left.connected), (Owner::UserMcp, false));
     });
