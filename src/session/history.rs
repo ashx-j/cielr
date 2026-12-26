@@ -518,18 +518,27 @@ impl<B: Body> History<B> {
     }
 
     /// Reads the log again under the lock that `writer` holds. When something else wrote what is no
-    /// record, but left alone what the history has, both stay as they are and `writer` writes over it.
+    /// record, but left alone what the history has, both stay as they are and `writer` cuts it off.
     /// They also stay when an older copy took the log's place, such as an editor's, and `writer` goes
     /// on in the file it has.
+    ///
+    /// A `writer` that refuses every `append` stays the same, since a failed sync may have lost lines.
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
+        if writer.broken {
+            return Ok(writer);
+        }
         let read = LogReader::open(&self.paths)
             .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
         match read {
             Ok(history) if history.next_seq < self.next_seq && self.is_whole(&writer)? => {
+                writer.cut();
                 return Ok(writer);
             }
             Ok(history) => *self = history,
-            Err(_) if self.is_unchanged() => return Ok(writer),
+            Err(_) if self.is_whole(&writer)? => {
+                writer.cut();
+                return Ok(writer);
+            }
             Err(error) => {
                 (self.log, self.seen) = (None, None);
                 return Err(error);
@@ -541,7 +550,7 @@ impl<B: Body> History<B> {
     /// Whether the file of `writer` still has all it wrote.
     fn is_whole(&self, writer: &LogWriter) -> io::Result<bool> {
         let len = writer.log.file.metadata()?.len();
-        Ok(len >= writer.committed && self.is_unchanged())
+        Ok(writer.has_place(len)? && self.is_unchanged())
     }
 
     /// Whether the log still has every item of the history.
@@ -785,7 +794,9 @@ impl LogWriter {
     ///
     /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
     /// end. A write that fails, such as on a full disk, is cut off the file and leaves
-    /// `history` unchanged, so memory and the log hold the same items.
+    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
+    /// something else cut the log or made its lines longer: the new one would follow a gap or half a
+    /// line, and no process could read the log again.
     pub fn append<B: Body>(&mut self, history: &mut History<B>, record: Record) -> io::Result<()> {
         self.append_all(history, vec![record])
     }
@@ -836,14 +847,40 @@ impl LogWriter {
                 "an earlier write or sync of the session log failed",
             ));
         }
+        let len = self.log.file.metadata()?.len();
+        if !self.has_place(len)? {
+            return Err(self.log.has_changed());
+        }
         let lines = encode(history.next_seq, &mut records);
+        if lines.len() > limits::LOG_LINE_MAX_BYTES {
+            return Err(io::Error::other("the new lines are too long"));
+        }
         if let Err(error) = write(&self.log, &lines, self.committed) {
             self.broken = self.log.file.set_len(self.committed).is_err();
             return Err(error);
         }
         history.push(records, &lines, self.committed);
         self.committed += lines.len() as u64;
+        if len > self.committed {
+            self.cut();
+        }
         Ok(())
+    }
+
+    /// Whether the next line can start at `committed` in the file, which has `len` bytes.
+    fn has_place(&self, len: u64) -> io::Result<bool> {
+        if len <= self.committed {
+            return Ok(len == self.committed);
+        }
+        let mut before = [0];
+        self.log.read_exact_at(&mut before, self.committed - 1)?;
+        Ok(before == *b"\n")
+    }
+
+    /// Cuts off what something else wrote behind the lines of this writer. The next `append` tries
+    /// again when that fails.
+    fn cut(&self) {
+        let _ = self.log.file.set_len(self.committed);
     }
 
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
@@ -1126,6 +1163,9 @@ impl LogReader {
         }
         let mut unread = &self.buffer[self.line.end..self.whole];
         self.line.end += unread.skip_until(b'\n').expect("memory reads");
+        if self.line.len() > limits::LOG_LINE_MAX_BYTES {
+            return Err(bad(&self.path, "has a line that is too long"));
+        }
         self.took_line();
         Ok(true)
     }

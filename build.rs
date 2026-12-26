@@ -10,6 +10,8 @@ use std::{env, fs, io};
 use webpki_roots::TLS_SERVER_ROOTS;
 
 const ORDER: &str = "scripts/layout/order.txt";
+/// The constants after this title are read by some turns only, those before it by every one.
+const SOME_TURNS: &str = "# Constants the sessions read.";
 const ONE_MALLOC: &str = "scripts/one-malloc.ld";
 
 fn main() {
@@ -25,11 +27,14 @@ fn main() {
     }
     let (mut functions, mut constants, mut pointers) =
         (String::new(), String::new(), String::new());
+    let mut of_every_turn = String::new();
     let Ok(order) = fs::read_to_string(ORDER) else {
         return println!("cargo::error={ORDER} is missing, `git restore {ORDER}` gets it back");
     };
     for name in order.lines() {
-        if name.starts_with(".rodata.") {
+        if name == SOME_TURNS {
+            of_every_turn = std::mem::take(&mut constants);
+        } else if name.starts_with(".rodata.") {
             constants += &format!("*({name})\n");
         } else if name.starts_with(".data.rel.ro.") {
             pointers += &format!("*({name})\n");
@@ -41,16 +46,18 @@ fn main() {
     }
     // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
     // runs ring's, so all of it is in front of the listed functions.
-    // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
-    // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
+    // The C library's constants are the ones that are neither ring's nor in an object of `cielr`. Each
+    // connection reads ring's tables, of which one has 148 KiB, and a thread without one stays before them.
+    // cielR's own unnamed constants get new names with every change, so the list leaves them out. They
+    // come first among the `.Lanon`, and fit in 1 piece of 64 KiB when they start with it. The rest is cold.
     // A thread writes to few of its statics. The large ones it leaves alone, or rarely needs, are at the
     // ends of `.data` and `.bss`. The constants before them end with a page, because Linux would take a
     // private one to clear the rest of it.
     let order = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
-.rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
-.rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
+.rodata : {{ *(.rodata.cst* .rodata.str*)\n*(EXCLUDE_FILE(*libring*) .rodata EXCLUDE_FILE(*libring* */cielr-*.o) .rodata.*)\n{of_every_turn}*libring*:*(.rodata .rodata.*)\n{constants}}}
+.rodata.cold ALIGN(65536) : {{ *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
 }} INSERT BEFORE .gcc_except_table;
 SECTIONS {{ .data.rel.ro : {{
 {pointers}*(.data.rel.ro..Lanon.*)

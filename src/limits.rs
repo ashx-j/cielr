@@ -628,6 +628,13 @@ pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
 /// How much of a session log is read at once, while no line is longer.
 pub const LOG_READ_BYTES: usize = 64 * KIB;
 
+/// The longest line of a session log, since a `LogItem` has 32 bits for its length. Tests have a
+/// lower one, so that they need no 4 GiB.
+pub const LOG_LINE_MAX_BYTES: usize = match cfg!(test) {
+    true => 16 << 20,
+    false => u32::MAX as usize,
+};
+
 /// The entries of a native thread's history that may take memory in vain, for a compaction that
 /// follows in the log.
 pub const LOG_ENTRIES_IN_VAIN: usize = 2048;

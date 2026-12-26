@@ -819,6 +819,99 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
 }
 
 #[test]
+fn a_failed_sync_refuses_appends_also_after_the_log_was_read_again() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+        writer.fail_next_sync();
+        assert!(writer.sync().is_err());
+
+        let mut writer = history.read_again(writer).unwrap();
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let before = fs::read(&log).unwrap();
+        assert!(writer.append(&mut history, user("two")).is_err());
+        assert_eq!(fs::read(&log).unwrap(), before);
+    });
+}
+
+#[test]
+fn what_something_else_adds_to_an_open_log_is_cut_off() {
+    within(LIMIT, || {
+        let long = format!("{}\n", "junk ".repeat(2000));
+        for (added, read_again) in [
+            ("\n", false),
+            ("no whole line", false),
+            (&long, false),
+            (&long, true),
+        ] {
+            let home = TempHome::new();
+            let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+            let log = Paths::new(&home, "s1").unwrap().log();
+            let mut expected = fs::read(&log).unwrap();
+            append_raw(&log, added.as_bytes());
+            if read_again {
+                writer = history.read_again(writer).unwrap();
+                assert_eq!(fs::read(&log).unwrap(), expected);
+            }
+
+            writer.append(&mut history, user("two")).unwrap();
+            drop(writer);
+            expected.extend_from_slice(&Line::encode(2, &mut user("two")).0);
+            assert_eq!(fs::read(&log).unwrap(), expected);
+            assert_eq!(summary(&load(&home, "s1").unwrap()), ["one", "two"]);
+        }
+    });
+}
+
+#[test]
+fn nothing_is_written_to_a_log_whose_lines_something_else_cut_or_made_longer() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let edits: [fn(&str) -> String; 2] = [
+            |log| log[..log.len() - 5].to_owned(),
+            |log| log.replace("one", "one, and more"),
+        ];
+        for (id, edit) in ["s1", "s2"].into_iter().zip(edits) {
+            let (mut history, mut writer) = session(&home, id, vec![user("one"), user("two")]);
+            let log = Paths::new(&home, id).unwrap().log();
+            let edited = edit(&fs::read_to_string(&log).unwrap());
+            fs::write(&log, &edited).unwrap();
+
+            let failed = writer.append(&mut history, user("three")).unwrap_err();
+            assert!(failed.to_string().contains("resume the thread"), "{failed}");
+            assert_eq!(fs::read_to_string(&log).unwrap(), edited);
+            assert_eq!(summary(&history), ["one", "two"]);
+
+            let mut writer = history.read_again(writer).unwrap();
+            writer.append(&mut history, user("three")).unwrap();
+            drop(writer);
+            assert_eq!(summary(&load(&home, id).unwrap()), summary(&history));
+        }
+    });
+}
+
+#[test]
+fn a_line_too_long_for_an_item_is_neither_written_nor_loaded() {
+    within(LIMIT * 4, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+        let long = "a".repeat(limits::LOG_LINE_MAX_BYTES);
+        let failed = writer.append(&mut history, user(&long)).unwrap_err();
+        assert!(failed.to_string().contains("too long"), "{failed}");
+        writer.append(&mut history, user("two")).unwrap();
+        drop(writer);
+        assert_eq!(summary(&load(&home, "s1").unwrap()), ["one", "two"]);
+
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, &Line::encode(3, &mut user(&long)).0);
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
+            panic!("a line that is too long loaded");
+        };
+        assert!(message.contains("too long"), "{message}");
+    });
+}
+
+#[test]
 fn a_log_of_another_format_version_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
