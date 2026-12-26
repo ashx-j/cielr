@@ -296,6 +296,9 @@ def record():
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
     ran = {play: called(program, play) for play in [*PLAYS, *TOOLS]}
+    # A random id of a new thread needs a zero in front or not, and that alone runs other code.
+    for play in [*STARTS] * 2:
+        ran[play] |= called(program, play)
     # The table that a `match` jumps with has the function's name. A session of another user may take the branch that reads it.
     tables = {play: {name: None for _, _, name in places if CONSTANT.fullmatch(name)[2] in ran[play]} for play in PLAYS}
     starts = [ran.pop(play) for play in STARTS]
