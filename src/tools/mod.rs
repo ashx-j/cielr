@@ -162,8 +162,9 @@ pub async fn run(
             Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
             Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
             Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
-            Input::BashOutput(args) => ctx.commands.output(args).await,
-            Input::BashStop(args) => ctx.commands.stop(args).await,
+            // In boxes, so that their code is not a part of what every other call runs.
+            Input::BashOutput(args) => Box::pin(ctx.commands.output(args)).await,
+            Input::BashStop(args) => Box::pin(ctx.commands.stop(args)).await,
             input @ (Input::Write(_) | Input::Edit(_)) => {
                 blocking(move || Ok(change(input, &ctx, &cancel))).await
             }

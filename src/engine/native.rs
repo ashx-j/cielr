@@ -100,7 +100,7 @@ use super::{
     on_heap, restore, with_wait,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
+use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::http::{self, Ahead};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES,
@@ -2598,11 +2598,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
-    /// Remembers what the user answered about a rejected call, in the log too.
-    async fn answered(&self, rejection: Rejection) {
-        self.thread.state.borrow_mut().rejections.apply(&rejection);
-        // A log that takes no more lines fails the turn at the call's result.
-        let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    /// Acts on what the user answered about a call. An answer that rejects it, or allows one they
+    /// rejected before (`rejected`), is remembered, in the log too. `cited` are the files the request
+    /// named, which the user accepts with the call.
+    async fn answered(
+        &self,
+        answer: Rejection,
+        rejected: bool,
+        cited: Vec<approvals::files::Content>,
+    ) {
+        let allowed = answer.ended || answer.allowed_once;
+        if rejected || !allowed {
+            self.thread.state.borrow_mut().rejections.apply(&answer);
+            // A log that takes no more lines fails the turn at the call's result.
+            let _ = self.append(vec![Record::Rejection(answer)], false).await;
+        }
+        if allowed {
+            self.accept(cited).await;
+            // So a message the user sent before the answer joins the next request. After a cancel it
+            // would wait for a prompt that waits for this turn's end.
+            self.uninterrupted(self.sink.delivered()).await;
+        }
     }
 
     /// Asks about the project's server a call needs, and then whether the call may run
@@ -2692,19 +2708,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             matches!(permission, Permission::AllowOnce),
         );
         let allowed = ended || allowed_once;
-        if matches!(permission, Permission::Reject(_)) || (allowed && asked.rejected) {
-            let rejection = Rejection {
+        if allowed || matches!(permission, Permission::Reject(_)) {
+            let answer = Rejection {
                 subject,
                 ended,
                 allowed_once,
             };
-            self.answered(rejection).await;
-        }
-        if allowed {
-            self.accept(cited.take()).await;
-            // So a message the user sent before the answer joins the next request. After a cancel it
-            // would wait for a prompt that waits for this turn's end.
-            self.uninterrupted(self.sink.delivered()).await;
+            on_heap(self.answered(answer, asked.rejected, cited.take())).await;
         }
         let covered = matches!(permission, Permission::Covered);
         // In mode `full` a call runs wherever its path leads.

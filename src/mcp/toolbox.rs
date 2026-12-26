@@ -405,18 +405,7 @@ impl Toolbox {
         let sent = Cell::new(false);
         let work = async {
             if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
-                let (output, found) = {
-                    let is_taken = |namespace: &str, name: &str| {
-                        let offers = [&*self.offers.borrow(), &*self.found.borrow()];
-                        self.is_taken(namespace, name, offers)
-                    };
-                    user::search(&user, self.api, self.reach, is_taken, arguments).await
-                };
-                let mut waiting = self.found.borrow_mut();
-                for (namespace, tool) in found.into_tools() {
-                    waiting.put(&namespace, tool);
-                }
-                return Err(output);
+                return Err(Box::pin(self.find_tools(&user, arguments)).await);
             }
             if let Some(server) = user.iter().find(|s| s.namespace == call.namespace) {
                 return Ok(server.call(call, arguments, &sent).await);
@@ -449,6 +438,20 @@ impl Toolbox {
                 "Outcome unknown. {message}, and the tool may have run. Check before you call it again."
             )),
         }
+    }
+
+    /// Runs `find_tools`. The thread is offered what it finds.
+    async fn find_tools(&self, user: &[UserServer], arguments: &RawValue) -> ToolOutput {
+        let is_taken = |namespace: &str, name: &str| {
+            let offers = [&*self.offers.borrow(), &*self.found.borrow()];
+            self.is_taken(namespace, name, offers)
+        };
+        let (output, found) = user::search(user, self.api, self.reach, is_taken, arguments).await;
+        let mut waiting = self.found.borrow_mut();
+        for (namespace, tool) in found.into_tools() {
+            waiting.put(&namespace, tool);
+        }
+        output
     }
 
     /// Ends the servers' sessions, for at most `MCP_CLOSE_TIMEOUT`. Call it when the thread

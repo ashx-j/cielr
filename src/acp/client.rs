@@ -322,10 +322,16 @@ pub struct CutImage {
 /// Cuts the data of a prompt's images out of its line, so that no step after it copies them.
 /// `PromptRequest::put_images` gives them to the prompt, and `uncut` makes the line whole again.
 pub fn take_images(line: &mut Vec<u8>) -> Vec<CutImage> {
-    let places = image_places(line);
-    if places.is_empty() {
-        return Vec::new();
+    match image_places(line) {
+        none if none.is_empty() => Vec::new(),
+        places => cut(line, places),
     }
+}
+
+/// `take_images` of a line that has some, at `places`. Most lines have none, so this is not part of
+/// what every thread runs.
+#[inline(never)]
+fn cut(line: &mut Vec<u8>, places: Vec<Range<usize>>) -> Vec<CutImage> {
     let size: usize = places.iter().map(Range::len).sum();
     let ends = (places.iter().skip(1).map(|next| next.start)).chain([line.len()]);
     let texts = places.iter().zip(ends).map(|(place, end)| place.end..end);
