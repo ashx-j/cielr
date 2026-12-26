@@ -964,19 +964,46 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
     })
 }
 
+/// An event whose `response` is read as `R`.
 #[derive(Deserialize)]
-struct WireEvent<'a> {
+struct WireEvent<'a, R> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     #[serde(default, borrow)]
     delta: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     item: Option<&'a RawValue>,
-    #[serde(default, borrow)]
-    response: Option<&'a RawValue>,
+    response: Option<R>,
 }
 
-#[derive(Deserialize)]
+/// Reads an event in 1 pass, since the last one of an answer repeats all tools and arguments. A
+/// malformed response fails alone, because only some events need theirs.
+fn read_event(
+    data: &str,
+) -> serde_json::Result<WireEvent<'_, serde_json::Result<WireResponse<'_>>>> {
+    fn with<'a, R, S>(event: WireEvent<'a, R>, read: impl FnOnce(R) -> S) -> WireEvent<'a, S> {
+        WireEvent {
+            kind: event.kind,
+            delta: event.delta,
+            item: event.item,
+            response: event.response.map(read),
+        }
+    }
+    if let Ok(event) = serde_json::from_str(data) {
+        return Ok(with(event, Ok));
+    }
+    let event: WireEvent<'_, &RawValue> = serde_json::from_str(data)?;
+    Ok(with(event, |raw| serde_json::from_str(raw.get())))
+}
+
+/// The JSON of an event's response.
+fn response_json(data: &str) -> &str {
+    let event: Option<WireEvent<'_, &RawValue>> = serde_json::from_str(data).ok();
+    let response = event.and_then(|event| event.response);
+    response.map_or("{}", RawValue::get)
+}
+
+#[derive(Deserialize, Default)]
 struct WireResponse<'a> {
     #[serde(default, borrow)]
     status: Option<Cow<'a, str>>,
@@ -1071,8 +1098,7 @@ impl Stream {
                 Heard::Failed => Err(self.provider_failure(data, remedy)),
             };
         }
-        let event: WireEvent<'_> =
-            serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
+        let event = read_event(data).map_err(|error| self.malformed_event(&error))?;
         let delta = event.delta.as_deref().unwrap_or("");
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
@@ -1102,16 +1128,16 @@ impl Stream {
                 ));
             }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let raw = event.response.map_or("{}", RawValue::get);
-                let response: WireResponse<'_> = serde_json::from_str(raw).map_err(|error| {
+                let response = event.response.transpose().map_err(|error| {
                     self.fatal(
                         "The provider sent a malformed response",
                         Some(error.to_string()),
                     )
                 })?;
+                let response = response.unwrap_or_default();
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
-                    return Err(self.provider_failure(raw, remedy));
+                    return Err(self.provider_failure(response_json(data), remedy));
                 }
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
@@ -1129,9 +1155,7 @@ impl Stream {
                 }));
             }
             "response.failed" => {
-                return Err(
-                    self.provider_failure(event.response.map_or("{}", RawValue::get), remedy)
-                );
+                return Err(self.provider_failure(response_json(data), remedy));
             }
             "error" => return Err(self.provider_failure(data, remedy)),
             _ => {}
@@ -3152,6 +3176,41 @@ mod tests {
                 (Err(failure), _) => panic!("{event} failed: {}", failure.error),
             }
         }
+    }
+
+    #[test]
+    fn a_malformed_response_fails_only_the_event_that_needs_it() {
+        let handle = |event: &str| {
+            let result = Stream::default().handle(event, &mut |_| {}, "login");
+            result.map_err(|failure| failure.error.message)
+        };
+        let of = |kind: &str, response: &str| {
+            format!(r#"{{"type":"response.{kind}","response":{response}}}"#)
+        };
+        let malformed = |why: &str| format!("The provider sent a malformed response ({why}).");
+        let status = r#"{"status":5}"#;
+        let why = "invalid type: integer `5`, expected a string at line 1 column 11";
+        assert_eq!(
+            handle(&of("completed", status)).unwrap_err(),
+            malformed(why)
+        );
+        // Half of a character, which is no text but valid JSON.
+        let half = r#"{"status":"\ud800"}"#;
+        let why = "unexpected end of hex escape at line 1 column 18";
+        assert_eq!(handle(&of("done", half)).unwrap_err(), malformed(why));
+        for response in [status, half, "5", "null"] {
+            assert!(matches!(handle(&of("created", response)), Ok(None)));
+        }
+        assert!(matches!(handle(&of("completed", "null")), Ok(Some(_))));
+        // The response of a failed answer is read for its error, whatever else is wrong with it.
+        let failed = of("failed", r#"{"status":5,"error":{"message":"It broke"}}"#);
+        let error = handle(&failed).unwrap_err();
+        assert!(error.contains("\"It broke\""), "{error}");
+        let error = handle(r#"{"type":"response.completed","response":{"#).unwrap_err();
+        assert_eq!(
+            error,
+            "The provider sent a malformed event (EOF while parsing an object at line 1 column 41)."
+        );
     }
 
     #[test]
