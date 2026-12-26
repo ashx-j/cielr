@@ -67,7 +67,8 @@ pub async fn run(
     let timeout = time_limit(&args)?;
     if args.background == Some(true) {
         let commands = &ctx.commands;
-        return commands.start(&args.command, timeout, call_id, ctx).await;
+        // In a box, so that its code is not a part of what every other command runs.
+        return Box::pin(commands.start(&args.command, timeout, call_id, ctx)).await;
     }
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);

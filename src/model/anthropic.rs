@@ -86,6 +86,9 @@ struct Tool<'a> {
 /// The system prompt has a cache mark of its own, so threads share it and the tools before it.
 /// The mark at the top level moves with the last block of the newest message. An `uncached`
 /// request has neither, because writing to the cache costs more than plain input.
+///
+/// Not a part of `responses::encode_prefix`, since a thread of another route never runs this.
+#[inline(never)]
 pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     #[derive(Serialize)]
     struct Head<'a> {
@@ -682,7 +685,9 @@ impl Separated {
 // Decoding
 // ---------------------------------------------------------------------------------------------
 
-/// `responses::view` of a content block.
+/// `responses::view` of a content block. Not a part of it, since a thread of another route never
+/// runs this.
+#[inline(never)]
 pub fn view(item: &RawValue) -> serde_json::Result<ItemView<'_>> {
     #[derive(Deserialize)]
     struct Fields<'a> {
