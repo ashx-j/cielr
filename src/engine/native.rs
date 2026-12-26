@@ -82,7 +82,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front,
@@ -1240,8 +1240,8 @@ struct Turn<'t, C, S> {
     sink: &'t S,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
-    /// The model began answering `pending`, but the turn failed or was interrupted before the
-    /// answer was logged. `turn` writes `pending` once steering is closed.
+    /// The model began answering `pending`, and no answer to it is logged yet. When the turn ends
+    /// like this, `turn` writes `pending` once steering is closed.
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
@@ -1254,6 +1254,16 @@ struct Turn<'t, C, S> {
     closed: Cell<bool>,
     /// The user stopped the turn before it got the session lock.
     lockless: Cell<bool>,
+}
+
+/// What came of a request that did not fail the turn.
+enum Reply {
+    Finished(Finished),
+    Interrupted,
+    /// The input does not fit, and the failure says so.
+    TooLarge(Failure),
+    /// The answer broke off after output. The turn waited and asks for it again.
+    BrokeOff,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -1453,6 +1463,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
         let mut unfinished = 0;
+        // How often in a row an answer that broke off was asked for again.
+        let resent = Cell::new(0);
         let mut sign_in = None;
         loop {
             if self.cancel.is_cancelled() {
@@ -1470,17 +1482,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match on_heap(self.request(&front.bytes, sign_in.take())).await {
-                Err(failure)
-                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
-                {
+            let request = self.request(&front.bytes, sign_in.take(), &resent);
+            let finished = match on_heap(request).await? {
+                Reply::Finished(finished) => finished,
+                Reply::Interrupted => return Ok(Stop::Cancelled),
+                Reply::TooLarge(failure) => {
                     refusal = Some(failure);
                     continue;
                 }
-                result => result?,
-            };
-            let Some(finished) = finished else {
-                return Ok(Stop::Cancelled);
+                Reply::BrokeOff => continue,
             };
             fit = Fit::Unchecked;
             let Finished {
@@ -1488,6 +1498,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
+            if status != Status::Mismatched {
+                resent.set(0);
+            }
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
@@ -1850,6 +1863,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Drops the new input, which the thread does not keep, and deletes the images of its prompts.
     async fn drop_pending(&self) {
+        self.answered.set(false);
         let pending = self.pending.take();
         let images: Vec<String> = (pending.iter())
             .flat_map(|pending| images::names(&pending.record))
@@ -2023,18 +2037,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
-    /// `answered` when the model began an item, also one it shows nothing of, if the request did
-    /// not finish.
+    /// Sends one request and streams its answer. Sets `answered` when the model began an item, also
+    /// one it shows nothing of, if the request did not finish. `resent` counts how often in a row
+    /// the answer was asked for again.
     async fn request(
         &self,
         front: &[u8],
         sign_in: Option<Stored>,
-    ) -> Result<Option<Finished>, Failure> {
+        resent: &Cell<u32>,
+    ) -> Result<Reply, Failure> {
         if !self.warmed().await {
-            return Ok(None);
+            return Ok(Reply::Interrupted);
         }
         let model_began = Cell::new(false);
+        let was_shown = Cell::new(false);
+        let text_bytes = Cell::new(0);
         let result = {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
@@ -2044,7 +2061,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
             let read = self.thread.client.in_time(items.read_images(&blobs));
             let Some(read) = self.uninterrupted(read).await else {
-                return Ok(None);
+                return Ok(Reply::Interrupted);
             };
             read??;
             items.add_new(&self.pending.borrow(), &blobs)?;
@@ -2052,10 +2069,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &items.list,
             };
-            let send = self.thread.client.send_signed(sign_in, &request, |event| {
+            let client = &self.thread.client;
+            let send = client.send_signed(sign_in, resent, &request, |event| {
                 model_began.set(true);
+                was_shown.set(was_shown.get() || event.is_output());
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
+                        text_bytes.update(|bytes| bytes + text.len());
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
@@ -2092,18 +2112,43 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // A request that failed or was interrupted before the model began leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
-        if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
+        // Input that `write` committed is not pending anymore, and what comes next is unanswered.
+        if result.as_ref().is_none_or(Result::is_err)
+            && model_began.get()
+            && !self.pending.borrow().is_empty()
+        {
             self.answered.set(true);
         }
-        match result {
-            None => Ok(None),
-            Some(result) => result.map(Some).map_err(|error| self.name_way_out(error)),
+        let error = match result {
+            None => return Ok(Reply::Interrupted),
+            Some(Ok(finished)) => return Ok(Reply::Finished(finished)),
+            Some(Err(error)) => error,
+        };
+        // The client itself asks again for an answer that nobody was shown a part of.
+        if was_shown.get()
+            && let Some(wait) = self.thread.client.resend_after(&error, resent)
+        {
+            if text_bytes.get() > 0 {
+                let bytes = text_bytes.get();
+                self.emit(Event::TextLost { bytes });
+            }
+            return Ok(match self.uninterrupted(sleep(wait)).await {
+                Some(()) => Reply::BrokeOff,
+                None => Reply::Interrupted,
+            });
+        }
+        let is_refused = error.class == ErrorClass::ContextOverflow && !model_began.get();
+        let failure = self.name_way_out(error);
+        match is_refused {
+            true => Ok(Reply::TooLarge(failure)),
+            false => Err(failure),
         }
     }
 
     /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
     /// the kept prompts join the thread's latest ones.
     async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
+        self.answered.set(false);
         let pending = mem::take(&mut *self.pending.borrow_mut());
         let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
         let held: Vec<(String, String)> = pending
