@@ -520,10 +520,10 @@ A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<
 A failed prompt keeps the thread. The next prompt is a normal turn.
 
 - **`auth`.** Show the message, because it says what helps. Most often that is `cielr login <route>`. For a key from a variable it is the variable, and for a thread of another ChatGPT account it is `cielr login chatgpt --use <n>`.
-- **`rate_limit` and `overloaded`.** cielR retries only until the client was shown a part of the model's answer. After that the first failure ends the turn.
+- **`rate_limit` and `overloaded`.** cielR retries only until the model's answer began. After that the first failure ends the turn.
 - **`context_overflow`.** On the Claude route the prompt stays kept ("Kept prompts").
 - **A lost connection** is class `internal` with `retryable` true.
-- **A provider that says nothing.** On the native routes cielR waits 120 s for the start of an answer and 300 s for each later event, and then asks again, up to 3 times on the ChatGPT route and once on the key routes. So a turn can send no update for 20 minutes or more and still be fine.
+- **A provider that says nothing.** cielR waits 120 s for the start of an answer, up to 4 times on the ChatGPT route and 2 times on the key routes. So a turn can send no update for 8 minutes or more and still be fine.
 - A request for a session that is not open has class `internal`, and a prompt's error then has no `kept`.
 
 These failures are about the request itself. They have a code of JSON-RPC and no `data`:

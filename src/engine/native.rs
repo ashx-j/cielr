@@ -2086,7 +2086,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
-                    StreamEvent::Item => {}
+                    StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
                 }
             });
             let writing = Cell::new(false);
