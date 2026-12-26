@@ -135,6 +135,20 @@ Status document:
 - On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
+## ACP: lines, and the end of the process
+
+Each line is 1 JSON-RPC message, in both directions.
+
+- **Long lines.** A line of the client holds at most 32 MiB. 5 images of 5 MiB each are more than that in base64. cielR skips a longer line and fails its request with class `internal`. That error carries the request's id when the line's first 256 bytes hold the whole `id` and the name `method` or `params`, as they do from every client that writes the params last. Otherwise its `id` is `null`. The prompt never reached the thread, so the error has no `kept`.
+- **The end.** `cielr acp` ends when stdin closes, on Linux at a SIGTERM, and when it cannot write a line because the client closed stdout. It cancels every turn and stops every command. It is gone within 1 s, unless it has to wait for a refresh of the sign-in.
+- **Requests right before the end.** cielR still reads every line that came before the end of stdin, except a last one without its line break. A socket, a pipe and Windows behave the same. These requests are answered:
+  - `initialize`, and every request that fails at once.
+  - A `session/set_config_option`. One for `mode` waits for the log, so it may get no answer.
+  - A `session/prompt` of an open session, with `cancelled`.
+  - A `session/close`, after its commands ended.
+
+  All of them together get 300 ms. A `session/new`, `session/resume` or `session/fork` has to read files first, so most often it gets no answer. So a script such as `printf '<lines>' | cielr acp --route <id>` gets the answer to `initialize` and starts no thread. A script that wants more keeps stdin open until it has read the last answer it needs.
+
 ## ACP: initialize
 
 Ciel sends one `initialize` request that carries `protocolVersion: 2` together with the version 1 fields, and tells the generation from the shape of the answer (`packages/effect-acp/src/client.ts:693, 1101`). cielR answers in the version 1 shape with `protocolVersion: 1`, whatever version was asked for.
