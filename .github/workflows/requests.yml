@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo sysctl -qw kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-tools-$(uname -r)" >/dev/null
-          sudo modprobe sch_netem && echo netem || echo no netem; lsmod | grep -c tls; grep -m1 'model name' /proc/cpuinfo; uname -r
+          sudo modprobe sch_netem && echo netem || echo no netem; grep -m1 'model name' /proc/cpuinfo; uname -r
           sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.ipv4.tcp_allowed_congestion_control net.ipv4.tcp_slow_start_after_idle
           B=out/traced; export RAW=$PWD/out/raw.jsonl
           gh run download 51913744387 -R ashx-j/cielr -n cielr -D w; for n in http ws; do cp w/cielr out/$n; chmod +x out/$n; done; sha256sum out/http
