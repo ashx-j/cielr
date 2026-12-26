@@ -2185,14 +2185,18 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
                     notices.set(notices.get() + 1);
                 }
             });
-            // The turn reads its files between taking the session lock and its first log line.
+            // Between the turn's session lock and its first log line.
+            let held = thread.hold_log();
             let break_log = async {
+                let mut held = held;
                 while !thread.has_session_lock() {
                     tokio::task::yield_now().await;
+                    held = thread.hold_log_again(held).await;
                 }
                 if broken {
                     thread.break_log_after(0);
                 }
+                drop(held);
             };
             let (ended, ()) = join2(thread.turn(prompt(1, "go"), &sink), break_log).await;
             assert_eq!(ended.result.is_err(), broken);
