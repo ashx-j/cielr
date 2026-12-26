@@ -39,6 +39,7 @@ use self::compaction::log_path;
 
 mod background;
 mod compaction;
+mod ending;
 mod mcp;
 mod recovery;
 mod requests;
@@ -1829,7 +1830,8 @@ fn an_allow_that_comes_with_a_cancel_never_starts_the_call() {
 fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        // The turn takes no message any more while it logs a finished answer without calls.
+        let server = FakeServer::start(vec![cut_off(&[message("ok")], "max_output_tokens")]).await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());

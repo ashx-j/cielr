@@ -458,6 +458,11 @@ impl<B: Body> History<B> {
         }
     }
 
+    /// The sequence number of the next record.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     pub fn has_open_calls(&self) -> bool {
         !self.open_calls().is_empty()
     }
