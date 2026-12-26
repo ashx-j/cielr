@@ -1,12 +1,12 @@
 """tool-table.py: what 1 tool call costs, from the last byte of the model's answer to the first byte of the next request.
 `bash climb/ci/run.sh tools` plays all of it on GitHub's runners, in the folders that folders.sh makes.
 
-  tool-table.py play <label>=<binary>,... <folder> <out.jsonl> [--tools read,ls] [--rounds 15] [--cold 3] [--trace perf-folder]
+  tool-table.py play <label>=<binary>,... <folder> <out.jsonl> [--tools read,ls] [--rounds 15] [--cold 3] [--trace perf-folder] [--pipes]
   tool-table.py steps <out.jsonl>...       reads what `play --trace` kept, and adds the steps
   tool-table.py table <out.jsonl>...       prints the table
   tool-table.py waits <out.jsonl>...       prints each wait for a woken thread, from the same steps
 
-`play` drives cielR over ACP against lab.py's fake provider, on no fixed CPU, with its home on a disk. Each turn has 1 answer with
+`play` drives cielR over ACP on sockets, as Ciel does, against lab.py's fake provider, on no fixed CPU, with its home on a disk. Each turn has 1 answer with
 1 or 4 calls. It measures the shipped binary from outside, so nothing slows it down. `--trace` needs root's perf and a binary with
 symbols and frame pointers, and runs perf beside it. Its times are longer, so take only the shares from it.
 Steps are parts of the critical path: from the next request back to the answer, over the thread that woke the one that waited."""
@@ -92,8 +92,8 @@ class Model(lab.Model):
 
 
 class Lab(lab.Lab):
-    def __init__(self, binary, folder):
-        super().__init__(argparse.Namespace(binary=binary, seed="table", pace=False, prof=None, strace=None, nopin=True, disk=True))
+    def __init__(self, binary, folder, pipes):
+        super().__init__(argparse.Namespace(binary=binary, seed="table", pace=False, prof=None, strace=None, nopin=True, disk=True, socket=not pipes))
         self.model = Model(); self.model.windows, self.model.cold = [], False
         work = self.dir / "work"; import shutil; shutil.rmtree(work); self.folder = folder
 
@@ -119,7 +119,7 @@ def play(a):
     for tool in a.tools.split(","):
         for count in map(int, a.counts.split(",")):
             random.seed(1); played, perf = [], None
-            for label, binary in binaries: l = Lab(binary, folder); x = l.start(); x.new(); x.turn([[{"text": "ok"}]], text="hello"); played.append((label, l, x))
+            for label, binary in binaries: l = Lab(binary, folder, a.pipes); x = l.start(); x.new(); x.turn([[{"text": "ok"}]], text="hello"); played.append((label, l, x))
             def once(round, cold, l, x):
                 calls.n = round * count; script = [[calls.make(tool) for _ in range(count)], [{"text": "ok"}]]
                 if tool in ("write", "edit"): os.sync()
@@ -222,7 +222,7 @@ def read_trace(path, others=()):
     def done():
         if event and event[1] == "enter":
             key = (event[4], *event[3]); step = cache.get(key) or cache.setdefault(key, owner(event[4], event[3]))
-            t = threads[event[0]]; t.calls.append([event[2], None, event[4], step, key[1:]])
+            t = threads[event[0]]; t.calls.append([event[2], None, event[4], "lines" if event[5] else step, key[1:]])
     with gzip.open(path, "rt", errors="replace") as f:
         for line in f:
             if line[:1] == "\t" or not line.strip():
@@ -233,7 +233,7 @@ def read_trace(path, others=()):
             done(); event = None
             comm, pid, tid, cpu, at, what, rest = m.groups(); tid, at = int(tid), float(at); t = threads[tid]; what = what.split(":")[-1].split("/")[0]
             if what in ("sys_enter", "sys_exit", "page_fault_user") and int(pid) in others: continue
-            if what == "sys_enter": t.pid = int(pid); event = (tid, "enter", at, [], syscall(int(re.search(r"NR (-?\d+)", rest)[1])))
+            if what == "sys_enter": t.pid = int(pid); nr, fd = re.search(r"NR (-?\d+) \(([0-9a-f]+)", rest).groups(); name = syscall(int(nr)); event = (tid, "enter", at, [], name, fd == "1" and name in ("write", "writev", "sendto", "sendmsg"))
             elif what == "sys_exit":
                 t.pid = int(pid)
                 if t.calls and t.calls[-1][1] is None: t.calls[-1][1] = at
@@ -301,8 +301,8 @@ def steps(file):
         ours = [t for t in threads.values() if t.pid]; roles = {tid: "main" if tid == pid else "command" if t.pid != pid else "writer" if collections.Counter(c[3] for c in t.calls).get("lines", 0) * 3 > len(t.calls) else "pool" for tid, t in threads.items() if t.pid}
         for w in row["windows"]:
             main = threads[pid]
-            # The request begins with the first bytes that go out on a socket. A `write` of the main thread only wakes a thread.
-            sent = next((c for c in main.calls if c[0] > w["last"] and c[2] in ("writev", "sendto", "sendmsg")), None)
+            # The request begins with the first bytes that go out on a socket other than the client's. A `write` of the main thread only wakes a thread.
+            sent = next((c for c in main.calls if c[0] > w["last"] and c[2] in ("writev", "sendto", "sendmsg") and c[3] != "lines"), None)
             end = sent[1] if sent else w["first"]
             waits = set(); w["path"] = {k: v * 1e3 for k, v in path(threads, pid, pid, w["last"], end, waits).items()}; w["inside"] = (end - w["last"]) * 1e3
             cpu, calls, faults, names = collections.Counter(), collections.Counter(), 0, collections.Counter()
@@ -381,7 +381,7 @@ def waits(paths):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("what"); p.add_argument("files", nargs="+")
-    p.add_argument("--tools", default=",".join(TOOLS)); p.add_argument("--counts", default="1,4"); p.add_argument("--rounds", type=int, default=15); p.add_argument("--cold", type=int, default=0); p.add_argument("--trace")
+    p.add_argument("--tools", default=",".join(TOOLS)); p.add_argument("--pipes", action="store_true"); p.add_argument("--counts", default="1,4"); p.add_argument("--rounds", type=int, default=15); p.add_argument("--cold", type=int, default=0); p.add_argument("--trace")
     a = p.parse_args()
     if a.what == "play": a.binary, a.folder, a.out = a.files; play(a)
     if a.what == "steps": [steps(f) for f in a.files]
