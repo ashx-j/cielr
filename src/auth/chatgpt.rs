@@ -24,6 +24,7 @@ use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::acp::ErrorClass;
 use crate::http::{self, BadUrl, Request, Url};
 use crate::identity;
+use crate::kept;
 use crate::limits;
 use crate::model::{Credentials, ModelError, ReadStored, Stored};
 use crate::tasks;
@@ -153,12 +154,12 @@ impl ChatGpt {
     async fn refresh(&self, id: u32, seen: &str, after_401: bool) -> Result<String, ModelError> {
         let (chatgpt, seen) = (self.clone(), seen.to_owned());
         let running = self.refreshes.clone().read_owned().await;
-        tasks::spawn(async move {
+        let refresh = tasks::spawn(async move {
             let _running = running;
             chatgpt.refresh_now(id, &seen, after_401).await
-        })
-        .await
-        .map_err(|error| {
+        });
+        // Another process may hold the lock for as long as its own refresh takes.
+        kept::waiting(refresh).await.map_err(|error| {
             ModelError::new(
                 ErrorClass::Internal,
                 false,

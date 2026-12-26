@@ -10,7 +10,9 @@
 //!   chunk, and in it the lowest that fit. A small block goes to the first slab of its class with room.
 //!   About the first `MOST_PASSED` of them are in the order of their addresses, the others are not.
 //! - A slab returns to its chunk with its last block. Linux gets back what no allocation needed for a
-//!   while, and never on a timer.
+//!   while, and never on a timer. While a turn works the heap holds that instead, since the next tool
+//!   call or request needs the same pages again. Linux gets it at `release`, or once a long
+//!   answer needed none of it.
 //! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
 //!   a part of its own until that part rests. A block always goes back to the part its chunk is in.
@@ -24,9 +26,10 @@ mod system;
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+use std::mem;
 use std::process::abort;
 use std::ptr::{self, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use crate::limits::BLOCKING_THREADS;
@@ -49,6 +52,11 @@ const LEAST_KEPT: usize = 8;
 /// The allocations and the frees between 2 checks for kept pages that nothing needs. A write of a
 /// request's body takes and drops about 10 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
+/// The checks between 2 looks for held pages that nothing needed since the look before. So a page goes
+/// back after 1 to 2 times as many. The model's answer takes 1 check for about 60 characters. A short
+/// answer and its tool call are over before that, and next to the work of a long one the page faults of
+/// the next request cost little.
+const HELD_CHECKS: usize = 12;
 /// The first part, and 1 for each thread of tokio's pool.
 const PARTS: usize = 1 + BLOCKING_THREADS;
 // `Chunk::part` holds the number of a part in 1 byte.
@@ -206,7 +214,13 @@ struct Part {
     kept: usize,
     /// Chunks without a block.
     empty: usize,
-    /// The least that `kept` was since the last check.
+    /// How many of the kept pages the heap holds, and would have given back otherwise.
+    owed: usize,
+    /// The least that `owed` was since the last look for held pages that nothing needed.
+    least_owed: usize,
+    /// The checks since then.
+    held_checks: usize,
+    /// The least that `kept` was since the last check, without what it owes.
     unneeded: usize,
     /// How many of the kept pages nothing needed between the 2 checks before.
     unneeded_before: usize,
@@ -224,7 +238,11 @@ struct Part {
     slabs: [*mut Slab; CLASSES.len()],
 }
 
-pub struct Heap([Mutex<Part>; PARTS]);
+pub struct Heap {
+    parts: [Mutex<Part>; PARTS],
+    /// How many more `hold`s than `release`s there were.
+    holds: AtomicIsize,
+}
 
 thread_local! {
     /// The part this thread takes blocks from.
@@ -295,12 +313,36 @@ impl Heap {
             parts[number] = Mutex::new(Part::new(number));
             number += 1;
         }
-        Heap(parts)
+        Heap {
+            parts,
+            holds: AtomicIsize::new(0),
+        }
+    }
+
+    /// Keeps pages that nothing needs from Linux, while there were more `hold`s than `release`s.
+    pub fn hold(&self) {
+        self.holds.fetch_add(1, Relaxed);
+    }
+
+    /// Gives back what the heap held. It may come before its `hold`, for a while without one.
+    pub fn release(&self) {
+        if self.holds.fetch_sub(1, Relaxed) <= 0 {
+            return;
+        }
+        let parts = if MOVED.load(Relaxed) > 0 { PARTS } else { 1 };
+        for number in 0..parts {
+            self.lock(number).give_owed();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn holds(&self) -> isize {
+        self.holds.load(Relaxed)
     }
 
     /// A part, unless another thread has it.
     fn try_lock(&self, number: usize) -> Option<MutexGuard<'_, Part>> {
-        match self.0[number].try_lock() {
+        match self.parts[number].try_lock() {
             Ok(part) => Some(part),
             Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
             Err(TryLockError::WouldBlock) => None,
@@ -316,7 +358,7 @@ impl Heap {
     #[inline(never)]
     fn wait(&self, number: usize) -> MutexGuard<'_, Part> {
         system::keep_errno(|| {
-            self.0[number]
+            self.parts[number]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         })
@@ -369,6 +411,9 @@ impl Part {
             chunks: null_mut(),
             kept: 0,
             empty: 0,
+            owed: 0,
+            least_owed: 0,
+            held_checks: 0,
             unneeded: 0,
             unneeded_before: 0,
             allocations: 0,
@@ -549,7 +594,9 @@ impl Part {
             kept
         };
         lower(&mut self.kept, kept);
-        self.unneeded = self.unneeded.min(self.kept);
+        self.owed = self.owed.min(self.kept);
+        self.least_owed = self.least_owed.min(self.owed);
+        self.unneeded = self.unneeded.min(self.kept - self.owed);
         kept
     }
 
@@ -568,28 +615,49 @@ impl Part {
         self.kept += count;
         // Of locked memory only empty chunks go back.
         if self.kept > MOST_KEPT && (!self.locked || self.empty > 1) {
-            self.give_back(self.kept - KEPT_LEFT, 1);
+            let mut count = self.kept - KEPT_LEFT;
+            // Without a hold there were fewer, and none of those would go back here.
+            if self.kept - self.owed <= MOST_KEPT {
+                count = count.min(self.owed);
+            }
+            self.give_back(count, 1);
         }
     }
 
     /// Notes that a block was freed, and gives back the kept pages that nothing needed since the
-    /// check before the last one, except for `LEAST_KEPT`. A run of only frees or only allocations
-    /// says nothing about what is needed. True when it is time to look at the other parts.
-    fn count_free(&mut self) -> bool {
+    /// check before the last one, except for `LEAST_KEPT`. While the heap holds them, it only counts
+    /// them as owed, until nothing needed them for `HELD_CHECKS`. A run of only frees or only
+    /// allocations says nothing about what is needed. True when it is time to look at the other parts.
+    fn count_free(&mut self, holds: &AtomicIsize) -> bool {
         self.frees += 1;
         if self.frees < CHECK_EVERY || self.allocations - self.checked < CHECK_EVERY {
             return false;
         }
         let count = self.unneeded.min(self.unneeded_before);
         self.unneeded_before = self.unneeded - count;
-        let count = count.min(self.kept.saturating_sub(LEAST_KEPT));
-        if count > 0 {
-            self.give_back(count, 1);
+        self.owed += count.min((self.kept - self.owed).saturating_sub(LEAST_KEPT));
+        self.held_checks += 1;
+        if holds.load(Relaxed) <= 0 {
+            self.give_owed();
+        } else if self.held_checks >= HELD_CHECKS {
+            if self.least_owed > 0 {
+                self.give_back(self.least_owed, 1);
+            }
+            self.least_owed = self.owed;
+            self.held_checks = 0;
         }
-        self.unneeded = self.kept;
+        self.unneeded = self.kept - self.owed;
         self.checked = self.allocations;
         self.frees = 0;
         self.number == 0
+    }
+
+    fn give_owed(&mut self) {
+        let owed = mem::take(&mut self.owed);
+        self.least_owed = 0;
+        if owed > 0 {
+            self.give_back(owed, 1);
+        }
     }
 
     /// Lets the part rest, and gives all its free memory back, when no thread took a block since the
@@ -605,6 +673,7 @@ impl Part {
     /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and all
     /// empty chunks but the first `spare`.
     fn give_back(&mut self, count: usize, spare: usize) {
+        let before = self.kept;
         let mut stay = self.kept - count;
         // The kept pages from `link` on, and the empty chunks before it.
         let (mut kept, mut passed) = (self.kept, 0);
@@ -646,7 +715,9 @@ impl Part {
                 link = &raw mut (*chunk).next;
             }
         }
-        self.unneeded = self.unneeded.min(self.kept);
+        self.owed = self.owed.saturating_sub(before - self.kept);
+        self.least_owed = self.least_owed.min(self.owed);
+        self.unneeded = self.unneeded.min(self.kept - self.owed);
     }
 }
 
@@ -696,12 +767,12 @@ impl Heap {
                 Place::Slab(class) => {
                     let mut part = lock();
                     part.free_block(block, class);
-                    part.count_free()
+                    part.count_free(&self.holds)
                 }
                 Place::Run(pages) => {
                     let mut part = lock();
                     part.free_pages(chunk, offset / PAGE, pages);
-                    part.count_free()
+                    part.count_free(&self.holds)
                 }
                 Place::Mapping => return system::unmap(block, size, align),
             }

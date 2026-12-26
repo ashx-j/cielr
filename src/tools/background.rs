@@ -34,6 +34,7 @@ use super::bash::{self, PIPE_GRACE};
 use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, last_bytes, push_tail};
 use super::saved::output_path;
 use super::{Background, CancelSignal, ToolContext, ToolOutput, text_output};
+use crate::kept::Waiting;
 use crate::limits::{
     BACKGROUND_COMMANDS_PER_THREAD, BACKGROUND_ENDED_KEPT, BACKGROUND_EXIT_OUTPUT_BYTES,
 };
@@ -274,6 +275,7 @@ impl Commands {
                 };
                 return Ok(tells(exit, text));
             }
+            let _waiting = Waiting::begin();
             changed.await;
         }
     }

@@ -7,11 +7,15 @@ mod auth;
 mod cached;
 mod endpoints;
 mod engine;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    path = "heap/none.rs"
+)]
 mod heap;
 mod http;
 mod identity;
 mod image;
+mod kept;
 mod limits;
 mod mcp;
 mod model;
@@ -38,8 +42,7 @@ use std::process::ExitCode;
 
 use identity::NAME;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[global_allocator]
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), global_allocator)]
 static HEAP: heap::Heap = heap::Heap::new();
 
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.

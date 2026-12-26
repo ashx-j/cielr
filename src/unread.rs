@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
+use crate::kept::Waiting;
 use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::tools::{CancelSignal, Input};
 
@@ -108,6 +109,7 @@ impl Client {
                 fewer.await;
             }
         };
+        let _waiting = Waiting::begin();
         tokio::select! {
             () = few => {}
             () = cancel.cancelled() => {}

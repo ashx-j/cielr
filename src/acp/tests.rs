@@ -39,6 +39,8 @@ use crate::tools::test_support::{gone, in_json, in_shell, link_folder, os_pid};
 
 mod background;
 mod background_series;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod held_pages;
 mod mcp;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -59,6 +61,8 @@ fn acp_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    held_pages::write_holds();
     println!("{STDOUT_MARK}");
     let code = super::main(&args);
     std::process::exit(if code == std::process::ExitCode::SUCCESS {

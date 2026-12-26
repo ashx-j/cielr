@@ -102,6 +102,7 @@ use super::{
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::http::{self, Ahead};
+use crate::kept::{self, RunningTurn};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES,
     STEERING_QUEUE_MAX_MESSAGES, STOPPED_TURN_WAIT,
@@ -948,6 +949,7 @@ impl<C: Credentials> NativeThread<C> {
             proposed: Cell::new(false),
             closed: Cell::new(false),
             lockless: Cell::new(false),
+            _running: RunningTurn::begin(),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let work = async {
@@ -1295,6 +1297,7 @@ struct Turn<'t, C, S> {
     closed: Cell<bool>,
     /// The user stopped the turn before it got the session lock.
     lockless: Cell<bool>,
+    _running: RunningTurn,
 }
 
 /// What came of a request that did not fail the turn.
@@ -1720,8 +1723,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let state = self.thread.state.borrow();
             turn_end(self.id.clone(), state.used, state.used_seq)
         };
-        self.thread
-            .with_log(move |log| log.append(vec![end], true))
+        kept::waiting(self.thread.with_log(move |log| log.append(vec![end], true)))
             .await
             .map_err(log_failure)
     }
@@ -1750,7 +1752,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             records.push(turn_end(turn_id, used, used_seq));
             log.append(records, true).map(|()| used_seq)
         };
-        let used_seq = self.thread.with_log(append).await.map_err(log_failure)?;
+        // The write is a wait of its own, since a disk can take long for it and no request follows. The
+        // system calls that give pages back overlap with the sync.
+        let appended = kept::waiting(self.thread.with_log(append)).await;
+        let used_seq = appended.map_err(log_failure)?;
         self.wrote.set(true);
         self.ended.set(Some(used_seq));
         Ok(())
@@ -2206,7 +2211,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if self.thread.shared.config.api != Api::Anthropic {
                 self.commit(Vec::new(), false, None).await?;
             }
-            return Ok(match self.uninterrupted(sleep(wait)).await {
+            return Ok(match self.uninterrupted(kept::waiting(sleep(wait))).await {
                 Some(()) => Reply::BrokeOff,
                 None => Reply::Interrupted,
             });

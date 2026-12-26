@@ -29,6 +29,7 @@ use super::saved::output_path;
 use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
 use crate::engine::on_heap;
+use crate::kept::Waiting;
 use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT};
 use crate::proc;
 
@@ -93,6 +94,7 @@ pub async fn run(
     let mut exited = None;
     let mut quiet_since = Instant::now();
 
+    let waiting = Waiting::begin();
     let stop = loop {
         if exited.is_some() && pipes.are_closed() {
             break None;
@@ -121,6 +123,7 @@ pub async fn run(
         child.kill_group();
         let _ = child.wait().await;
     }
+    drop(waiting);
     drop(child);
     if let Some(group) = group {
         ctx.commands.left(group, &args.command);
