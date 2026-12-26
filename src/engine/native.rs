@@ -93,7 +93,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
-use crate::http::{self, Ahead, Url};
+use crate::http::{self, Ahead};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -200,7 +200,7 @@ impl<C: Credentials> Native<C> {
         let config = &self.shared.config;
         let client = Client::new(
             self.shared.http.clone(),
-            config.url.clone(),
+            &config.url,
             credentials,
             config.timing,
         )
@@ -747,12 +747,12 @@ impl<C: Credentials> NativeThread<C> {
     /// none. A sign-in that needs a refresh gets none, since the refresh may end the turn.
     fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
-        let url = Url::parse(&self.shared.config.url).ok()?;
-        if warming || self.shared.http.is_connected(&url) {
+        let url = self.client.url()?;
+        if warming || self.shared.http.is_connected(url) {
             return None;
         }
         let read = self.client.stored_sign_in();
-        (self.shared.http).open_ahead(url, move || read().is_some())
+        (self.shared.http).open_ahead(url.clone(), move || read().is_some())
     }
 
     /// The MCP tool a call names, if the thread is offered it.
@@ -1035,11 +1035,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if warming.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let config = &self.shared.config;
-        let Ok(url) = Url::parse(&config.url) else {
+        let Some(url) = self.client.url().cloned() else {
             return;
         };
-        let (http, limit) = (self.shared.http.clone(), config.timing.connect);
+        let (http, limit) = (self.shared.http.clone(), self.shared.config.timing.connect);
         *warming = Some(tokio::spawn(async move {
             // The answer has no body, so its end gives the connection back.
             let head = http::Request::new("HEAD", url);

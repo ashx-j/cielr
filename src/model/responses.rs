@@ -35,7 +35,9 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
-use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
+use crate::http::{
+    self, Answer, BadUrl, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url,
+};
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
@@ -1491,7 +1493,8 @@ impl Timing {
 /// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
     http: http::Client,
-    url: String,
+    /// Each request fails with the error of a bad one.
+    url: Result<Url, BadUrl>,
     credentials: C,
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
     refreshing: Mutex<()>,
@@ -1532,10 +1535,10 @@ enum NoAnswer {
 }
 
 impl<C: Credentials> Client<C> {
-    pub fn new(http: http::Client, url: impl Into<String>, credentials: C, timing: Timing) -> Self {
+    pub fn new(http: http::Client, url: impl AsRef<str>, credentials: C, timing: Timing) -> Self {
         Self {
             http,
-            url: url.into(),
+            url: Url::parse(url.as_ref()),
             credentials,
             refreshing: Mutex::new(()),
             timing,
@@ -1548,6 +1551,11 @@ impl<C: Credentials> Client<C> {
     pub fn on(mut self, api: Api) -> Self {
         self.api = api;
         self
+    }
+
+    /// Where the requests go, unless the address is a bad one.
+    pub fn url(&self) -> Option<&Url> {
+        self.url.as_ref().ok()
     }
 
     /// `encode_prefix` for this client's route.
@@ -1820,7 +1828,7 @@ impl<C: Credentials> Client<C> {
 
     /// The request without its body.
     fn head(&self, way: Way<'_>, token: &str) -> Result<http::Request, http::Error> {
-        let post = http::Request::new("POST", Url::parse(&self.url)?);
+        let post = http::Request::new("POST", self.url.clone()?);
         let post = (self.api.sign(post, token))
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
