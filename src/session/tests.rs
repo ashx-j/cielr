@@ -962,7 +962,7 @@ fn memory_holds_the_bytes_the_log_does() {
     within(LIMIT, || {
         let home = TempHome::new();
         let item = RawValue::from_string("{\"a\":\r\n1}".to_owned()).unwrap();
-        let (history, writer) = session(&home, "s1", vec![Record::Prefix(item)]);
+        let (history, writer) = session(&home, "s1", vec![Record::Prefix(item.clone())]);
         drop(writer);
 
         let loaded = load(&home, "s1").unwrap();
@@ -971,6 +971,12 @@ fn memory_holds_the_bytes_the_log_does() {
             loaded.prefix().unwrap().get()
         );
         assert_eq!(loaded.prefix().unwrap().get(), "{\"a\":  1}");
+
+        // A native thread's first request reads it right after the append.
+        let mut native = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let mut writer = native.lock().unwrap();
+        writer.append(&mut native, Record::Prefix(item)).unwrap();
+        assert_eq!(native.read_prefix().unwrap().unwrap().get(), "{\"a\":  1}");
     });
 }
 

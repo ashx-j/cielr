@@ -284,7 +284,8 @@ impl ReviewContext {
         queue: &[Asked],
         call_id: &str,
     ) -> io::Result<ReviewContext> {
-        let instructions = (history.prefix())
+        let prefix = history.read_prefix()?;
+        let instructions = (prefix.as_deref())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
         let entries = history.entries();

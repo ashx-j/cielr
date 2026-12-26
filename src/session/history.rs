@@ -495,14 +495,19 @@ impl<B: Body> History<B> {
     }
 
     /// The latest `prefix`: the exact system prompt and tool list to send.
-    pub fn prefix(&self) -> Option<&RawValue> {
+    pub fn prefix(&self) -> Option<&B> {
         self.entries
             .iter()
             .rev()
             .find_map(|entry| match &entry.record {
-                Record::Prefix(prefix) => Some(&**prefix),
+                Record::Prefix(prefix) => Some(prefix),
                 _ => None,
             })
+    }
+
+    /// The JSON of `prefix`, which a native thread reads from the log.
+    pub fn read_prefix(&self) -> io::Result<Option<Box<RawValue>>> {
+        self.prefix().map(|prefix| self.read(prefix)).transpose()
     }
 
     /// Takes the session lock for a thread's first prompt or settings change, waiting up to
@@ -556,7 +561,7 @@ impl<B: Body> History<B> {
     /// Whether the log still has every item of the history.
     fn is_unchanged(&self) -> bool {
         let mut items = self.entries.iter().filter_map(|entry| entry.record.item());
-        items.all(|item| self.read(item).is_ok())
+        items.all(|item| self.read(item).is_ok()) && self.read_prefix().is_ok()
     }
 
     fn open(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
@@ -1279,7 +1284,7 @@ fn missing_log(paths: &Paths) -> Error {
     Error::Missing(format!("no session log at {}", paths.log().display()))
 }
 
-fn unreadable(path: &Path, error: &io::Error) -> Error {
+pub fn unreadable(path: &Path, error: &io::Error) -> Error {
     Error::Missing(format!(
         "cannot read session log {}: {error}",
         path.display()

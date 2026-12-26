@@ -70,7 +70,7 @@ impl Header {
 pub enum Record<B = Box<RawValue>> {
     /// The exact system prompt and tool list. Written at the first prompt. After a compaction
     /// the rebuilt one is in the compaction's `start`. A resume sends it byte for byte.
-    Prefix(Box<RawValue>),
+    Prefix(B),
     User(B),
     Assistant(B),
     Thinking(B),
@@ -602,7 +602,7 @@ pub struct LogItem {
     pub(super) at: u64,
     pub(super) len: u32,
     /// `Sum::of` its JSON.
-    pub(super) sum: u64,
+    pub sum: u64,
     /// The message is an environment item (`prompt::environment`).
     pub environment: bool,
     /// Its record says what it is on route `anthropic` (`is_known`).
@@ -722,6 +722,7 @@ pub enum Of<'r> {
     Call(&'r str),
     Result(&'r str),
     Offer,
+    Prefix,
     /// The `Lines` of a changed file.
     Lines,
 }
@@ -793,12 +794,13 @@ fn is_known(of: Of<'_>, item: &[u8]) -> bool {
         Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
         Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
         Of::Offer => item.starts_with(br#"{"type":"additional_tools","#),
-        Of::Lines => false,
+        Of::Prefix | Of::Lines => false,
     }
 }
 
 impl<B> Record<B> {
-    /// The request item of a record that is one. A `config` record holds its own.
+    /// The request item of a record that is one. A `config` record holds its own, and a `prefix`
+    /// record is the front of every request.
     pub fn item(&self) -> Option<&B> {
         match self {
             Record::User(item) | Record::Assistant(item) | Record::Thinking(item) => Some(item),
@@ -856,7 +858,7 @@ impl<B> Record<B> {
                     .map(|record| record.try_map(change))
                     .collect::<Result<_, E>>()?,
             }),
-            Record::Prefix(body) => Record::Prefix(body),
+            Record::Prefix(body) => Record::Prefix(change(Of::Prefix, body)?),
             Record::Config(body) => Record::Config(body),
             Record::TurnEnd(end) => Record::TurnEnd(end),
             Record::Held(held) => Record::Held(held),
