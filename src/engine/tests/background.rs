@@ -47,6 +47,53 @@ fn past_the_last_turn_in_a_row_the_user_reads_why_and_no_request_goes_out() {
     });
 }
 
+/// The client has the id of each turn that it saw an update of, and may fork from it.
+#[test]
+fn a_turn_that_showed_an_exit_and_failed_can_be_forked_from() {
+    for wakes in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let command = "while [ ! -e go ]; do sleep 0.05; done; exit 7";
+            let start = json!({"command": command, "background": true});
+            let refused = || Reply::status(400, &[], r#"{"error":{"message":"No."}}"#);
+            let server = FakeServer::start(vec![
+                answer(&[call("call_1", "bash", start)]),
+                text_answer("It ", "runs."),
+                refused(),
+                text_answer("Forked", "."),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let commands = &thread.context.commands;
+            turn(&thread, "Start it.").await.0.unwrap();
+            std::fs::write(scratch.file("go"), "").unwrap();
+            while !commands.running().is_empty() {
+                commands.changed().await;
+            }
+            let sink = Listen::new(|_| {});
+            let failed = match wakes {
+                true => {
+                    thread.wake_due().await;
+                    thread.wake(&sink).await
+                }
+                false => thread.turn(prompt(2, "Go on."), &sink).await,
+            };
+            assert!(failed.result.is_err());
+
+            let new = NewThread {
+                id: super::super::new_id(),
+                cwd: scratch.cwd().to_string_lossy().into_owned(),
+                registration: None,
+                settings: settings(Some("medium")),
+            };
+            let failed = failed.turn_id.unwrap();
+            let fork = engine.fork(thread.id(), Some(&failed), new).await.unwrap();
+            assert_eq!(turn(&fork, "Hello.").await.0, Ok(Stop::EndTurn));
+        });
+    }
+}
+
 #[test]
 fn a_hold_for_a_command_the_user_then_stops_does_not_hold_the_next_one() {
     let scratch = Scratch::new();

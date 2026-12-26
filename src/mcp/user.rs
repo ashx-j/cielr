@@ -185,7 +185,8 @@ impl UserServer {
     }
 
     /// Makes sure the user approved the server, with `ask` when they have not been asked. False
-    /// when they closed the form without an answer, so the caller asks nothing more now.
+    /// when they closed the form without an answer, or when someone else answered, so the caller
+    /// asks nothing more now.
     pub async fn allow(&self, ask: &impl AsyncFn(&Question) -> Option<Reply>) -> bool {
         let Some(question) = &self.question else {
             return true;
@@ -221,6 +222,7 @@ impl UserServer {
         let answer = reply.answers.first().and_then(|values| values.first());
         let allowed = match answer.map(String::as_str) {
             // In a delegated thread another agent may answer.
+            _ if reply.by_other => return false,
             Some(ALWAYS | ONCE) if !reply.by_user => Allowed::No(
                 "cielR was not told that the user gave the approval. They can add the server to the mcp.json in cielR's own folder instead",
             ),
@@ -245,7 +247,9 @@ impl UserServer {
     pub fn refusal(&self) -> Option<Error> {
         let why = match self.allowed.get() {
             Allowed::Yes => return None,
-            Allowed::Unasked => "the user has not approved it",
+            Allowed::Unasked => {
+                "the user has not approved it. They can also add it to the mcp.json in cielR's own folder"
+            }
             Allowed::No(why) => why,
         };
         Some(Error::Failed(format!(
