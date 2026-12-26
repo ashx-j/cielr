@@ -652,7 +652,7 @@ fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Recor
         Record::ToolResult(result) => {
             let long = result.item.bytes() > COMPACTION_TAIL_RESULT_MAX_BYTES;
             let item = log.item(&result.item)?;
-            let short = match long || !(images || result.item.images.is_empty()) {
+            let short = match long || !(images || result.item.image_files().is_empty()) {
                 true => shortened(&item, long, images),
                 false => None,
             };

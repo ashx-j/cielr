@@ -1739,7 +1739,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         pending.extend(asked.map(|asked| Pending {
-            record: Record::Asked(asked),
+            record: Record::Asked(Box::new(asked)),
             prompt: None,
             dropped: Vec::new(),
         }));
@@ -2255,7 +2255,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
-            && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
+            && let Err(failure) = self
+                .append(vec![Record::Asked(Box::new(asked))], false)
+                .await
         {
             output = error_output(failure.message);
         }
@@ -2413,7 +2415,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 unfit: unfit.take(),
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
-                let refused = Record::Acted(review::acted(call, true));
+                let refused = Record::Acted(Box::new(review::acted(call, true)));
                 // A log that takes no more lines fails the turn at the call's result.
                 let _ = self.append(vec![refused], false).await;
                 Err(reason)

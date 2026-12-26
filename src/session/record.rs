@@ -65,6 +65,8 @@ impl Header {
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
 ///
 /// `B` is what stands for a request item: its JSON, or its `LogItem` in a native thread's `History`.
+/// A long thread has thousands of records, each as large as the largest kind, so the large ones that
+/// are rare are in boxes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Record<B = Box<RawValue>> {
@@ -90,7 +92,7 @@ pub enum Record<B = Box<RawValue>> {
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
     /// the answers to an `ask_user` call, written when they come.
-    Asked(Asked),
+    Asked(Box<Asked>),
     /// The user rejected a call, or allowed that call later.
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
@@ -98,7 +100,7 @@ pub enum Record<B = Box<RawValue>> {
     /// The agent is about to change a file without a review, or a review saw its changes.
     Changed(Changed<B>),
     /// What the Auto reviewer sees of a call that did not run, or that a compaction cut away.
-    Acted(Acted),
+    Acted(Box<Acted>),
     /// A request that did not fit, or a summary request.
     Recovery(Recovery),
     /// Image files that requests leave out from here on, by the names the items hold.
@@ -193,7 +195,7 @@ pub struct TurnEnd {
     pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude: Option<ClaudeTurn>,
+    pub claude: Option<Box<ClaudeTurn>>,
 }
 
 /// Where a turn ended inside Claude Code: what a Claude-route resume or fork needs.
@@ -617,8 +619,8 @@ pub struct LogItem {
     pub known: bool,
     /// It has an `IMAGE_KEY`, so a request takes it apart.
     pub image_key: bool,
-    /// The image files a message or a tool result names, in order.
-    pub images: Box<[String]>,
+    /// The image files a message or a tool result names, in order, or `None` without any.
+    images: Option<Box<Box<[String]>>>,
 }
 
 impl LogItem {
@@ -627,12 +629,15 @@ impl LogItem {
         LogItem {
             environment: of == Of::Message && is_environment(item),
             image_key,
-            images: match image_key {
-                true => image_names(item).into(),
-                false => Box::default(),
-            },
+            images: (image_key.then(|| image_names(item)))
+                .filter(|names| !names.is_empty())
+                .map(|names| Box::new(names.into())),
             ..LogItem::plain(of, item.as_bytes(), at)
         }
+    }
+
+    pub fn image_files(&self) -> &[String] {
+        self.images.as_deref().map_or(&[], |names| names)
     }
 
     /// An item none of whose strings `is_telling`.
@@ -644,7 +649,7 @@ impl LogItem {
             environment: false,
             known: is_known(of, item),
             image_key: false,
-            images: Box::default(),
+            images: None,
         }
     }
 }
@@ -693,9 +698,11 @@ impl Body for LogItem {
     }
 
     fn images(&self) -> usize {
-        self.images.len()
+        self.image_files().len()
     }
 }
+
+const _: () = assert!(size_of::<Entry<LogItem>>() <= 88);
 
 /// Lines just written to the log, to find the places of their items in the order they have them.
 pub struct NewLines<'l> {

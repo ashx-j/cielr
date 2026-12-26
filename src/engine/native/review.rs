@@ -290,7 +290,7 @@ impl ReviewContext {
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
         let entries = history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some((asked.order, asked)),
+            Record::Asked(asked) => Some((asked.order, &**asked)),
             _ => None,
         });
         let queued = (queue.iter()).map(|asked| (order_base + asked.order, asked));
@@ -419,7 +419,7 @@ pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Reco
         .filter_map(|call| Some((call.index, call.read(history).transpose()?)))
         .take(REVIEW_OTHER_ACTIONS)
         .filter(|(index, _)| *index < cut)
-        .map(|(_, acted)| acted.map(Record::Acted))
+        .map(|(_, acted)| acted.map(|acted| Record::Acted(Box::new(acted))))
         .collect::<io::Result<Vec<Record>>>()?;
     acted.reverse();
     Ok(acted)
