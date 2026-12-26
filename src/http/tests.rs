@@ -1550,6 +1550,8 @@ fn a_body_cut_off_below_tls_fails() {
         body_of(&mut answer).await
     });
     assert!(matches!(cut, Err(Error::Body(_))), "{cut:?}");
+    let why = "peer closed connection without sending TLS close_notify";
+    assert_eq!(cut.unwrap_err().cause(), why);
 }
 
 #[test]
