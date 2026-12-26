@@ -256,7 +256,7 @@ impl Case {
         let reply = crate::tools::user::Reply {
             order: arrived(),
             by_user,
-            answers: vec![vec!["yes".to_owned()]],
+            answers: vec![vec![crate::tools::user::Given::Chosen("yes".to_owned())]],
         };
         self.asked.extend(answered(&questions, &reply));
         self

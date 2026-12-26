@@ -19,7 +19,7 @@ use crate::mcp::testkit::{GIVEN_ENV, SIGNED_OUT_ENV, starts, stdio_entry};
 use crate::mcp::toolbox::{Call, SEARCH, Toolbox};
 use crate::mcp::user::{FIND_TOOLS, Folders};
 use crate::tools::test_support::Scratch;
-use crate::tools::user::{Question, Reply};
+use crate::tools::user::{Given, Question, Reply};
 use crate::tools::{CancelSignal, ToolOutput};
 
 /// A cielR home and a project next to each other.
@@ -101,7 +101,7 @@ async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
         Some(Reply {
             order: 0,
             by_user,
-            answers: vec![vec![answer.to_owned()]],
+            answers: vec![vec![Given::Chosen(answer.to_owned())]],
         })
     };
     let _ = toolbox.approve(SEARCH, true, ask).await;

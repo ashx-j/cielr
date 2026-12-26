@@ -29,7 +29,7 @@ use super::{blocking, sdk_server, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
 use crate::prompt::repeats::hash;
-use crate::tools::user::{Choice, Question, Reply};
+use crate::tools::user::{Choice, Given, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 
 /// The one tool of the namespace `toolbox::SEARCH`.
@@ -227,8 +227,11 @@ impl UserServer {
         let Some(reply) = ask(&question).await else {
             return false;
         };
-        let answer = reply.answers.first().and_then(|values| values.first());
-        let allowed = match answer.map(String::as_str) {
+        let chosen = match reply.answers.first().map(Vec::as_slice) {
+            Some([Given::Chosen(value)]) => Some(value.as_str()),
+            _ => None,
+        };
+        let allowed = match chosen {
             // In a delegated thread another agent may answer.
             Some(ALWAYS | ONCE) if !reply.by_user => Allowed::No(
                 "cielR was not told that the user gave the approval. They can add the server to the mcp.json in cielR's own folder instead",
