@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::instructions::{real, repo_root};
-use crate::project::{may_follow, read_file};
+use crate::limits::{GIT_FILE_MAX_BYTES, GIT_HEAD_MAX_BYTES};
+use crate::project::{check_links, read_file};
 
 /// Where a repository's HEAD points.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,19 +43,18 @@ pub fn environment(cwd: &Path, shell: &str, now: SystemTime) -> String {
 /// The HEAD of the repository `cwd` is in, read from its files without running `git`. A
 /// worktree's or submodule's `.git` file names its own git folder in a `gitdir:` line, which
 /// holds its HEAD. `None` outside a repository. The repository is looked up from `cwd` with
-/// its symlinks resolved.
+/// its symlinks resolved. Git allows no control character in the name of a branch.
 pub fn git_head(cwd: &Path) -> Option<Head> {
     let cwd = real(cwd);
-    let dot_git = repo_root(&cwd)?.join(".git");
-    let Some(git_dir) = git_dir(&dot_git) else {
+    let root = repo_root(&cwd)?;
+    let head = git_dir(root).and_then(|git_dir| read_text(&git_dir.join("HEAD"), root));
+    let Some(head) = head else {
         return Some(Head::Unknown);
     };
-    let Some(head) = read_text(&git_dir.join("HEAD")) else {
-        return Some(Head::Unknown);
-    };
-    let head = head.trim();
+    let head = head.trim().lines().next().unwrap_or_default().trim_end();
     Some(match head.strip_prefix("ref:") {
-        Some(target) => {
+        _ if head.len() > GIT_HEAD_MAX_BYTES => Head::Unknown,
+        Some(target) if !target.trim().contains(char::is_control) => {
             let target = target.trim();
             Head::Branch(
                 target
@@ -66,25 +66,29 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
         None if !head.is_empty() && head.bytes().all(|b| b.is_ascii_hexdigit()) => {
             Head::Detached(head.to_owned())
         }
-        None => Head::Unknown,
+        _ => Head::Unknown,
     })
 }
 
-/// The git folder of a `.git` entry: the entry itself when it is a folder, or the path of its
-/// `gitdir:` line, relative to the folder that holds the file. `None` for one that `may_follow` refuses.
-fn git_dir(dot_git: &Path) -> Option<PathBuf> {
+/// The git folder of the repository in `root`: its `.git` when that is a folder, or the path of its
+/// `gitdir:` line, relative to `root`. `None` for one that `check_links` refuses.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    check_links(&dot_git, root).ok()?;
     if dot_git.is_dir() {
-        return Some(dot_git.to_owned());
+        return Some(dot_git);
     }
-    let file = read_text(dot_git)?;
+    let file = read_text(&dot_git, root)?;
     let target = file.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
-    let folder = dot_git.parent()?;
-    let target = folder.join(target.trim());
-    may_follow(&target, folder).then_some(target)
+    let target = root.join(target.trim());
+    check_links(&target, root).ok()?;
+    Some(target)
 }
 
-fn read_text(file: &Path) -> Option<String> {
-    String::from_utf8(read_file(file)?).ok()
+/// The text of a file of git, which the repository in `root` names.
+fn read_text(file: &Path, root: &Path) -> Option<String> {
+    check_links(file, root).ok()?;
+    String::from_utf8(read_file(file, GIT_FILE_MAX_BYTES)?).ok()
 }
 
 /// What an approval for the project in `cwd` counts for: its folder, and for one in a git
@@ -98,12 +102,12 @@ pub fn checkout(cwd: &Path) -> PathBuf {
     let dot_git = root.join(".git");
     let repository = match dot_git.symlink_metadata() {
         Ok(entry) if entry.is_dir() => Some(dot_git),
-        Ok(entry) if entry.is_file() => git_dir(&dot_git).and_then(|git_dir| {
+        Ok(entry) if entry.is_file() => git_dir(root).and_then(|git_dir| {
+            let listed = read_text(&git_dir.join("gitdir"), root)?;
             let git_dir = real(&git_dir);
-            let listed = read_text(&git_dir.join("gitdir"))?;
             let listed = git_dir.join(listed.trim());
             let worktrees = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?;
-            (may_follow(&listed, root) && real(&listed) == real(&dot_git))
+            (check_links(&listed, root).is_ok() && real(&listed) == real(&dot_git))
                 .then(|| worktrees.parent().map(Path::to_owned))?
         }),
         _ => None,
