@@ -122,6 +122,8 @@ def shipped(program):
     for binary in program.path, path:
         sections = subprocess.run(["readelf", "-SW", binary], check=True, capture_output=True, text=True).stdout
         sizes.append(int(re.search(r" \.text\.hot +\S+ +\S+ +\S+ +(\S+)", sections)[1], 16))
+        if " .rodata.cold " not in sections:
+            raise SystemExit(f"All of cielR's constants are among those of the C library, which every thread holds, because build.rs expects another name of cielR's object file. See it with `{MAP}`.")
     if sizes[0] != sizes[1]:
         raise SystemExit(f"The listed code has {sizes[0]} bytes, but {sizes[1]} in the shipped binary, where zig names its sections in another way than build.rs expects. See the names with `{MAP}`.")
     return path
