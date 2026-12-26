@@ -274,10 +274,7 @@ mod windows {
     use tokio::net::windows::named_pipe::NamedPipeServer;
     use tokio::time::{Duration, sleep, timeout};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    };
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        CloseHandle, HANDLE, NTSTATUS, RtlNtStatusToDosError, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -286,8 +283,7 @@ mod windows {
         TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread,
-        THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     use crate::limits::KILLED_JOB_WAIT;
@@ -374,36 +370,30 @@ mod windows {
         unsafe { NamedPipeServer::from_raw_handle(pipe?.into_raw_handle()) }
     }
 
-    /// Puts a child created suspended into `job`, then resumes its threads.
+    /// Puts a child created suspended into `job`, then lets it run.
     pub fn adopt(job: &Job, child: &tokio::process::Child) -> io::Result<()> {
-        let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
+        let Some(process) = child.raw_handle() else {
             return Err(io::Error::other("the child exited before it was contained"));
         };
-        // SAFETY: plain Win32 calls; every handle opened here is closed here.
+        // SAFETY: plain Win32 calls on handles that are open.
         unsafe {
-            if AssignProcessToJobObject(job.0, process as HANDLE) == 0 {
+            if AssignProcessToJobObject(job.0, process) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
+            let status = NtResumeProcess(process);
+            if status < 0 {
+                let code = RtlNtStatusToDosError(status);
+                return Err(io::Error::from_raw_os_error(code as i32));
             }
-            let mut entry: THREADENTRY32 = zeroed();
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !thread.is_null() {
-                        ResumeThread(thread);
-                        CloseHandle(thread);
-                    }
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
         }
         Ok(())
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        /// Resumes every thread of `process`. Microsoft documents only `ResumeThread`, which needs the
+        /// child's thread, and `std` gives no handle of that.
+        fn NtResumeProcess(process: HANDLE) -> NTSTATUS;
     }
 
     /// Puts cielR into a kill-on-close job, once. Its children start inside it. Without it a cielR
