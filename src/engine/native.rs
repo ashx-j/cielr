@@ -1530,7 +1530,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Reply::Interrupted => return Ok(Stop::Cancelled),
                 Reply::TooLarge(failure) => {
                     refusal = Some(failure);
-                    resent.set(0);
                     continue;
                 }
                 Reply::BrokeOff => continue,
@@ -1542,7 +1541,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 status,
             } = finished;
             let used = usage.uncached_input + usage.cached_input + usage.output;
-            resent.set(0);
+            if status != Status::Mismatched {
+                resent.set(0);
+            }
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
