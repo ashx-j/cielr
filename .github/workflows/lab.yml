@@ -9,6 +9,22 @@ env:
   GH_TOKEN: "${{ github.token }}"
 defaults: { run: { shell: bash } }
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          git worktree add -q --detach /tmp/src "d2510adf00dd22de06c889cc66a514bdb4681a54"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: |
+          cd /tmp/src; cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+          CIELR_SKIP_CLAUDE_TESTS=1 cargo test --locked > /tmp/test.txt 2>&1 || { grep -E "^error|panicked|FAILED" -A6 /tmp/test.txt | head -150; exit 1; }; grep "^test result" /tmp/test.txt
   look:
 
     runs-on: ubuntu-24.04
@@ -25,10 +41,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           mkdir -p /tmp/bin; touch /tmp/bin/x; for n in ; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D /tmp/bin; done; chmod +x /tmp/bin/*; cd /tmp/lab
-          sudo apt-get update -q > /dev/null; sudo apt-get install -y -q valgrind > /dev/null; C=climb/cold; O=/tmp/out
-          for n in base cold tasks; do gh run download 51922037992 -R $GITHUB_REPOSITORY -n own-$n -D /tmp/own-$n; b=/tmp/own-$n/own.sym; chmod +x $b
-          python3 -B $C/blocks.py $b $O/$n.blocks.json at_empty at_turn at_long; python3 -B $C/data.py $b $O/$n.data.json at_empty at_turn
-          { echo "=== $n"; python3 $C/cov.py $O/$n.blocks.json at_turn 0; python3 $C/groups.py $b $O/$n.blocks.json $O/$n.data.json at_empty; python3 $C/groups.py $b $O/$n.blocks.json $O/$n.data.json at_turn; } > $O/$n.txt; done
+          b=/tmp/own-base; gh run download 51922037992 -R $GITHUB_REPOSITORY -n own-base -D $b; chmod +x $b/own.sym; python3 -B climb/cold/sets.py $b/own.sym /tmp/out/sets.json | tee /tmp/out/sets.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "look", path: /tmp/out, retention-days: 7 }
