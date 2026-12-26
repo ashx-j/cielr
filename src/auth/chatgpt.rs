@@ -901,10 +901,14 @@ impl Credentials for ThreadCredentials {
         let (store, id) = (self.chatgpt.store.clone(), self.registration);
         Box::new(move || {
             let file = store.read().ok()?;
-            let tokens = tokens_in(&file, id)
-                .ok()
-                .filter(|tokens| can_send(tokens))?;
-            Some(Stored::new(tokens.access_token.expose().to_owned()))
+            let tokens = tokens_in(&file, id).ok()?;
+            match can_send(tokens) {
+                true => Some(Stored::new(tokens.access_token.expose().to_owned())),
+                false => tokens
+                    .refresh_token
+                    .as_ref()
+                    .map(|_| Stored::needs_refresh()),
+            }
         })
     }
 
