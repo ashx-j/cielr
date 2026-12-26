@@ -15,6 +15,7 @@
 //! stops the search within one read of the file.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
@@ -25,6 +26,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
 use memchr::{memchr, memchr_iter, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
+use regex_syntax::ast::{Ast, ClassPerl, ClassPerlKind, parse::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -336,7 +338,7 @@ enum Pattern {
     Literal(Box<Finder<'static>>),
     /// A match of the regex. Unless it `Never` spans lines, its `^` and `$` also match at the ends of
     /// a line within a text.
-    Regex(Regex, SpansLines),
+    Regex(Box<LineRegex>, SpansLines),
 }
 
 /// When a search of many lines at once finds a match if 1 of them matches alone. It may also find a
@@ -372,18 +374,30 @@ impl Pattern {
             true => (regex::escape(&args.pattern).into(), SpansLines::Always),
             false => (Cow::Borrowed(&*args.pattern), SpansLines::of(&args.pattern)),
         };
-        let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(ignore_case)
-            .multi_line(!matches!(spans, SpansLines::Never))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Pattern::Regex(regex, spans))
+        let builder = |pattern: &str| {
+            let mut builder = RegexBuilder::new(pattern);
+            builder
+                .case_insensitive(ignore_case)
+                .multi_line(!matches!(spans, SpansLines::Never));
+            builder
+        };
+        let wide = widened(&pattern).and_then(|wide| builder(&wide).build().ok());
+        let regex = LineRegex::new(wide, builder(&pattern)).map_err(|e| e.to_string())?;
+        Ok(Pattern::Regex(Box::new(regex), spans))
     }
 
     fn matches(&self, line: &[u8]) -> bool {
         match self {
             Pattern::Literal(finder) => finder.find(line).is_some(),
             Pattern::Regex(regex, _) => regex.is_match(line),
+        }
+    }
+
+    /// Whether 1 of `lines`, which `searches_at_once`, may match. Else none does.
+    fn may_match(&self, lines: &[u8]) -> bool {
+        match self {
+            Pattern::Regex(regex, _) => regex.may_match(lines),
+            Pattern::Literal(_) => self.matches(lines),
         }
     }
 
@@ -412,7 +426,7 @@ impl Pattern {
             }
             let end = block.end;
             let lines = &text[at..end];
-            if block.at_once && !self.matches(lines.strip_suffix(b"\n").unwrap_or(lines)) {
+            if block.at_once && !self.may_match(lines.strip_suffix(b"\n").unwrap_or(lines)) {
                 at = end;
             }
             while at < end {
@@ -426,6 +440,102 @@ impl Pattern {
         text.len()
     }
 }
+
+/// A regex that looks at text beyond ASCII only when it has to. To compile a `\w` or `\d` with all
+/// letters and digits of Unicode takes longer than to search a small project.
+struct LineRegex {
+    /// Matches where `exact` does, and maybe elsewhere in a text that is not ASCII.
+    wide: Regex,
+    /// Once it is there it does all the work.
+    exact: OnceCell<Regex>,
+    builder: RegexBuilder,
+}
+
+impl LineRegex {
+    fn new(wide: Option<Regex>, builder: RegexBuilder) -> Result<LineRegex, regex::Error> {
+        let (wide, exact) = match wide {
+            Some(wide) => (wide, OnceCell::new()),
+            None => {
+                let exact = builder.build()?;
+                (exact.clone(), exact.into())
+            }
+        };
+        Ok(LineRegex {
+            wide,
+            exact,
+            builder,
+        })
+    }
+
+    fn may_match(&self, text: &[u8]) -> bool {
+        self.exact.get().unwrap_or(&self.wide).is_match(text)
+    }
+
+    fn is_match(&self, line: &[u8]) -> bool {
+        if self.exact.get().is_some() || line.is_ascii() {
+            return self.may_match(line);
+        }
+        // In ASCII the classes are the same, so `exact` matches there too.
+        let found = self.wide.find(line);
+        found.is_some_and(|found| found.as_bytes().is_ascii() || self.exact().is_match(line))
+    }
+
+    fn exact(&self) -> &Regex {
+        self.exact.get_or_init(|| {
+            // It does not fail, since `widened` takes no pattern that may be too large.
+            self.builder.build().unwrap_or_else(|_| self.wide.clone())
+        })
+    }
+}
+
+/// `pattern` with a class of bytes in place of each `\w` and `\d`, which matches the same in ASCII and
+/// also every other character. `None` when it has no `\w` or `\d` outside brackets, and when the exact
+/// regex may be too large, which is an error that the model has to see.
+///
+/// Where the exact pattern matches, this one does too: each `\w` can match the same characters, and all
+/// else, `\b` too, looks at the same text. A class in brackets can be negated, so it stays.
+fn widened(pattern: &str) -> Option<String> {
+    if pattern.len() > WIDENED_MAX_BYTES || pattern.contains('{') {
+        return None;
+    }
+    let parsed = Parser::new().parse(pattern).ok()?;
+    let mut classes = Vec::new();
+    add_classes(&parsed, &mut classes);
+    let mut wide = String::new();
+    let mut at = 0;
+    for class in &classes {
+        wide += &pattern[at..class.span.start.offset];
+        wide += match class.kind {
+            ClassPerlKind::Digit => r"(?-iu:[0-9]|[\x80-\xFF]+)",
+            _ => r"(?-iu:[0-9A-Za-z_]|[\x80-\xFF]+)",
+        };
+        at = class.span.end.offset;
+    }
+    (at > 0).then(|| wide + &pattern[at..])
+}
+
+/// Adds each `\w` and `\d` outside brackets, in their order.
+fn add_classes<'a>(ast: &'a Ast, classes: &mut Vec<&'a ClassPerl>) {
+    match ast {
+        Ast::ClassPerl(class) if !class.negated && class.kind != ClassPerlKind::Space => {
+            classes.push(class);
+        }
+        Ast::Repetition(repetition) => add_classes(&repetition.ast, classes),
+        Ast::Group(group) => add_classes(&group.ast, classes),
+        Ast::Alternation(parts) => parts
+            .asts
+            .iter()
+            .for_each(|part| add_classes(part, classes)),
+        Ast::Concat(parts) => parts
+            .asts
+            .iter()
+            .for_each(|part| add_classes(part, classes)),
+        _ => {}
+    }
+}
+
+/// A pattern of this size, without a `{`, is far from the size that `regex` refuses.
+const WIDENED_MAX_BYTES: usize = 200;
 
 /// A longer text is searched as a regex, which refuses a huge one.
 const LITERAL_MAX_BYTES: usize = 1000;
@@ -623,7 +733,7 @@ mod tests {
     use serde_json::json;
 
     use crate::tools::CancelSignal;
-    use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+    use crate::tools::test_support::{Numbers, Scratch, call, run_test, text, write_file};
 
     #[cfg(windows)]
     #[test]
@@ -735,6 +845,8 @@ mod tests {
             r"\W日",
             r"(foo|bar)[^z]*fn",
             r"\<foo\>",
+            r"\w\d*$",
+            r"foo\w",
             "",
             ".*",
         ];
@@ -762,7 +874,7 @@ mod tests {
                 for ending in ["\n", "\r\n"] {
                     let text = ["-", line, "-"].join(ending);
                     let text = text.as_bytes();
-                    let none = search.searches_at_once(text) && !search.matches(text);
+                    let none = search.searches_at_once(text) && !search.may_match(text);
                     assert!(!(none && matches), "{pattern:?} {line:?} {ending:?}");
                 }
             }
@@ -771,9 +883,173 @@ mod tests {
         for pattern in ["foo", "foo+", "^fn", r"\bfoo$"] {
             let (search, text) = (parse(pattern), b"a fn\nfo o\n-");
             assert!(
-                search.searches_at_once(text) && !search.matches(text),
+                search.searches_at_once(text) && !search.may_match(text),
                 "{pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn a_wider_class_finds_the_lines_of_the_exact_one() {
+        let pieces = [
+            r"\w",
+            r"\w",
+            r"\w+",
+            r"\w*",
+            r"\w??",
+            r"\d",
+            r"\d+",
+            r"\d?",
+            r"\W",
+            r"\D",
+            r"\S",
+            r"\s*",
+            r"[\w-]",
+            r"[^\w]",
+            r"[^\d\s]",
+            r"[]\w]",
+            r"[a&&\w]",
+            r"[[:alpha:]\d]",
+            r"\[\w\]",
+            r"\\w",
+            r"\b",
+            r"\B",
+            r"\<",
+            r"\>",
+            "^",
+            "$",
+            "a",
+            "b",
+            "_",
+            "1",
+            ".",
+            "é",
+            "日",
+            r"\.",
+            r"\pL",
+            r"(\w)",
+            r"(\w|-)",
+            r"(\d\w)+",
+            r"(?:\w\d)*",
+            r"(?i:\w)",
+            r"(?-u:\w)",
+            r"(?s:.)\w",
+            "|",
+            "ſ",
+            r"\w{2}",
+            r"(?x: \w # [\w \n )",
+        ];
+        let texts: [&[u8]; 28] = [
+            b"a",
+            b"b",
+            b"_",
+            b"1",
+            b"9",
+            b"-",
+            b".",
+            b" ",
+            b"[",
+            b"]",
+            b"\\",
+            b"w",
+            b"K",
+            "é".as_bytes(),
+            "日".as_bytes(),
+            "٣".as_bytes(),
+            "½".as_bytes(),
+            "—".as_bytes(),
+            "😀".as_bytes(),
+            "\u{301}".as_bytes(),
+            "ſ".as_bytes(),
+            "\u{212A}".as_bytes(),
+            "\u{A0}".as_bytes(),
+            b"\xFF",
+            b"\x80",
+            b"\xE6\x97",
+            b"\xC3",
+            b"\r",
+        ];
+        let mut numbers = Numbers(17);
+        let (mut widened, mut extra, mut found) = (0, 0, 0);
+        for _ in 0..1000 {
+            let pattern: String = (0..=numbers.below(5))
+                .map(|_| numbers.pick(&pieces))
+                .collect();
+            let ignore_case = numbers.below(3) == 0;
+            let exact = super::RegexBuilder::new(&pattern)
+                .case_insensitive(ignore_case)
+                .build();
+            let args = json!({ "pattern": pattern, "ignoreCase": ignore_case });
+            let search = super::Pattern::new(&serde_json::from_value(args).unwrap());
+            let (search, exact) = match (search, exact) {
+                (Ok(search), Ok(exact)) => (search, exact),
+                (search, exact) => {
+                    assert_eq!(
+                        search.err(),
+                        exact.err().map(|e| e.to_string()),
+                        "{pattern:?}"
+                    );
+                    continue;
+                }
+            };
+            let is_wide = |search: &super::Pattern| match search {
+                super::Pattern::Regex(regex, _) => regex.exact.get().is_none(),
+                super::Pattern::Literal(_) => false,
+            };
+            widened += usize::from(is_wide(&search));
+            let lines: Vec<Vec<u8>> = (0..12)
+                .map(|_| {
+                    (0..numbers.below(7))
+                        .flat_map(|_| texts[numbers.below(texts.len())])
+                        .copied()
+                        .collect()
+                })
+                .collect();
+            let text = lines.join(&b'\n');
+            let expected: Vec<bool> = lines
+                .iter()
+                .map(|line| exact.is_match(super::without_ending(line)))
+                .collect();
+            let (mut at, mut block, mut starts) = (0, super::Block::default(), Vec::new());
+            while at < text.len() {
+                at = search.next_line(&text, at, &mut block);
+                if at < text.len() {
+                    starts.push(at);
+                    at += super::line_at(&text, at).len();
+                }
+            }
+            let mut start = 0;
+            for (line, expected) in lines.iter().zip(expected) {
+                // The end of the text after its last newline is no line.
+                if start < text.len() {
+                    let line = String::from_utf8_lossy(line);
+                    assert_eq!(
+                        starts.contains(&start),
+                        expected,
+                        "{pattern:?} {ignore_case} {line:?}"
+                    );
+                    found += usize::from(expected);
+                }
+                start += line.len() + 1;
+            }
+            extra += usize::from(super::widened(&pattern).is_some() && !is_wide(&search));
+        }
+        println!("{widened} patterns widened, {extra} needed the exact one, {found} lines found");
+        assert!(
+            widened > 400 && extra > 50 && found > 1500,
+            "{widened} {extra} {found}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_that_is_widened_is_never_too_large() {
+        for piece in [
+            r"\W", r"\S", r"\PL", r"\pL", r"[^\w]", r"(\W+)*", r"(?i)\pL", r"\w", "[^k]",
+        ] {
+            let pattern = piece.repeat(super::WIDENED_MAX_BYTES / piece.len());
+            let mut regex = super::RegexBuilder::new(&pattern);
+            regex.case_insensitive(true).size_limit(5 << 20);
+            assert!(regex.build().is_ok(), "{piece}");
         }
     }
 
