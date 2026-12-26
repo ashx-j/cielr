@@ -540,6 +540,7 @@ pub enum Answer {
 #[cfg(test)]
 mod tests {
     use super::{McpServer, PromptRequest, take_images, uncut};
+    use crate::acp::json;
     use crate::acp::jsonrpc::Envelope;
     use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
@@ -556,7 +557,8 @@ mod tests {
         let mut prompt: PromptRequest =
             serde_json::from_str(envelope.params.unwrap().get()).unwrap();
         prompt.put_images(images);
-        (serde_json::to_value(prompt).unwrap(), count)
+        let json = json::to_vec(&prompt, 0);
+        (serde_json::from_slice(&json).unwrap(), count)
     }
 
     #[test]

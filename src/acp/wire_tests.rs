@@ -135,7 +135,7 @@ fn check_types(
             }
             let call = ClientRequest::parse(method, params(&envelope, method)?)?
                 .ok_or(format!("cielR implements no method {method}"))?;
-            serde_json::to_value(Request {
+            written(&Request {
                 jsonrpc: Version::V2,
                 id,
                 call,
@@ -144,7 +144,7 @@ fn check_types(
         (Side::Client, Some(method), None) => {
             let call = ClientNotification::parse(method, params(&envelope, method)?)?
                 .ok_or(format!("cielR knows no notification {method}"))?;
-            serde_json::to_value(Notification {
+            written(&Notification {
                 jsonrpc: Version::V2,
                 call,
             })?
@@ -184,8 +184,12 @@ fn params<'a>(envelope: &Envelope<'a>, method: &str) -> Check<&'a RawValue> {
 
 /// Reads `json` as `T` and writes it back.
 fn rewrite<T: DeserializeOwned + Serialize>(json: &str) -> Check<Value> {
-    let written = json::to_vec(&serde_json::from_str::<T>(json)?, 0);
-    Ok(serde_json::from_slice(&written)?)
+    written(&serde_json::from_str::<T>(json)?)
+}
+
+/// `message` as cielR writes it.
+fn written(message: &impl Serialize) -> Check<Value> {
+    Ok(serde_json::from_slice(&json::to_vec(message, 0))?)
 }
 
 /// What the lines so far left open: requests, sessions and turns. Reads the lines as JSON, so phase 2's

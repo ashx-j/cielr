@@ -18,13 +18,18 @@ pub struct LongText<'a>(pub Cow<'a, str>);
 
 impl Serialize for LongText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Reaches `LongTexts::write_byte_array`, which nothing else cielR writes does.
-        serializer.serialize_bytes(self.0.as_bytes())
+        long_text(&self.0, serializer)
     }
 }
 
-/// `long_texts` is the length of all `LongText`s in `message`, so that the JSON rarely has to move
-/// while it grows.
+/// `serialize_with` of a field that is a string in a client's messages and a `LongText` in cielR's.
+pub fn long_text<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    // Reaches `LongTexts::write_byte_array`, which nothing else cielR writes does.
+    serializer.serialize_bytes(text.as_bytes())
+}
+
+/// `long_texts` is the length of all texts in `message` that `long_text` writes, so that the JSON
+/// rarely has to move while it grows.
 pub fn to_vec(message: &impl Serialize, long_texts: usize) -> Vec<u8> {
     let mut json = Vec::with_capacity(128 + long_texts + long_texts / 8);
     let mut serializer = serde_json::Serializer::with_formatter(&mut json, LongTexts);
