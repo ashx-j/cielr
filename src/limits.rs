@@ -248,7 +248,7 @@ pub const WALK_PATH_MAX: usize = if cfg!(windows) {
 #[cfg(windows)]
 pub const FOLDER_LISTING_BYTES: usize = 16 * KIB;
 
-/// How long `cielr run` and a status refresh wait at exit for blocking work that still runs, such as
+/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
