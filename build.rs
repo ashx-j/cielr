@@ -56,7 +56,7 @@ fn main() {
     let order = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
-.rodata : {{ *(.rodata.cst* .rodata.str*)\n*(EXCLUDE_FILE(*libring*) .rodata EXCLUDE_FILE(*libring* */cielr-*.o) .rodata.*)\n{of_every_turn}*libring*:*(.rodata .rodata.*)\n{constants}}}
+.rodata : {{ *(.rodata.cst* .rodata.str*)\n*(EXCLUDE_FILE(*libring*) .rodata EXCLUDE_FILE(*libring* */cielr[.-]*.o) .rodata.*)\n{of_every_turn}*libring*:*(.rodata .rodata.*)\n{constants}}}
 .rodata.cold ALIGN(65536) : {{ *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
 }} INSERT BEFORE .gcc_except_table;
 SECTIONS {{ .data.rel.ro : {{
