@@ -82,6 +82,8 @@ impl fmt::Display for Error {
 pub struct Paths {
     dir: PathBuf,
     id: String,
+    /// `false` for a thread that is deleted when its process ends, so a crash can lose it.
+    synced: bool,
 }
 
 impl Paths {
@@ -98,6 +100,7 @@ impl Paths {
         Ok(Paths {
             dir: sessions_dir(home),
             id: id.to_owned(),
+            synced: true,
         })
     }
 

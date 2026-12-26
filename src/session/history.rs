@@ -277,13 +277,16 @@ pub struct History<B = Box<RawValue>> {
 
 impl<B: Body> History<B> {
     /// Writes the log of a new session with only its header, through a temp file. For
-    /// `session/new`. Takes no lock: the id is new.
+    /// `session/new`. Takes no lock: the id is new. Only a `synced` log and its images are on the
+    /// disk before cielR counts on it.
     pub fn create(
         home: &Path,
         header: Header,
         interrupted: InterruptedResult,
+        synced: bool,
     ) -> Result<Self, Error> {
-        let paths = Paths::new(home, &header.session_id)?;
+        let mut paths = Paths::new(home, &header.session_id)?;
+        paths.synced = synced;
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
@@ -659,7 +662,7 @@ impl<B: Body> History<B> {
             log.write_all_at(&self.unwritten, self.whole_len)?;
             changed = true;
         }
-        if changed {
+        if changed && self.paths.synced {
             log.file.sync_data()?;
         }
         self.whole_len += self.unwritten.len() as u64;
@@ -669,6 +672,7 @@ impl<B: Body> History<B> {
             committed: self.whole_len,
             blobs: self.paths.blobs(),
             sessions: self.paths.dir.clone(),
+            synced: self.paths.synced,
             next_blob: None,
             broken: false,
             #[cfg(test)]
@@ -852,6 +856,8 @@ pub struct LogWriter {
     committed: u64,
     blobs: PathBuf,
     sessions: PathBuf,
+    /// As in `Paths`.
+    synced: bool,
     /// Number of the next image file, found on the first `write_blob`.
     next_blob: Option<u64>,
     /// A failed line could not be cut off. A later line would leave it in the middle of the
@@ -972,6 +978,9 @@ impl LogWriter {
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
     /// unsynced lines, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
+        if !self.synced {
+            return Ok(());
+        }
         let synced = self.log.file.sync_data();
         #[cfg(test)]
         let synced = match mem::take(&mut self.fail_sync) {
@@ -990,8 +999,10 @@ impl LogWriter {
             Some(number) => number,
             None => {
                 private_dir(&self.blobs)?;
-                // The images folder may be new.
-                sync_dir(&self.sessions)?;
+                if self.synced {
+                    // The images folder may be new.
+                    sync_dir(&self.sessions)?;
+                }
                 last_blob_number(&self.blobs)? + 1
             }
         };
@@ -1000,10 +1011,12 @@ impl LogWriter {
         let mut file = private_file().write(true).create_new(true).open(&path)?;
         // The number is used from here on, so a failed write doesn't block every later image.
         self.next_blob = Some(number + 1);
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| sync_dir(&self.blobs));
+        let mut written = file.write_all(bytes);
+        if self.synced {
+            written = written
+                .and_then(|()| file.sync_data())
+                .and_then(|()| sync_dir(&self.blobs));
+        }
         if written.is_err() {
             let _ = fs::remove_file(&path);
         }
@@ -1339,7 +1352,9 @@ pub(super) fn write_new_log(
             .open(&temp)?;
         file.write_all(&header.0)?;
         body(&mut file)?;
-        file.sync_all()?;
+        if paths.synced {
+            file.sync_all()?;
+        }
         rename_retrying(&temp, &paths.log())?;
         Ok(())
     })();
@@ -1347,7 +1362,9 @@ pub(super) fn write_new_log(
         let _ = fs::remove_file(&temp);
     }
     written?;
-    if let Err(error) = sync_dir(&paths.dir) {
+    if paths.synced
+        && let Err(error) = sync_dir(&paths.dir)
+    {
         let _ = fs::remove_file(paths.log());
         return Err(error.into());
     }

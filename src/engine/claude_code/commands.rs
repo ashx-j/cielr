@@ -301,7 +301,7 @@ mod tests {
             },
             timing: Timing::default(),
             status: None,
-            transcripts: true,
+            resumable: true,
         });
         let settings = Settings {
             model: "claude-opus-5-5".to_owned(),

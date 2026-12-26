@@ -956,7 +956,8 @@ mod tests {
             let mut random = Random(seed << 32 | 0x9e37_79b9);
             let home = TempHome::new();
             run(Duration::from_secs(60), async {
-                let mut history = History::create(&home, header("s1"), interrupted_result).unwrap();
+                let mut history =
+                    History::create(&home, header("s1"), interrupted_result, true).unwrap();
                 let mut writer = history.lock().unwrap();
                 // What a history that keeps every body holds, now and at each turn's end.
                 let mut memory: Vec<Record> = Vec::new();

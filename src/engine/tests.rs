@@ -176,6 +176,7 @@ fn engine_over(
 ) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
+        resumable: true,
         homes: Homes {
             cielr: scratch.home(),
             user: None,

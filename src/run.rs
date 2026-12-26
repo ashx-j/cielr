@@ -10,8 +10,8 @@
 //! It prints only the final answer on stdout. Without `--read-only` the model gets no tools and
 //! a short system prompt with no instruction files, with it the read-only ones. The engine keeps
 //! every thread in a session log, so `--print` keeps its own in a folder of its own
-//! (`print::PrintHome`) and deletes it when the turn ends. A killed run's folder goes at the next
-//! `--print` start.
+//! (`print::PrintHome`), without syncs, and deletes it when the turn ends. A killed run's folder
+//! goes at the next `--print` start.
 //!
 //! Without `--print`, the turn gets every tool (or the read-only ones), keeps its session
 //! under `CIELR_HOME` so `--resume <id>` can continue it, and prints its events on stdout,
@@ -274,7 +274,7 @@ async fn run_claude(
         homes: Homes::detect().map_err(internal)?,
         timing: claude_code::Timing::default(),
         status: None,
-        transcripts: !options.print,
+        resumable: !options.print,
     });
     run_turn(&engine, &options, None, cwd, prompt, stop)
         .await?
@@ -297,6 +297,7 @@ async fn run_native(
     let sign_in = SignIn::of(api, Store::new(&home), http.clone());
     let config = Config {
         home: thread_home,
+        resumable: !options.print,
         homes: Homes::detect().map_err(internal)?,
         api,
         url: responses::url(api).map_err(|message| Exit::new(EXIT_USAGE, message))?,
