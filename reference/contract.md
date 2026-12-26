@@ -167,8 +167,9 @@ Ciel sends one `initialize` request that carries `protocolVersion: 2` together w
 
 | Capability | Value | Effect in Ciel |
 |---|---|---|
-| `loadSession` | `false` | Ciel reactivates a released thread with `session/resume`. With `loadSession` it would call `session/load`, and cielR would replay the whole thread after every release. |
+| `loadSession` | `false` | Ciel reactivates a released thread with `session/resume`. With `loadSession` it would call `session/load`, and cielR would replay the whole thread after every release. Another client gets `true`, but not on the Claude route ("The history for other clients"). |
 | `sessionCapabilities.resume`, `.fork`, `.close` | set | |
+| `sessionCapabilities.list`, `.delete` | left out | Ciel keeps its own list of threads. Another client gets both. |
 | `mcpCapabilities.http` | `true` | Ciel sends its HTTP MCP server. cielR advertises nothing else, because Ciel sends exactly 1 server list: ACP servers when `acp` is true, else HTTP servers, else a stdio bridge. |
 | `promptCapabilities.image` | `true` | |
 | `promptCapabilities.embeddedContext` | `false`, or `true` for another client on a native route | "ACP: a turn" says how a resource reaches the model. |
@@ -185,7 +186,7 @@ cielR sends `compaction_update` only when the client's capabilities include `ses
 
 A client that cannot show something gets it as a paragraph of the answer, an `agent_message_chunk`: a proposed plan without the capability `plan`, a notice without `session.notices`, starting with `[cielR]`, and 1 line at the end of a `/compact` without `session.compaction`.
 
-Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). It does not implement `session/load`, `session/set_model` or `session/set_mode`.
+Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). For other clients than Ciel it also implements `session/list`, `session/delete` and `session/load` ("The history for other clients"), which fail for Ciel with `-32601`. It does not implement `session/set_model` or `session/set_mode`.
 
 ## ACP: other clients
 
@@ -207,6 +208,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
 - These fields are left out: the `name` of a tool call, the `line` of a location, which is where a `read` starts, the `description` of a mode, and the route in `agentInfo.title`.
 - A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
+- `session/list`, `session/delete` and `session/load` do not exist, because Ciel keeps its own list and history of threads.
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`. cielR takes a model of the new list there, but Ciel checks a choice against the options it got at `session/new`, `session/resume` or `session/fork`, so its user can pick such a model only after the next activation.
 
 ## ACP: config options
@@ -259,6 +261,22 @@ The models come from the route's status cache. On the routes other than `claude`
 - Every activation (`new`, `resume`, `fork`) carries `mcpServers`. cielR uses the newest URL and headers each time, sends those headers unchanged, and never stores them.
 - `session/close` stops the thread's model process and its background commands, sends each command's final exit update, then answers the close and releases the session. A turn that still runs is cancelled, and its prompts get their `cancelled` before that. A close of a session that is not open is answered `{}` too. When the last write of the log fails, the close fails with class `internal`, and the session is released all the same.
 
+**The history for other clients.** Ciel gets none of these 3 methods.
+
+- `session/list` gives the threads of the process's route that have a message, the one that changed last first, 50 on a page. `cwd` keeps those of exactly that folder, and `cursor` takes the `nextCursor` of the page before. A cursor that is not cielR's fails with `-32602`. `title` is the first line of the first message as the user typed it, at most 80 characters. It is left out when the user typed no text there, also when another agent sent the message. `updatedAt` is when the last turn ended, so opening a thread or changing a setting does not change it. The log of an older cielR does not hold that, so there it is the time of the log's file. After a kill during the last turn it is one of these: the end of the turn before, or the file's time when that turn wrote more than 8 KiB.
+- `session/delete` deletes the files of 1 thread, with the rules of `cielr sessions delete`. It fails with class `session_busy` for a thread that is open in this process, and after 3 seconds for one that another process runs. A process that opened the thread and gave it no prompt does not hold it. A thread of another route stays, and so does one whose log cielR cannot read, and the request fails with class `internal`. An id without files is a success, as ACP asks. For one without a log it deletes what an earlier delete that failed left. A delete waits for a load or resume of the thread that came before it, and the other way around. The request names no folder, so the client has to take the id from its list. On the Claude route the transcript stays, which is Claude Code's.
+- `session/load` is a `session/resume` that sends the whole thread before its answer, also what lies before a compaction. `cwd` has to be the thread's own folder, by any path that leads there. Else the load fails with `-32602` and names both folders. The updates are the ones of the turns, in the log's order, without `_meta`, and with these differences:
+  - Each message of the user comes as `user_message_chunk`s, 1 for each part, with a `messageId` that its parts share. It is what the user typed, or what another agent sent, without the text of a command or a skill. A message for which the client named no text in `_meta.cielr.request` does not come. An image comes as a line of text when it is not a plain file in the thread's own folder, or larger than a prompt's image may be.
+  - A tool call comes as its `tool_call` and the update that ends it. There is no `in_progress`, but for a background command. A call that cielR did not survive is `failed`. While another process runs the thread, a call without an end is `in_progress`, and nothing after the load tells how it ends.
+  - An `edit` shows each of its replacements, and a `write` the whole file with `oldText: null`, because the log does not hold what the file had before.
+  - A background command ends without its output.
+  - A compaction comes as `completed`, with its summary.
+  - There is no `usage_update` and no `notice`.
+  - The log of an older cielR does not say how a call ended. Such a call gets its output in an update without a `status`, and no diff, todo list or plan. Such a log also does not say what the user typed, so a message comes as the client sent it, without what cielR leaves out for the Auto reviewer ("What the user typed").
+
+  The client gets the next part of the thread once it left at most 256 KiB unread. While a turn or another load of the thread runs in this process, the load fails with class `session_busy` and changes nothing. A prompt that comes during the load starts after it. A `session/cancel` or `session/close` ends the load, also before its first update, and it fails with class `internal` and `retryable: true`. After a cancel the thread may be open.
+- On the Claude route `loadSession` is `false` and `session/load` fails with `-32601`. The texts are in Claude Code's own files, whose format is not documented. `session/resume` works there.
+
 **Ciel's instructions, once.** Ciel puts its instruction blocks at the front of a prompt's text when its delivered state differs from the current one: the interaction mode, `hasT3Mcp` or `hasDeviceTools` changed, the session was released, or a compaction completed (`orchestrationInstructions.ts:83-90`, `adapter.ts:2452-2477, 9356-9408`). It sends its runtime instructions, in a content block of their own, when their text changed or a compaction completed. Today it records both as delivered only when the prompt ends without `cancelled`, `refusal` or an error (`adapter.ts:9524-9531`). Its cielR flavor records them as delivered exactly when the answer says `kept: true` ("A turn"). cielR removes the repeats before a prompt reaches the model:
 
 - **Leading tagged blocks.** In a text content block, these are the `<name>...</name>` blocks at its start, where `name` matches `[A-Za-z_][A-Za-z0-9_-]*`, each block ends at the first `</name>` after its start, and only whitespace comes before and between them. Parsing stops at the first text that is not such a block.
@@ -276,6 +294,7 @@ The models come from the route's status cache. On the routes other than `claude`
 | Update | When |
 |---|---|
 | `agent_message_chunk`, `agent_thought_chunk` | As text and thinking stream. On the Responses routes, text that arrived together is joined, and so is thinking. How many chunks that makes can change, so a client must not rely on it. |
+| `user_message_chunk` | Only during `session/load`. |
 | `tool_call` | When a tool call starts: `toolCallId` (stable for the call's life), `title`, `kind`, `status`, `locations`, `rawInput`. |
 | `tool_call_update` | Status changes, `content` and `rawOutput`. |
 | `usage_update` | When each model request's stream ends, before any tool of that response runs, and as the turn end marker below. `used` is the tokens in the context window after the request, so after a compaction's summary request it is the size of the compacted context. `size` is the model's window, or 0 when cielR does not know it. No cost. The Auto reviewer's requests send none. |

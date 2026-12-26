@@ -268,7 +268,10 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
     let seen_event = match event {
         Event::TurnStarted { .. } => Seen::Started,
         Event::Text(text) => Seen::Text((*text).to_owned()),
-        Event::ToolOutput { .. }
+        Event::UserMessage { .. }
+        | Event::UserImage(_)
+        | Event::ToolResult { .. }
+        | Event::ToolOutput { .. }
         | Event::Thinking(_)
         | Event::TextLost { .. }
         | Event::Todos(_)
