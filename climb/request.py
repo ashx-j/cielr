@@ -20,10 +20,9 @@ def play(binary, turns, images, far, plays):
             x = l.start(); l.bin = keep; n = len(l.model.reqs); x.resume(b.sid); l.model.think = think; time.sleep(think)
             s, first, _ = x.turn([[l.read()], [{"text": l.text(300)}]]); c0 = x.cpu()
             if perf:
-                import subprocess
-                p = subprocess.Popen(["perf", "record", "-q", "-e", "cpu-clock", "-F", "9000", "-g", "-o", perf, "-p", str(x.pid)]); time.sleep(1); w = {"call": "bash", "args": {"command": "true"}}
+                time.sleep(.2)
                 small = {"call": "read", "args": {"path": "AGENTS.md"}}; [x.turn([[small] for _ in range(40)] + [[{"text": "ok"}]]) for _ in range(5)]
-                p.send_signal(2); p.wait(); x.end(); return []
+                x.end(); return []
             x.turn([[l.read()] for _ in range(11)] + [[{"text": l.text(300)}]]); c = x.cpu() - c0; x.end()
             l.model.think = 0
             rows = [json.loads(r) for r in trace.read_text().splitlines()]; hz = (rows[-1]["tsc"] - rows[0]["tsc"]) / (rows[-1]["mono"] - rows[0]["mono"])

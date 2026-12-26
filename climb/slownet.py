@@ -24,6 +24,7 @@ def real_network(far):
 
     ms = float(os.environ["NET_MS"]); rate = os.environ.get("NET_MBIT")
     def tc(*a): subprocess.run(["tc", *a], check=True)
+    if os.environ.get("NET_IDLE"): Path("/proc/sys/net/ipv4/tcp_slow_start_after_idle").write_text(os.environ["NET_IDLE"])
     subprocess.run(["ip", "link", "set", "lo", "mtu", "1500"], check=True)
     tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "priomap", *["0"] * 16)
     tc("qdisc", "add", "dev", "lo", "parent", "1:3", "handle", "30:", "netem", "delay", f"{ms / 2}ms", "limit", "200000", *(["rate", f"{rate}mbit"] if rate else []))
