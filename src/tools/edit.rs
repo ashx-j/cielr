@@ -13,7 +13,6 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
-use std::path::Path;
 
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
