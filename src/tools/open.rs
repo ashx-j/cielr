@@ -87,14 +87,10 @@ pub fn change(real: &Path) -> io::Result<File> {
 
 /// Makes the folders that `path` leads through on its way to the resolved path `real`, as in
 /// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one outside of the folder that
-/// `real` is in, unless the first one is made in a folder around that.
+/// `real` is in, as `missing` in `missing/../folder/a.txt`.
 pub fn make_way(path: &Path, real: &Path) -> io::Result<()> {
-    let missing = missing_folders(path)?;
-    let first = missing.last().and_then(|first| super::real(first));
-    let around = (first.as_deref().and_then(Path::parent))
-        .filter(|around| real.starts_with(around))
-        .or_else(|| real.ancestors().skip(1).find(|folder| folder.is_dir()));
-    for folder in missing.into_iter().rev() {
+    let around = real.ancestors().skip(1).find(|folder| folder.is_dir());
+    for folder in missing_folders(path)?.into_iter().rev() {
         let folder = super::real(folder)
             .filter(|folder| around.is_some_and(|around| folder.starts_with(around)))
             .ok_or_else(|| {
@@ -834,9 +830,14 @@ mod tests {
         done == 0
     }
 
-    /// Windows refuses to rename a folder while a file in it is open, so each step is tried again.
     #[cfg(not(target_os = "linux"))]
     fn swap(a: &Path, b: &Path) -> bool {
+        swap_in_steps(a, b)
+    }
+
+    /// `a` is away for moments. Windows refuses to rename a folder while a file in it is open, so
+    /// each step is tried again.
+    fn swap_in_steps(a: &Path, b: &Path) -> bool {
         let aside = a.with_extension("aside");
         let end = Instant::now() + Duration::from_secs(60);
         for (from, to) in [(a, &*aside), (b, a), (a, b), (&*aside, a)] {
@@ -907,7 +908,13 @@ mod tests {
         link_folder(&outside, &link);
         let real_folder = real(&folder).unwrap();
         let (mut changed, mut failed) = (0, 0);
-        while_swapped(&folder, &link, |call| {
+        let turn = AtomicUsize::new(0);
+        // A write makes a folder that is away again, but not where the link leads.
+        let swap = || match turn.fetch_add(1, Relaxed) % 2 {
+            0 => swap(&folder, &link),
+            _ => swap_in_steps(&folder, &link),
+        };
+        while_moved(swap, |call| {
             let writes = [
                 "a.txt".to_owned(),
                 format!("way{call}/../a.txt"),
@@ -1188,6 +1195,25 @@ mod tests {
         }
     }
 
+    /// `create_dir_all` would make `missing`, which is outside of the folder that the call is for.
+    #[cfg(unix)]
+    #[test]
+    fn a_way_through_a_missing_folder_outside_fails_with_its_reason() {
+        let scratch = Scratch::new();
+        fs::create_dir(scratch.path("folder")).unwrap();
+        write_file(&scratch.path("folder/a.txt"), "before");
+        let arguments = json!({"path": "missing/../folder/a.txt", "content": "after"});
+        let input = Input::parse(find("write"), &arguments.to_string());
+        let ctx = scratch.context();
+        let output = change(input, &MayChange::Anything, &ctx, &CancelSignal::default());
+        let why = "the path goes through a missing folder and back";
+        let text = crate::tools::test_support::text(&output);
+        assert_eq!(text, format!("Could not write missing/../folder/a.txt: {why}"));
+        assert!(!scratch.path("missing").exists());
+        let kept = fs::read_to_string(scratch.path("folder/a.txt")).unwrap();
+        assert_eq!(kept, "before");
+    }
+
     /// Every path in `scratch` with its text.
     fn holds(scratch: &Scratch) -> Vec<(PathBuf, Option<String>)> {
         let mut paths: Vec<_> = (ignore::WalkBuilder::new(&scratch.0).hidden(false).build())
@@ -1219,8 +1245,6 @@ mod tests {
             "file/../new",
             "missing/../other",
             "missing2/../new2",
-            "missing3/../folder/other",
-            "missing4/a/../../folder/new4",
             "a/b/../../other",
             "a2/../b2/new",
             "folder/../other",
