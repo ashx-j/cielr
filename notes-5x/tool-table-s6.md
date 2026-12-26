@@ -121,5 +121,5 @@ Cold:
 ## What to know
 
 - A `write` makes 91 system calls instead of 152, an `edit` 108 instead of 167, a `bash` 262 instead of 279, a `read` 66 instead of 83. The trips to the thread pool are 3 instead of 7 for `write` and `edit`, and 2 instead of 5 for `bash`.
-- The +27% of `ls` in `cielr` comes from the AWS machine. The traced play there has s6 ahead, 0.71 against 0.80 ms, also without the waits for woken threads, 0.55 against 0.62. The other 2 machines show -9 and -1%. So I take it for slow wakes, but this run does not prove it.
+- The +27% of `ls` in `cielr` comes from the AWS machine. The traced play there has s6 ahead, 0.71 against 0.80 ms, also without the waits for woken threads, 0.55 against 0.62. The other 2 machines show -9 and -1%. A second play of `ls` alone, run 51924457455, got the same kind of machine for `cielr` and gives +3% there (90% range -2 to +40), with +1% CPU (-4 to +8). On 2 AMD machines it gives -10 and -6%. So the +27% was slow wakes. A difference of a few percent on such a machine stays below what this script can see.
 - The small cold calls stay slower than on 0.1.0, because the next request reads the history back from the log.
