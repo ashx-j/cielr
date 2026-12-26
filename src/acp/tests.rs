@@ -795,16 +795,27 @@ fn a_stdout_that_closes_ends_the_process_and_its_command_while_stdin_stays_open(
             let (mut child, stdin, stdout) = (acp.child, acp.stdin, acp.stdout);
             let mut stdin = stdin.unwrap();
             drop(stdout);
-            // Its answer is the first line that cielR cannot write.
-            stdin
-                .write_all(b"{\"id\": 5, \"method\": \"none\"}\n")
-                .await
-                .unwrap();
-            stdin.flush().await.unwrap();
-            let status = tokio::time::timeout(LINE_WAIT, child.wait())
-                .await
-                .expect("the process ends")
-                .unwrap();
+            // cielR ends at the first answer that it cannot write. A process that another test is
+            // starting has our end of stdout too until it runs, so one answer may still get through.
+            let ask = async {
+                while stdin
+                    .write_all(b"{\"id\": 5, \"method\": \"none\"}\n")
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                std::future::pending().await
+            };
+            let status = tokio::time::timeout(LINE_WAIT, async {
+                tokio::select! {
+                    status = child.wait() => status,
+                    () = ask => unreachable!("it waits forever"),
+                }
+            })
+            .await
+            .expect("the process ends")
+            .unwrap();
             assert!(status.success(), "{status}");
             gone(pid).await;
         });
