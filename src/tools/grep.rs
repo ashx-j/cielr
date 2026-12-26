@@ -509,8 +509,8 @@ impl LineRegex {
     }
 
     fn is_match(&self, line: &[u8]) -> bool {
-        if self.exact.get().is_some() || line.is_ascii() {
-            return self.may_match(line);
+        if let Some(exact) = self.exact.get() {
+            return exact.is_match(line);
         }
         // In ASCII the classes are the same, so `exact` matches there too.
         let found = self.wide.find(line);
