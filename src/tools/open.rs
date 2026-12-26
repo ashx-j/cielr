@@ -720,6 +720,10 @@ mod tests {
             while Instant::now() < end {
                 calls(call);
                 call += 1;
+                if cfg!(windows) {
+                    // It moves no folder with an open file in it, and a fast machine always has one.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             let swaps = swapping.join().unwrap();
             assert!(call > 10 && swaps > 10, "{call} calls, {swaps} swaps");
@@ -855,11 +859,13 @@ mod tests {
         let scratch = Scratch::new();
         let folder = scratch.path("project/folder");
         let outside = scratch.path("outside");
-        for folder in [&folder, &outside] {
-            fs::create_dir_all(folder).unwrap();
-            write_file(&folder.join("old.txt"), "before");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        write_file(&folder.join("old.txt"), "before");
+        // Another text, so an undone write shows here too.
+        for name in ["old.txt", "new.txt"] {
+            write_file(&outside.join(name), "outside");
         }
-        write_file(&outside.join("new.txt"), "before");
         let link = scratch.path("link");
         link_folder(&outside, &link);
         let real_folder = real(&folder).unwrap();
@@ -884,7 +890,7 @@ mod tests {
             "{undone:?} undone, {failed} failed"
         );
         for name in ["old.txt", "new.txt"] {
-            assert_eq!(fs::read_to_string(outside.join(name)).unwrap(), "before");
+            assert_eq!(fs::read_to_string(outside.join(name)).unwrap(), "outside");
         }
         let project = [&folder, &link]
             .into_iter()
