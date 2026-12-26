@@ -286,7 +286,7 @@ fn regular(path: &Path, shown: &str) -> Result<io::Result<()>, String> {
 
 /// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
 /// folder, which `absolute` turns into `\\.\nul`.
-fn is_windows_device(path: &Path) -> bool {
+pub fn is_windows_device(path: &Path) -> bool {
     cfg!(windows)
         && std::path::absolute(path)
             .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))

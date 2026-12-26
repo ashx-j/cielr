@@ -13,6 +13,8 @@ use std::path::Path;
 
 pub use os::{Folder, direct};
 
+use super::private::is_windows_device;
+
 /// What an entry of a folder is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -85,13 +87,20 @@ pub fn change(real: &Path) -> io::Result<File> {
 
 /// Makes the folders that `path` leads through on its way to the resolved path `real`, as in
 /// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one outside of the folder that
-/// `real` is in.
+/// `real` is in, unless the first one is made in a folder around that.
 pub fn make_way(path: &Path, real: &Path) -> io::Result<()> {
-    let around = real.ancestors().skip(1).find(|folder| folder.is_dir());
-    for folder in missing_folders(path)?.into_iter().rev() {
+    let missing = missing_folders(path)?;
+    let first = missing.last().and_then(|first| super::real(first));
+    let around = (first.as_deref().and_then(Path::parent))
+        .filter(|around| real.starts_with(around))
+        .or_else(|| real.ancestors().skip(1).find(|folder| folder.is_dir()));
+    for folder in missing.into_iter().rev() {
         let folder = super::real(folder)
             .filter(|folder| around.is_some_and(|around| folder.starts_with(around)))
-            .ok_or(ErrorKind::NotFound)?;
+            .ok_or_else(|| {
+                let why = "the path goes through a missing folder and back";
+                io::Error::new(ErrorKind::NotFound, why)
+            })?;
         make_folder(&folder)?;
     }
     Ok(())
@@ -103,7 +112,9 @@ fn missing_folders(path: &Path) -> io::Result<Vec<&Path>> {
     let mut missing = Vec::new();
     for folder in path.ancestors().skip(1) {
         match folder.symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => missing.push(folder),
+            Err(error) if error.kind() == ErrorKind::NotFound || is_windows_device(folder) => {
+                missing.push(folder);
+            }
             Err(error) => return Err(error),
             Ok(_) if !folder.is_dir() => return Err(os::exists_already()),
             Ok(_) => break,
@@ -402,8 +413,8 @@ mod os {
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, ERROR_CANT_ACCESS_FILE, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-        GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-        STATUS_INVALID_PARAMETER, UNICODE_STRING,
+        ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+        RtlNtStatusToDosError, STATUS_INVALID_PARAMETER, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -460,6 +471,32 @@ mod os {
         }
     }
 
+    /// Whether 2 resolved paths are the same. That of a share can end with a `\` or not.
+    fn is_same(a: &Path, b: &Path) -> bool {
+        let [a, b] = [a, b].map(file_key);
+        let [a, b] = [&a, &b].map(|path| {
+            let parts = path.components();
+            parts.filter(|part| *part != Component::RootDir)
+        });
+        a.eq(b)
+    }
+
+    /// Why Windows makes nothing with the name `name`, which it takes for another one: it drops a
+    /// space at the end, and before Windows 11 opens a device for `aux`. `NtCreateFile` would make
+    /// it, and few programs could open it then.
+    fn refusal(name: &OsStr) -> Option<io::Error> {
+        let path = Path::new(r"C:\").join(name);
+        let taken = std::path::absolute(&path).ok()?;
+        if taken == path {
+            return None;
+        }
+        let is_device = taken.as_os_str().as_encoded_bytes().starts_with(br"\\.\");
+        // It makes no folder for a device, so this only gives the reason.
+        let refused = is_device.then(|| std::fs::create_dir(&path).err());
+        let missing = || io::Error::from_raw_os_error(ERROR_PATH_NOT_FOUND as i32);
+        Some(refused.flatten().unwrap_or_else(missing))
+    }
+
     /// What tells `file` from every other one: its drive and its number there.
     fn id(file: &File) -> io::Result<(u32, u32, u32)> {
         let mut found = BY_HANDLE_FILE_INFORMATION::default();
@@ -490,11 +527,14 @@ mod os {
                 .access_mode(purpose.access())
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(real)?;
-            match path_of(&folder) {
-                Some(found) if file_key(&found) != file_key(real) => {
-                    Err(io::Error::from_raw_os_error(ERROR_CANT_ACCESS_FILE as i32))
-                }
-                _ => Ok(Folder(folder)),
+            let is_there = match path_of(&folder) {
+                Some(found) => is_same(&found, real),
+                // `real` has no such start when the drive couldn't tell before either.
+                None => !real.as_os_str().as_encoded_bytes().starts_with(br"\\?\"),
+            };
+            match is_there {
+                true => Ok(Folder(folder)),
+                false => Err(io::Error::from_raw_os_error(ERROR_CANT_ACCESS_FILE as i32)),
             }
         }
 
@@ -520,8 +560,7 @@ mod os {
         /// Opens the file `name` in this folder, which may be no link, to write it. Makes it if it is
         /// missing, and says whether it did.
         pub fn rewrite(&self, name: &OsStr) -> io::Result<(File, bool)> {
-            let options = FILE_NON_DIRECTORY_FILE;
-            let (file, was_there) = self.open(name, GENERIC_WRITE, FILE_OPEN_IF, options)?;
+            let (file, was_there) = self.make(name, GENERIC_WRITE, FILE_NON_DIRECTORY_FILE)?;
             Ok((file, !was_there))
         }
 
@@ -554,8 +593,24 @@ mod os {
         /// Opens the folder `name` in this one, and makes it if it is missing.
         pub fn make_folder(&self, name: &OsStr) -> io::Result<Folder> {
             let access = Purpose::Reach.access();
-            let (folder, _) = self.open(name, access, FILE_OPEN_IF, FILE_DIRECTORY_FILE)?;
+            let (folder, _) = self.make(name, access, FILE_DIRECTORY_FILE)?;
             Ok(Folder(folder))
+        }
+
+        /// `open`, but it makes what is missing.
+        fn make(
+            &self,
+            name: &OsStr,
+            access: u32,
+            options: NTCREATEFILE_CREATE_OPTIONS,
+        ) -> io::Result<(File, bool)> {
+            let Some(refused) = refusal(name) else {
+                return self.open(name, access, FILE_OPEN_IF, options);
+            };
+            match self.open(name, access, FILE_OPEN, options) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(refused),
+                opened => opened,
+            }
         }
 
         /// Opens `name` in this folder, and says whether it was there before.
@@ -1072,6 +1127,33 @@ mod tests {
         assert_eq!(holds(&scratches[0]), holds(&scratches[1]));
     }
 
+    /// Windows takes such a name for another one, and `NtCreateFile` would make it as it is. Windows
+    /// 11 makes `aux`.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_a_name_that_windows_changes_is_not_made() {
+        for name in [
+            "a /new",
+            "a../new",
+            "a./new",
+            "a /b/new",
+            "aux/new",
+            "con/b/new",
+            "nul/new",
+        ] {
+            let scratches = [Scratch::new(), Scratch::new()];
+            let [ours, theirs] = [0, 1].map(|at: usize| scratches[at].0.join(name));
+            let ours = rewrite(&ours, &real(&ours).unwrap()).map(drop);
+            let folders = fs::create_dir_all(theirs.parent().unwrap());
+            let theirs = folders.and_then(|()| fs::write(&theirs, ""));
+            let is_made = theirs.is_ok();
+            let [ours, theirs] = [ours, theirs].map(|made| made.map_err(|why| why.to_string()));
+            assert_eq!(ours, theirs, "{name}");
+            let holds = fs::read_dir(&scratches[0].0).unwrap().count();
+            assert_eq!(holds, usize::from(is_made), "{name}");
+        }
+    }
+
     /// Every path in `scratch` with its text.
     fn holds(scratch: &Scratch) -> Vec<(PathBuf, Option<String>)> {
         let mut paths: Vec<_> = (ignore::WalkBuilder::new(&scratch.0).hidden(false).build())
@@ -1103,6 +1185,8 @@ mod tests {
             "file/../new",
             "missing/../other",
             "missing2/../new2",
+            "missing3/../folder/other",
+            "missing4/a/../../folder/new4",
             "a/b/../../other",
             "a2/../b2/new",
             "folder/../other",

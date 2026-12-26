@@ -222,8 +222,13 @@ pub const SYMLINK_HOPS: usize = 40;
 pub const PATH_MAX_BYTES: usize = 4095;
 
 /// How many folders a walk keeps open, the innermost ones. A process may have 1,024 files open, and
-/// several walks run at once.
-pub const WALK_OPEN_FOLDERS: usize = 32;
+/// several walks run at once. Windows moves no folder that holds an open one, so other programs
+/// would have to wait for a walk there.
+pub const WALK_OPEN_FOLDERS: usize = if cfg!(windows) { 4 } else { 32 };
+
+/// How deep a walk goes. No longer path fits in what the system takes, 4,096 bytes on Linux and
+/// 32,767 characters on Windows, with 1 letter for each folder.
+pub const WALK_MAX_DEPTH: usize = if cfg!(windows) { 16 * 1024 } else { 2 * 1024 };
 
 /// How much of a folder's listing Windows gives at once, about 150 names.
 #[cfg(windows)]

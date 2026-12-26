@@ -19,7 +19,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::open::{self, Kind, Purpose};
-use crate::limits::WALK_OPEN_FOLDERS;
+use crate::limits::{WALK_MAX_DEPTH, WALK_OPEN_FOLDERS};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -105,7 +105,7 @@ impl Walk {
             private,
             globs,
             skip_git: true,
-            max_depth: usize::MAX,
+            max_depth: WALK_MAX_DEPTH,
             root: root.to_owned(),
             real_root: real_root.to_owned(),
             rules: Vec::new(),
