@@ -436,6 +436,33 @@ fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
 }
 
 #[test]
+fn servers_that_come_while_the_files_are_read_are_there_at_the_next_turn() {
+    run(LIMIT, async {
+        let toolbox = toolbox(&[], TIMING);
+        toolbox.use_folders(Folders {
+            home: PathBuf::from("/nonexistent"),
+            cwd: PathBuf::from("/nonexistent"),
+        });
+        let send = |name: &str| {
+            let entry = json!({"type": "http", "url": "http://127.0.0.1:9"});
+            toolbox.activate(Servers::Client(vec![(name.to_owned(), entry)]));
+        };
+        send("early");
+        let (first, ()) = tokio::join!(toolbox.connect(), async { send("late") });
+        toolbox.offer(first);
+        toolbox.offer(toolbox.connect().await);
+        toolbox.with_offers(|offers| {
+            let search = offers.get("mcp", "find_tools").unwrap();
+            let names = search.description.as_deref().unwrap();
+            assert!(
+                names.contains("late") && !names.contains("early"),
+                "{names}"
+            );
+        });
+    });
+}
+
+#[test]
 fn an_activation_after_a_tool_search_still_brings_the_found_tools_in_the_same_turn() {
     run(LIMIT, async {
         let server = searchable().await;

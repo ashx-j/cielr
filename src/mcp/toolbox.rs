@@ -194,8 +194,10 @@ pub struct Toolbox {
     folders: RefCell<Option<Folders>>,
     /// What a client other than Ciel sent.
     sent: RefCell<Vec<(String, Value)>>,
-    /// The next `connect` reads the user's servers.
-    unread: Cell<bool>,
+    /// Counts the changes of `folders` and `sent`.
+    changes: Cell<u64>,
+    /// The `changes` when `user` was read.
+    read: Cell<u64>,
     user: RefCell<Rc<[Rc<UserServer>]>>,
     /// What searches found and no `find_new` returned yet.
     found: RefCell<Offers>,
@@ -213,7 +215,8 @@ impl Toolbox {
             offers: RefCell::default(),
             folders: RefCell::default(),
             sent: RefCell::default(),
-            unread: Cell::new(false),
+            changes: Cell::new(0),
+            read: Cell::new(0),
             user: RefCell::new(Rc::new([])),
             found: RefCell::default(),
         }
@@ -223,7 +226,7 @@ impl Toolbox {
     /// changes nothing, so a running child and the user's answers stay.
     pub fn use_folders(&self, folders: Folders) {
         if self.folders.replace(Some(folders)).is_none() {
-            self.unread.set(true);
+            self.changes.update(|count| count + 1);
         }
     }
 
@@ -237,7 +240,7 @@ impl Toolbox {
         self.set_servers(own);
         if *self.sent.borrow() != sent {
             self.sent.replace(sent);
-            self.unread.set(true);
+            self.changes.update(|count| count + 1);
         }
     }
 
@@ -303,7 +306,10 @@ impl Toolbox {
     /// thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
     /// turn starts.
     pub async fn connect(&self) -> Offers {
-        let folders = self.folders.borrow().clone().filter(|_| self.unread.get());
+        // An activation during the read is for the next one.
+        let changes = self.changes.get();
+        let unread = changes != self.read.get();
+        let folders = self.folders.borrow().clone().filter(|_| unread);
         if let Some(folders) = folders {
             let (sent, old) = (self.sent.borrow().clone(), self.user.borrow().clone());
             let user = user::read(folders, sent, &old, &self.http, self.timing).await;
@@ -314,7 +320,7 @@ impl Toolbox {
                 gone.end_session();
             }
             self.user.replace(user);
-            self.unread.set(false);
+            self.read.set(changes);
         }
         let user = self.user.borrow().clone();
         if !user.is_empty() {

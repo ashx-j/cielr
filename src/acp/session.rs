@@ -54,7 +54,6 @@ use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
-use crate::unread;
 
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
@@ -1053,11 +1052,8 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.update(view, running);
             }
             Event::ToolOutput { call_id, text } => {
-                // The next one replaces it, so a slow client gets fewer.
-                if unread::CLIENT.is_up_to_date() {
-                    let output = cards::printed(call_id, text, session.fences_output());
-                    session.update(view, SessionUpdate::ToolCallUpdate(output));
-                }
+                let output = cards::printed(call_id, text, session.fences_output());
+                session.update(view, SessionUpdate::ToolCallUpdate(output));
             }
             Event::ToolDone { call_id, output } => {
                 let done = SessionUpdate::ToolCallUpdate(cards::done(

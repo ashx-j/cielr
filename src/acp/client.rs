@@ -168,7 +168,13 @@ struct ClientCapabilities {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
 struct AuthCapabilities {
+    #[serde(deserialize_with = "is_true")]
     terminal: bool,
+}
+
+/// Newer versions of ACP read a value of another type as `false`.
+fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(|value| value == true)
 }
 
 /// `clientCapabilities.session`.
@@ -290,7 +296,7 @@ pub struct HttpMcpServer {
     pub name: String,
     pub url: String,
     /// Sent unchanged with every request to the server, and never stored.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub headers: Vec<NamedValue>,
 }
 
@@ -300,10 +306,16 @@ pub struct HttpMcpServer {
 pub struct StdioMcpServer {
     pub name: String,
     pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub env: Vec<NamedValue>,
+}
+
+fn null_is_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// `"type": "http"`.
@@ -592,7 +604,7 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{McpServer, PromptRequest, take_images, uncut};
+    use super::{InitializeRequest, McpServer, PromptRequest, take_images, uncut};
     use crate::acp::jsonrpc::Envelope;
     use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
@@ -610,6 +622,38 @@ mod tests {
             serde_json::from_str(envelope.params.unwrap().get()).unwrap();
         prompt.put_images(images);
         (serde_json::to_value(prompt).unwrap(), count)
+    }
+
+    #[test]
+    fn null_is_an_empty_list_and_no_sign_in() {
+        for (server, field) in [
+            (
+                r#"{"name":"a","command":"b","args":null,"env":null}"#,
+                "env",
+            ),
+            (
+                r#"{"type":"http","name":"a","url":"b","headers":null}"#,
+                "headers",
+            ),
+        ] {
+            let server: McpServer = serde_json::from_str(server).unwrap();
+            assert_eq!(
+                serde_json::to_value(server).unwrap()[field],
+                serde_json::json!([])
+            );
+        }
+        for (terminal, offered) in [
+            ("true", true),
+            ("false", false),
+            ("null", false),
+            ("{}", false),
+        ] {
+            let line = format!(
+                r#"{{"protocolVersion":1,"clientCapabilities":{{"auth":{{"terminal":{terminal}}}}}}}"#
+            );
+            let request: InitializeRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.client().terminal_sign_in, offered, "{terminal}");
+        }
     }
 
     #[test]

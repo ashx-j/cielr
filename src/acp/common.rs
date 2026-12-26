@@ -57,6 +57,15 @@ pub enum ContentBlock<'a> {
     },
 }
 
+impl ContentBlock<'_> {
+    /// Leaves only the address of a `Resource`.
+    pub fn leave_out_text(&mut self) {
+        if let ContentBlock::Resource { resource } = self {
+            resource.text = None;
+        }
+    }
+}
+
 /// The content of a `Resource`. One of another kind than text has no `text`.
 #[derive(Serialize, Deserialize)]
 pub struct Resource<'a> {

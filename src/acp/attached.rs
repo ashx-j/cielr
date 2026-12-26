@@ -7,7 +7,8 @@ use crate::http;
 use crate::limits::ATTACHED_TEXT_MAX_BYTES;
 
 const OPEN: &str = "<attached_resource uri=\"";
-const CLOSE: &str = "</attached_resource";
+const CLOSE: &str = "</attached_resource>";
+const TAG: &str = "attached_resource";
 
 /// The path of a `file` address, or the address itself. It never holds what ends a line or the
 /// opening tag of `block`.
@@ -45,6 +46,21 @@ pub fn block(name: &str, text: &str) -> String {
         true => String::new(),
         false => format!("\n[Cut to {} of {} bytes.]", kept.len(), text.len()),
     };
-    let kept = kept.replace(CLOSE, "<\\/attached_resource");
-    format!("{OPEN}{name}\">\n{kept}{cut}\n{CLOSE}>")
+    format!("{OPEN}{name}\">\n{}{cut}\n{CLOSE}", unclosed(kept))
+}
+
+/// `text` with a `\` in each closing tag of `block`, however it is spelled.
+fn unclosed(text: &str) -> String {
+    let closes = |after: &str| {
+        let name = after.trim_start().strip_prefix('/').map(str::trim_start);
+        let name = name.and_then(|name| name.get(..TAG.len()));
+        name.is_some_and(|name| name.eq_ignore_ascii_case(TAG))
+    };
+    let mut parts = text.split('<');
+    let mut unclosed = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        unclosed.push_str(if closes(part) { "<\\" } else { "<" });
+        unclosed.push_str(part);
+    }
+    unclosed
 }

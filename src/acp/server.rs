@@ -30,7 +30,7 @@ use super::client::{
     Client, ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer,
     McpServer, NamedValue, StdioMcpServer, take_images, uncut,
 };
-use super::common::{CielrMeta, Empty, SessionId};
+use super::common::{CielrMeta, ContentBlock, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
@@ -230,7 +230,11 @@ impl<E: Engine + 'static> Agent<E> {
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
                     self.no_longer_unprompted(session.id());
-                    let (content, sent) = prompt.into_parts();
+                    let (mut content, sent) = prompt.into_parts();
+                    // Claude Code's safety check reads the whole message as the user's.
+                    if self.route == Route::Claude {
+                        content.iter_mut().for_each(ContentBlock::leave_out_text);
+                    }
                     spawn(session.prompt(id, content, sent));
                 }
             }
@@ -559,7 +563,7 @@ fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
             prompt_capabilities: PromptCapabilities {
                 image: true,
                 audio: false,
-                embedded_context: !ciel,
+                embedded_context: !ciel && route != Route::Claude,
             },
             mcp_capabilities: McpCapabilities {
                 http: true,

@@ -57,6 +57,27 @@ fn a_running_command_shows_the_end_of_its_output_but_not_to_ciel() {
 }
 
 #[test]
+fn output_that_came_while_the_client_did_not_read_is_shown_later() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // More than the pipe holds.
+        let first = json!({"text": ["x".repeat(UNREAD_MAX_BYTES * 2)],
+            "calls": [bash("echo listening; sleep 3")], "usage": [10, 0, 1, 0]});
+        let first = reply(&serde_json::from_value(first).unwrap(), 0);
+        let server = FakeServer::start(vec![first, text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1, &session, "mode", "full").await;
+        acp.send(&[prompt_request(2, &session, "Run it.")]).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let lines = acp.lines_until(|line| line["id"] == 2).await;
+        assert_eq!(printed(&lines), ["```\nlistening\n```"]);
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_clients_stdio_and_http_servers_are_like_the_users_own() {
     let scratch = Scratch::new();
     let log = scratch.dir.join("starts");

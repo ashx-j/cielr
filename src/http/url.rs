@@ -111,7 +111,11 @@ pub fn file_url(path: &Path) -> Option<String> {
 /// address, and for one of another computer.
 pub fn file_path(address: &str) -> Option<(PathBuf, Option<String>)> {
     let url = url::Url::parse(address).ok()?;
-    let path = (url.scheme() == "file").then(|| url.to_file_path().ok())??;
+    // On Windows it would lead to a share, and to read that contacts the other computer.
+    if url.scheme() != "file" || url.host().is_some() {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
     let place = (url.fragment()).map(|place| percent_decode_str(place).decode_utf8_lossy().into());
     Some((path, place))
 }
@@ -138,6 +142,16 @@ pub fn basic(name: &str, password: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_of_another_computer_has_no_path() {
+        assert_eq!(file_path("file://host/share/a.txt"), None);
+        let own = std::env::temp_dir().join("a b");
+        let address = file_url(&own)
+            .unwrap()
+            .replace("file:///", "file://localhost/");
+        assert_eq!(file_path(&address), Some((own, None)));
+    }
 
     #[test]
     fn an_address_reads_as_its_request_needs_it() {

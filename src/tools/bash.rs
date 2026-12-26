@@ -33,6 +33,7 @@ use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, Show, ToolContext, ToolOutput};
 use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT, LIVE_OUTPUT_BYTES, LIVE_OUTPUT_EVERY};
 use crate::proc;
+use crate::unread;
 
 /// How long the output may stay quiet after the shell exited before the result stops reading,
 /// when a process it started in the background still holds the pipes. Each chunk restarts it,
@@ -104,8 +105,11 @@ pub async fn run(
                 grace.as_mut().reset(Instant::now() + PIPE_GRACE);
             }
             () = &mut show_due, if has_new && show.is_some() => {
-                show.expect("checked above")(&sink.last_lines());
-                has_new = false;
+                // The next one replaces it, so a slow client gets fewer.
+                if unread::CLIENT.is_up_to_date() {
+                    show.expect("checked above")(&sink.last_lines());
+                    has_new = false;
+                }
                 show_due.as_mut().reset(Instant::now() + LIVE_OUTPUT_EVERY);
             }
             () = &mut grace, if exited.is_some() => break None,
