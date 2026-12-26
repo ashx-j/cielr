@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use super::agent::ErrorData;
@@ -40,6 +41,45 @@ pub enum Version {
 pub enum RequestId {
     Number(i64),
     String(String),
+}
+
+impl RequestId {
+    /// The id of the request that starts with `start`, when it stands there. An answer to cielR's
+    /// own request has none, since its id is one of cielR's.
+    pub fn of_cut_request(start: &[u8]) -> Option<RequestId> {
+        struct Members<'f>(&'f mut Option<RequestId>);
+
+        impl<'de> Visitor<'de> for Members<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a request")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut members: M) -> Result<(), M::Error> {
+                let (mut id, mut request) = (None, false);
+                while let Some(name) = members.next_key::<Cow<'de, str>>()? {
+                    request |= matches!(&*name, "method" | "params");
+                    // Only with a member after it, or the cut may have shortened a number.
+                    if request && id.is_some() {
+                        *self.0 = id;
+                        return Ok(());
+                    }
+                    if name == "id" {
+                        id = members.next_value()?;
+                    } else {
+                        members.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut id = None;
+        // It always fails, at the latest where the line was cut.
+        let _ = serde_json::Deserializer::from_slice(start).deserialize_map(Members(&mut id));
+        id
+    }
 }
 
 impl fmt::Display for RequestId {
@@ -190,6 +230,43 @@ impl<'de> Deserialize<'de> for RpcError {
 #[cfg(test)]
 mod tests {
     use super::{ErrorResponse, RequestId, RpcError, Version};
+
+    #[test]
+    fn a_cut_request_gives_its_id_and_never_a_part_of_it() {
+        let found = [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"a":[1,"x"#,
+                "7",
+            ),
+            (
+                r#"{ "id" : "a,1" , "method": "session/prompt", "par"#,
+                "\"a,1\"",
+            ),
+            (r#"{"method":"session/prompt","id":7,"params":{"#, "7"),
+            (r#"{"id":7,"jsonrpc":"2.0","params":{"prompt":"#, "7"),
+        ];
+        for (start, id) in found {
+            let read = RequestId::of_cut_request(start.as_bytes()).map(|id| id.to_string());
+            assert_eq!(read.as_deref(), Some(id), "{start}");
+        }
+        let nothing = [
+            // The id may go on where the line was cut.
+            r#"{"jsonrpc":"2.0","method":"session/prompt","id":7"#,
+            r#"{"jsonrpc":"2.0","method":"session/prompt","id":"7"#,
+            // The id of something else.
+            r#"{"jsonrpc":"2.0","method":"session/prompt","params":{"id":7,"method":"a","#,
+            // An answer to cielR's request 7.
+            r#"{"jsonrpc":"2.0","id":7,"result":{"method":"a","#,
+            r#"[{"id":7,"method":"a","#,
+            "    ",
+        ];
+        for start in nothing {
+            assert!(
+                RequestId::of_cut_request(start.as_bytes()).is_none(),
+                "{start}"
+            );
+        }
+    }
 
     #[test]
     fn ids_are_numbers_or_strings_and_an_unread_line_is_answered_with_a_null_id() {
