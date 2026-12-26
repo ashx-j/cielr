@@ -16,6 +16,12 @@ pub struct SessionLock {
     _file: File,
 }
 
+/// Whether a process holds the lock at `path`, this one included.
+pub fn is_held(path: &Path) -> bool {
+    let file = File::options().read(true).write(true).open(path);
+    file.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
 impl SessionLock {
     /// Takes the lock at `path`, trying again for up to `wait`. Fails with `Busy` when
     /// another holder kept it for the whole wait. Blocks the calling thread.

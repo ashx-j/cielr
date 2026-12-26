@@ -33,7 +33,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -67,7 +67,7 @@ use crate::model::responses::iso_8601;
 use crate::prompt::repeats::Latest;
 use crate::session::fork;
 use crate::session::record::{
-    Asked, ClaudeTurn, Held, HeldBlock, Record, Rejection, Subject, TurnEnd,
+    Asked, ClaudeTurn, Held, HeldBlock, Record, Rejection, Subject, TurnEnd, milliseconds,
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
@@ -651,6 +651,7 @@ impl<S: Sink> Turn<'_, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: None,
+                at: Some(milliseconds(SystemTime::now())),
                 claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
                     resume_at: point.line.clone(),
                     claude_session_id: point.session.clone(),

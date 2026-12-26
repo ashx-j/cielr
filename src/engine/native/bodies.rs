@@ -29,7 +29,7 @@ use crate::session::record::{self, IMAGE_KEY, LogItem, Record, ToolResult, Tools
 use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub(super) const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// The front of a turn's requests and the cielR tools its prefix offers.
 pub(super) struct Front {
@@ -399,7 +399,7 @@ pub(super) fn output_body(
     })
 }
 
-/// A text-only result of `call`.
+/// A text-only result of `call`, which failed.
 pub(super) fn result_record(call: &Call, text: &str) -> Record {
     Record::ToolResult(ToolResult {
         call_id: call.call_id.clone(),
@@ -410,6 +410,8 @@ pub(super) fn result_record(call: &Call, text: &str) -> Record {
             &[PartBody::text(text)],
         ),
         interrupted: false,
+        failed: Some(true),
+        raw_output: None,
     })
 }
 
@@ -433,6 +435,8 @@ pub(super) fn output_record(
         call_id: call.call_id.clone(),
         item: output_body(&call.call_id, call.namespace.as_deref(), &call.name, &parts),
         interrupted: false,
+        failed: Some(output.is_error),
+        raw_output: output.raw_output.as_ref().map(raw),
     }))
 }
 
@@ -851,6 +855,8 @@ mod tests {
                     call_id: id.to_owned(),
                     item: output_body(id, Some("cielr"), "read", &random.parts(writer)),
                     interrupted: false,
+                    failed: None,
+                    raw_output: None,
                 });
                 let thinking = Record::Thinking(raw(&json!({"type": "reasoning", "summary": [],
                     "encrypted_content": text})));
@@ -882,6 +888,8 @@ mod tests {
                 call_id: id.to_owned(),
                 item: RawValue::from_string(item.to_owned()).unwrap(),
                 interrupted: false,
+                failed: None,
+                raw_output: None,
             })
         };
         let user = |item: &str| Record::User(RawValue::from_string(item.to_owned()).unwrap());
@@ -999,6 +1007,7 @@ mod tests {
                         turn_id: format!("t{turn}"),
                         used: None,
                         used_seq: None,
+                        at: None,
                         claude: None,
                     }));
                     memory.extend(records.iter().cloned());
@@ -1040,6 +1049,8 @@ mod tests {
                     call_id: "open".to_owned(),
                     item: interrupted_result(&open),
                     interrupted: true,
+                    failed: None,
+                    raw_output: None,
                 }));
                 writer.append(&mut history, Record::ToolCall(open)).unwrap();
                 drop(writer);

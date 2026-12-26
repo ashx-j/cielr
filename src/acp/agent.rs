@@ -129,13 +129,19 @@ pub struct McpCapabilities {
     pub sse: bool,
 }
 
-/// `session/resume`, `session/fork` and `session/close`, which cielR always offers.
+/// The session methods cielR offers next to `session/new` and `session/prompt`.
 #[derive(Serialize, Default)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct SessionCapabilities {
     pub resume: Empty,
     pub fork: Empty,
     pub close: Empty,
+    /// Not for Ciel, which keeps its own list of threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Empty>,
+    /// As `list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<Empty>,
 }
 
 /// `agentInfo` of the `initialize` answer, from `identity.rs`.
@@ -156,7 +162,30 @@ pub struct NewSessionResponse<'a> {
     pub config_options: Vec<ConfigOption>,
 }
 
-/// The answer to `session/resume` and `session/set_config_option`.
+/// The answer to `session/list`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsResponse {
+    pub sessions: Vec<SessionInfo>,
+    /// Left out on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub session_id: SessionId<'static>,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+/// The answer to `session/resume`, `session/load` and `session/set_config_option`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -340,6 +369,11 @@ pub struct TurnMark<'a> {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionUpdate<'a> {
+    /// Only in the answer to `session/load`. The parts of 1 message have the same id.
+    UserMessageChunk {
+        message_id: Cow<'a, str>,
+        content: ContentBlock<'a>,
+    },
     AgentMessageChunk {
         content: ContentBlock<'a>,
     },

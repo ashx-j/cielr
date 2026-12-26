@@ -15,6 +15,7 @@ use super::fork::{self, ForkCopy, source_compacted};
 #[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogReader, LogWriter};
+use super::list::{Cursor, list};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
@@ -102,6 +103,7 @@ fn turn_end(id: &str) -> Record {
         turn_id: id.to_owned(),
         used: None,
         used_seq: None,
+        at: None,
         claude: None,
     })
 }
@@ -1239,6 +1241,7 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         turn_id: turn.to_owned(),
         used: None,
         used_seq: None,
+        at: None,
         claude: Some(ClaudeTurn {
             resume_at: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),
@@ -1533,4 +1536,96 @@ fn a_file_has_the_line_hashes_of_str_lines() {
         let hashes: Box<[u64]> = text.lines().map(hash).collect();
         assert_eq!(Lines::of(&text), Lines(hashes), "{text:?}");
     }
+}
+
+#[test]
+fn the_list_pages_through_the_threads_with_a_message_by_the_end_of_their_last_turn() {
+    within(LIMIT, || {
+        const LAST: u64 = 1_800_000_000_000;
+        let home = TempHome::new();
+        let asked = |text: &str| Record::Asked(crate::approvals::asked(text, "").unwrap());
+        let made = |id: &str, cwd: &str, route: &str, at: Option<u64>, records: Vec<Record>| {
+            let (cwd, route) = (cwd.to_owned(), route.to_owned());
+            let header = Header {
+                cwd,
+                route,
+                ..header(id)
+            };
+            let mut history = History::<LogItem>::create(&home, header, interrupted).unwrap();
+            let mut writer = history.lock().unwrap();
+            writer.append_all(&mut history, records).unwrap();
+            let end = at.map(|at| {
+                Record::TurnEnd(TurnEnd {
+                    turn_id: "t".to_owned(),
+                    used: None,
+                    used_seq: None,
+                    at: Some(at),
+                    claude: None,
+                })
+            });
+            writer
+                .append_all(&mut history, end.into_iter().collect())
+                .unwrap();
+        };
+        // 2 end in the same millisecond, on both sides of a page's end.
+        let pages = limits::SESSIONS_PAGE;
+        for n in 0..pages + 2 {
+            let records = vec![user("sent"), asked(&format!("\n Thread {n} \nmore"))];
+            let at = LAST - n.min(pages) as u64 + u64::from(n >= pages);
+            made(&format!("t-{n:02}"), "/work", "chatgpt", Some(at), records);
+        }
+        let long = "ü".repeat(limits::SESSION_TITLE_MAX_CHARS + 1);
+        let sent = vec![user(&"x".repeat(300_000)), user("sent"), asked(&long)];
+        made("long", "/other", "chatgpt", Some(LAST), sent);
+        made(
+            "image",
+            "/other",
+            "chatgpt",
+            Some(LAST - 1),
+            vec![image("1.png")],
+        );
+        let by_agent = crate::approvals::asked("", "sent").unwrap();
+        let sent = vec![user("sent"), Record::Asked(by_agent)];
+        made("agent", "/other", "chatgpt", Some(LAST - 2), sent);
+        made("old", "/other", "chatgpt", None, vec![user("sent")]);
+        let before_1970 = SystemTime::UNIX_EPOCH - Duration::from_secs(60);
+        let log = Paths::new(&home, "old").unwrap().log();
+        let log = File::options().write(true).open(log).unwrap();
+        log.set_modified(before_1970).unwrap();
+        made("empty", "/other", "chatgpt", None, vec![]);
+        let sent = vec![user("sent"), asked("Hi.")];
+        made("claude", "/other", "claude", Some(LAST), sent);
+        // To open a thread does not move it.
+        drop(load(&home, "t-07").unwrap());
+
+        let ids = |cwd: &str, cursor: Option<&str>| {
+            let cursor = cursor.map(|cursor| Cursor::parse(cursor).unwrap());
+            let page = list(&home, "chatgpt", Some(Path::new(cwd)), cursor.as_ref()).unwrap();
+            let rows = page.rows.into_iter().map(|row| (row.id, row.title));
+            (rows.collect::<Vec<_>>(), page.next)
+        };
+        let (mut rows, next) = ids("/work/", None);
+        assert_eq!(rows.len(), pages);
+        let (second, end) = ids("/work", next.as_deref());
+        assert_eq!(end, None);
+        rows.extend(second);
+        let row = |n: usize| (format!("t-{n:02}"), Some(format!("Thread {n}")));
+        assert_eq!(rows, (0..pages + 2).map(row).collect::<Vec<_>>());
+
+        let (others, _) = ids("/other", None);
+        let title = format!("{}…", &long[..long.len() - "ü".len()]);
+        let untitled = |id: &str| (id.to_owned(), None);
+        let expected = [
+            ("long".to_owned(), Some(title)),
+            untitled("image"),
+            untitled("agent"),
+            untitled("old"),
+        ];
+        assert_eq!(others, expected);
+        assert_eq!(ids("/other", Some("0-old")), (Vec::new(), None));
+        assert_eq!(ids("/nowhere", None), (Vec::new(), None));
+        for invalid in ["", "5", "x-t-1", "5-../a", "-t-1"] {
+            assert!(Cursor::parse(invalid).is_none(), "{invalid}");
+        }
+    });
 }

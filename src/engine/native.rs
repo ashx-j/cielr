@@ -55,6 +55,7 @@
 mod bodies;
 mod compact;
 mod images;
+mod replay;
 mod review;
 
 use std::borrow::Cow;
@@ -1072,6 +1073,12 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.context.commands.unshown()
     }
 
+    const REPLAYS: bool = true;
+
+    async fn replay(&self, sink: &impl Sink) -> Result<(), Failure> {
+        replay::run(self, sink).await
+    }
+
     async fn close(&self) -> Result<(), Failure> {
         // Takes no exit: a `stop_command` that waits for one reports it before it is answered.
         self.end_commands().await;
@@ -1446,6 +1453,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: Some(state.used_seq),
+                at: Some(record::milliseconds(SystemTime::now())),
                 claude: None,
             })
         };

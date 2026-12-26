@@ -1,0 +1,491 @@
+//! `session/list`, `session/delete` and `session/load`, which clients other than Ciel use.
+
+use super::*;
+
+/// Sends `method` with `params` and returns cielR's lines up to the answer, which is the last one.
+async fn ask(acp: &mut Acp, method: &str, params: Value) -> Vec<Value> {
+    acp.send(&[json!({"jsonrpc": "2.0", "id": 77, "method": method, "params": params})])
+        .await;
+    acp.lines_until(|line| line["id"] == 77).await
+}
+
+async fn answer(acp: &mut Acp, method: &str, params: Value) -> Value {
+    ask(acp, method, params).await.pop().unwrap()
+}
+
+/// A new thread in `cwd`, after its commands.
+async fn session_in(acp: &mut Acp, cwd: &Path) -> String {
+    let new = answer(acp, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
+    acp.next().await;
+    new["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn replay_list_load_delete() {
+    replay("plain/list-load-delete");
+}
+
+#[test]
+fn a_client_lists_the_threads_of_a_folder_and_deletes_one_that_is_closed() {
+    let scratch = Scratch::new();
+    let other = scratch.dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Yes."), text_reply("Yes.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let main = session_in(&mut acp, &scratch.work()).await;
+        acp.prompt(1, &main, "Fix the parser.\nThen test it.").await;
+        let second = session_in(&mut acp, &other).await;
+        acp.prompt(2, &second, "Hello.").await;
+
+        let all = answer(&mut acp, "session/list", json!({"cwd": null})).await;
+        let ids = all["result"]["sessions"].as_array().unwrap().iter();
+        let ids: Vec<&Value> = ids.map(|session| &session["sessionId"]).collect();
+        assert_eq!(ids, [&second, &main]);
+        let in_work = json!({"cwd": scratch.work()});
+        let list = answer(&mut acp, "session/list", in_work.clone()).await;
+        let sessions = &list["result"]["sessions"];
+        assert_eq!(sessions.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(sessions[0]["sessionId"], main);
+        assert_eq!(sessions[0]["cwd"], in_work["cwd"]);
+        assert_eq!(sessions[0]["title"], "Fix the parser.");
+        let updated = sessions[0]["updatedAt"].as_str().unwrap();
+        assert!(updated.starts_with("20") && updated.ends_with('Z'));
+        let foreign = answer(&mut acp, "session/list", json!({"cursor": "x"})).await;
+        assert_eq!(foreign["error"]["code"], -32602);
+
+        let named = json!({"sessionId": main});
+        let open = answer(&mut acp, "session/delete", named.clone()).await;
+        assert_eq!(open["error"]["data"]["class"], "session_busy", "{open}");
+        acp.close_session(3, &main).await;
+        // The second time there is nothing left to delete.
+        for _ in 0..2 {
+            let deleted = answer(&mut acp, "session/delete", named.clone()).await;
+            assert_eq!(deleted["result"], json!({}), "{deleted}");
+        }
+        let list = answer(&mut acp, "session/list", in_work).await;
+        assert_eq!(list["result"], json!({"sessions": []}));
+
+        let log = format!("home/sessions/{}.jsonl", new_id());
+        let id = log["home/sessions/".len()..].trim_end_matches(".jsonl");
+        let header = json!({"version": 1, "sessionId": id, "cwd": "/", "route": "claude"});
+        // A thread of another route, then one whose header is damaged.
+        for text in [format!("{header}\n"), format!("{{{header}\n")] {
+            scratch.write(&log, &text);
+            let kept = answer(&mut acp, "session/delete", json!({"sessionId": id})).await;
+            assert!(kept.get("error").is_some() && scratch.dir.join(&log).exists());
+        }
+        acp.end().await;
+    });
+}
+
+/// The params of a load or a resume of `session` in `scratch`'s working folder.
+fn named(scratch: &Scratch, session: &str) -> Value {
+    json!({"sessionId": session, "cwd": scratch.work(), "mcpServers": []})
+}
+
+/// What a client keeps of `lines`: the updates without what a replay leaves out, and each text whole.
+fn shown(lines: &[Value]) -> Vec<Value> {
+    let mut shown: Vec<Value> = Vec::new();
+    for line in lines {
+        let mut update = line["params"]["update"].clone();
+        let is_chunk = kind(line).ends_with("_chunk");
+        // Of a call or a compaction.
+        let runs = update["status"] == "in_progress" && update.get("rawOutput").is_none();
+        if runs || ["", "usage_update", "available_commands_update"].contains(&kind(line)) {
+            continue;
+        }
+        if let (true, Some(last)) = (is_chunk, shown.last_mut())
+            && last["sessionUpdate"] == update["sessionUpdate"]
+            && last["messageId"] == update["messageId"]
+            && let (Some(text), Some(more)) = (
+                last["content"]["text"].as_str(),
+                update["content"]["text"].as_str(),
+            )
+        {
+            last["content"]["text"] = format!("{text}{more}").into();
+            continue;
+        }
+        shown.push(update.take());
+    }
+    shown
+}
+
+#[test]
+fn a_loaded_thread_shows_what_its_turns_showed() {
+    let scratch = Scratch::new();
+    scratch.write("work/a.txt", "one\ntwo\n");
+    scratch.write(
+        "work/.claude/commands/fix.md",
+        "Find the bug in $ARGUMENTS.\n",
+    );
+    let tool = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    // No 2 that run at once, whose ends would come in any order.
+    let first = json!({
+        "thinking": "I look first.",
+        "text": ["I read ", "the file."],
+        "calls": [
+            tool("read", json!({"path": "a.txt"})),
+            tool("edit", json!({"path": "a.txt",
+                "edits": [{"oldText": "one", "newText": "1"}, {"oldText": "two", "newText": "2"}]})),
+            tool("ls", json!({"path": "missing"})),
+            tool("write", json!({"path": "b.txt", "content": "new\n"})),
+            tool("todo_write", json!({"todos": [{"content": "Fix", "status": "in_progress"}]})),
+            tool("edit", json!({"path": "a.txt", "edits": [{"oldText": "nine", "newText": "9"}]})),
+            tool("bash", json!({"command": "echo out; exit 3"})),
+            tool("bash", json!({"command": "echo fine"})),
+            {"namespace": "files", "name": "gone", "arguments": {"a": 1}},
+        ],
+        "usage": [100, 0, 10, 0],
+    });
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            reply(&serde_json::from_value(first).unwrap(), 0),
+            text_reply("Done."),
+            text_reply("A summary."),
+            calls_reply(3, json!([tool("propose_plan", json!({"plan": "# Plan"}))])),
+            calls_reply(
+                4,
+                json!([tool(
+                    "bash",
+                    json!({"command": "sleep 30", "background": true})
+                )]),
+            ),
+            text_reply("It runs."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        (acp.client, acp.compactions) = ("zed", true);
+        let session = acp.new_session(&scratch).await;
+        let mut live = Vec::new();
+        for (id, mode, text) in [
+            (10, "full", "/fix the parser"),
+            (20, "full", "/compact"),
+            (30, "plan", "Plan it."),
+            (40, "full", "Start it."),
+        ] {
+            acp.set_option(id, &session, "mode", mode).await;
+            let mut prompt = prompt_request(id + 1, &session, text);
+            if id == 30 {
+                let parts = prompt["params"]["prompt"].as_array_mut().unwrap();
+                parts.push(
+                    json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}),
+                );
+            }
+            for content in prompt["params"]["prompt"].as_array().unwrap() {
+                if text != "/compact" {
+                    live.push(json!({"sessionUpdate": "user_message_chunk", "content": content}));
+                }
+            }
+            acp.send(&[prompt]).await;
+            let lines = acp.lines_until(|line| line["id"] == id + 1).await;
+            assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
+            live.extend(shown(&lines));
+        }
+        let started = (live.iter())
+            .find(|line| line["rawOutput"]["type"] == "background_started")
+            .expect("the background command started");
+        let (call, task) = (&started["toolCallId"], &started["rawOutput"]["taskId"]);
+        // It ends with the process, which no turn reports.
+        let stopped = json!({"sessionUpdate": "tool_call_update", "toolCallId": call,
+            "status": "completed", "content": [], "rawOutput": {"type": "background_exited",
+            "taskId": task, "exitCode": null, "reason": "stopped"}});
+        acp.rest().await;
+        live.push(stopped);
+        // OpenAI ends each part of a thought with an event of its own, and the fake server does not.
+        for thought in &mut live {
+            if thought["sessionUpdate"] == "agent_thought_chunk" {
+                let text = thought["content"]["text"].as_str().unwrap();
+                thought["content"]["text"] = json!(format!("{text}\n\n"));
+            }
+        }
+        // A replay knows the replacements of an edit and not the file it changed.
+        let edited = (live.iter_mut())
+            .find(|line| line["content"][0]["newText"] == "1\n2\n")
+            .expect("the edit shows its change");
+        let path = edited["content"][0]["path"].clone();
+        edited["content"] = json!([
+            {"type": "diff", "path": path, "oldText": "one", "newText": "1"},
+            {"type": "diff", "path": path, "oldText": "two", "newText": "2"},
+        ]);
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        (acp.client, acp.compactions) = ("zed", true);
+        acp.initialize().await;
+        let named = named(&scratch, &session);
+        let mut elsewhere = named.clone();
+        elsewhere["cwd"] = json!(scratch.dir);
+        let refused = answer(&mut acp, "session/load", elsewhere).await;
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        for folder in [&scratch.dir, &scratch.work()] {
+            let folder = in_json(folder);
+            assert!(refused.to_string().contains(&folder), "{refused}");
+        }
+        // Again in the process that has it open, as after a fork.
+        for _ in 0..2 {
+            let lines = ask(&mut acp, "session/load", named.clone()).await;
+            let (answer, updates) = lines.split_last().unwrap();
+            assert!(answer["result"]["configOptions"].is_array(), "{answer}");
+            assert_eq!(kind(&acp.next().await), "available_commands_update");
+            assert!(
+                updates
+                    .iter()
+                    .all(|line| line["params"].get("_meta").is_none())
+            );
+            let mut loaded = shown(updates);
+            let mut ids = Vec::new();
+            for update in &mut loaded {
+                if let Some(id) = update.as_object_mut().unwrap().remove("messageId") {
+                    ids.push(id);
+                }
+            }
+            assert_eq!(ids.len(), 4);
+            assert!(ids[0] != ids[1] && ids[1] == ids[2] && ids[2] != ids[3]);
+            for (loaded, live) in loaded.iter().zip(&live) {
+                assert_eq!(loaded, live);
+            }
+            assert_eq!(loaded.len(), live.len());
+        }
+        acp.close_session(50, &session).await;
+
+        // The log of an older cielR says of no call how it ended.
+        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains(",\"failed\":true") && text.contains(",\"failed\":false"));
+        let text = text.replace(",\"failed\":true", "");
+        fs::write(&log, text.replace(",\"failed\":false", "")).unwrap();
+        let lines = ask(&mut acp, "session/load", named).await;
+        acp.next().await;
+        let results = lines.iter().map(|line| &line["params"]["update"]);
+        let results = results.filter(|update| {
+            update["sessionUpdate"] == "tool_call_update"
+                && !update["rawOutput"]["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("background"))
+        });
+        let results: Vec<&Value> = results.collect();
+        assert_eq!(results.len(), 10);
+        for result in results {
+            assert!(result["content"][0]["content"].is_object(), "{result}");
+            assert!(result.get("status").is_none(), "{result}");
+        }
+        assert!(!lines.iter().any(|line| kind(line) == "plan"));
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_call_that_another_process_runs_is_not_failed_until_that_process_is_gone() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = json!([
+            {"name": "bash", "arguments": {"command": "sleep 30", "background": true}},
+            bash("sleep 30"),
+        ]);
+        let server = FakeServer::start(vec![calls_reply(0, calls)]).await;
+        let mut runs = Acp::start(&scratch, &server).await;
+        runs.client = "zed";
+        let session = runs.new_session(&scratch).await;
+        runs.set_option(1, &session, "mode", "full").await;
+        runs.send(&[prompt_request(2, &session, "Wait.")]).await;
+        let started = |line: &Value| line["params"]["update"]["rawOutput"]["type"].is_string();
+        runs.next_where(started).await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let mut last = async || {
+            let lines = ask(&mut acp, "session/load", named(&scratch, &session)).await;
+            acp.next().await;
+            assert_eq!(shown(&lines)[0]["content"]["text"], "Wait.");
+            let mut last = BTreeMap::new();
+            for update in lines.iter().map(|line| &line["params"]["update"]) {
+                if let (Some(id), Some(status)) =
+                    (update["toolCallId"].as_str(), update["status"].as_str())
+                {
+                    last.insert(id.to_owned(), (status.to_owned(), update.to_string()));
+                }
+            }
+            let last = last.into_values().unzip::<_, _, Vec<_>, Vec<_>>();
+            assert_eq!(last.0.len(), 2, "{last:?}");
+            last
+        };
+        assert_eq!(last().await.0, ["in_progress"; 2]);
+        runs.child.kill().await.unwrap();
+        let (statuses, updates) = last().await;
+        assert!(!statuses.contains(&"in_progress".to_owned()), "{updates:?}");
+        let interrupted = |update: &String| update.contains("interrupted, outcome unknown");
+        assert!(updates.iter().any(interrupted), "{updates:?}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_load_during_a_turn_fails_and_keeps_what_the_user_allowed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let call = || calls_reply(0, json!([bash("echo a > a.txt")]));
+        let server = FakeServer::start(vec![call(), Reply::Hang, call(), text_reply("Done.")]);
+        let server = server.await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        wait_for_requests(&server, 2).await;
+        let busy = answer(&mut acp, "session/load", named(&scratch, &session)).await;
+        assert_eq!(busy["error"]["data"]["class"], "session_busy", "{busy}");
+        acp.send(&[cancel(&session)]).await;
+        acp.next_where(|line| line["id"] == 1).await;
+        let titles = asked_titles(&mut acp, 2, &session, &["reject_once"]).await;
+        assert!(titles.is_empty(), "{titles:?}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_delete_waits_for_the_load_or_resume_before_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Yes.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1, &session, "Hello.").await;
+        for method in ["session/resume", "session/load"] {
+            acp.close_session(2, &session).await;
+            let request = |id: u64, method: &str| {
+                json!({"jsonrpc": "2.0", "id": id, "method": method,
+                    "params": named(&scratch, &session)})
+            };
+            acp.send(&[request(3, method), request(4, "session/delete")])
+                .await;
+            let mut answers = BTreeMap::new();
+            while answers.len() < 2 {
+                let line = acp.next().await;
+                if let Some(id) = line["id"].as_u64() {
+                    answers.insert(id, line);
+                }
+            }
+            assert!(answers[&3].get("result").is_some(), "{answers:?}");
+            let class = &answers[&4]["error"]["data"]["class"];
+            assert_eq!(class, "session_busy", "{method}: {answers:?}");
+        }
+        acp.rest().await;
+    });
+}
+
+#[test]
+fn a_cancel_and_a_close_end_a_load_the_client_does_not_read() {
+    let scratch = Scratch::new();
+    let id = new_id();
+    let header = json!({"version": 1, "sessionId": id, "cwd": scratch.work(), "route": "chatgpt"});
+    let mut log = format!("{header}\n");
+    let text = "x".repeat(UNREAD_MAX_BYTES / 16);
+    for seq in 1..=64 {
+        let item = json!({"role": "user", "content": [{"type": "input_text", "text": text}]});
+        log.push_str(&format!("{{\"seq\":{seq},\"user\":{item}}}\n"));
+    }
+    scratch.write(&format!("home/sessions/{id}.jsonl"), &log);
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        for end in ["session/cancel", "session/close"] {
+            acp.send(
+                &[json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
+                "params": named(&scratch, &id)})],
+            )
+            .await;
+            acp.next().await;
+            let mut request = json!({"jsonrpc": "2.0", "method": end, "params": {"sessionId": id}});
+            if end == "session/close" {
+                request["id"] = json!(2);
+            }
+            acp.send(&[request]).await;
+            let loaded = acp.next_where(|line| line["id"] == 1).await;
+            assert_eq!(
+                loaded["error"]["data"]["retryable"], true,
+                "{end}: {loaded}"
+            );
+        }
+        assert_eq!(acp.next().await["result"], json!({}));
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_fork_in_another_folder_shows_each_file_in_the_folder_of_its_turn() {
+    let scratch = Scratch::new();
+    let other = scratch.dir.join("other");
+    scratch.write("work/a.txt", "a");
+    scratch.write("other/a.txt", "b");
+    run(LIMIT, async {
+        let read = |n| calls_reply(n, json!([{"name": "read", "arguments": {"path": "a.txt"}}]));
+        let replies = vec![read(0), text_reply("A."), read(1), text_reply("B.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let source = acp.new_session(&scratch).await;
+        acp.prompt(1, &source, "Read it.").await;
+        let params = json!({"sessionId": source, "cwd": other, "mcpServers": []});
+        let forked = answer(&mut acp, "session/fork", params.clone()).await;
+        acp.next().await;
+        let fork = &forked["result"]["sessionId"];
+        acp.prompt(2, fork.as_str().unwrap(), "Read it here.").await;
+        let load = json!({"sessionId": fork, "cwd": other, "mcpServers": []});
+        let lines = ask(&mut acp, "session/load", load).await;
+        let paths = lines.iter().filter(|line| kind(line) == "tool_call");
+        let paths: Vec<_> = paths
+            .map(|line| &line["params"]["update"]["locations"][0]["path"])
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                &json!(scratch.work().join("a.txt")),
+                &json!(other.join("a.txt"))
+            ]
+        );
+        acp.rest().await;
+    });
+}
+
+#[test]
+fn ciel_and_the_claude_route_get_no_session_load() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        for (route, client, others) in [
+            ("chatgpt", "t3-code", false),
+            ("chatgpt", "zed", true),
+            ("claude", "zed", true),
+        ] {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command.env(TEST_RESPONSES_URL_ENV, server.url());
+            let mut acp = Acp::launch(&scratch, route, command).await;
+            let info = json!({"protocolVersion": 1, "clientInfo": {"name": client}});
+            let initialized = answer(&mut acp, "initialize", info).await;
+            let capabilities = &initialized["result"]["agentCapabilities"];
+            let loads = others && route == "chatgpt";
+            assert_eq!(capabilities["loadSession"], loads);
+            for method in ["list", "delete"] {
+                let offered = capabilities["sessionCapabilities"].get(method).is_some();
+                assert_eq!(offered, others, "{method}");
+            }
+            let params = json!({"sessionId": new_id(), "cwd": "/", "mcpServers": []});
+            for (method, offered) in [("list", others), ("delete", others), ("load", loads)] {
+                let answer = answer(&mut acp, &format!("session/{method}"), params.clone()).await;
+                assert_eq!(
+                    answer["error"]["code"] != -32601,
+                    offered,
+                    "{method}: {answer}"
+                );
+            }
+            acp.end().await;
+        }
+    });
+}

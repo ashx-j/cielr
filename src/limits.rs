@@ -142,6 +142,19 @@ pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
 /// message does not push out every older one.
 pub const CLAUDE_RECOVERED_MESSAGE_MAX_CHARS: usize = 20_000;
 
+/// Threads on one page of `session/list`.
+pub const SESSIONS_PAGE: usize = 50;
+
+/// How much of the end of a thread's log `session/list` reads, for the end of its last turn. What
+/// comes after that, such as a changed setting, is short.
+pub const SESSION_END_READ_BYTES: u64 = 8 * KIB as u64;
+
+/// Characters of a thread's title.
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+/// How much of a thread's log `session/load` reads at once.
+pub const REPLAY_READ_BYTES: usize = 256 * KIB;
+
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 

@@ -74,8 +74,9 @@ pub struct ToolOutput {
     pub content: Vec<Content>,
     /// Whether the call failed. The model sees a failed tool result, ACP status `failed`.
     pub is_error: bool,
-    /// `write` and `edit`: the file's full old and new text, for the ACP `diff` content.
-    pub diff: Option<FileDiff>,
+    /// `write` and `edit`: the file's full old and new text, for the ACP `diff` content. Of a replayed
+    /// `edit`, each replacement.
+    pub diffs: Vec<FileDiff>,
     /// `bash`: the ACP `rawOutput`, `{"exitCode": <n or null>}` plus `"outputPath"` when cut.
     pub raw_output: Option<serde_json::Value>,
     pub background: Option<Background>,
