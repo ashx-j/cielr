@@ -15,9 +15,10 @@
 //!   becomes an `InputItem` that reads each file as the request is written.
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
-//!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept. Once a later prompt came, the ones before it have to be answered, so the
-//!   new input is written while the response still streams (`Turn::owes_answer`).
+//!   interrupted after output began. A prompt the model never answered leaves no trace but the
+//!   end of a turn the client saw, so it is not kept. Once a later prompt came, the ones before
+//!   it have to be answered, so the new input is written while the response still streams
+//!   (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -907,6 +908,7 @@ impl<C: Credentials> NativeThread<C> {
             freed.await;
         };
         let running = TurnSlot(self);
+        let wakes = matches!(work, Work::Wake);
         let turn = Turn {
             thread: self,
             id,
@@ -915,6 +917,7 @@ impl<C: Credentials> NativeThread<C> {
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
             wrote: Cell::new(false),
+            shown: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
             lockless: Cell::new(false),
@@ -937,6 +940,10 @@ impl<C: Credentials> NativeThread<C> {
             stop = work => stop,
             never = turn.follow_exits() => match never {},
         };
+        if wakes && stop.is_err() {
+            // The client reads why in the marker that ends the turn.
+            turn.shown.set(true);
+        }
         if !matches!(stop, Ok(stop) if stop != Stop::Cancelled) {
             self.context.commands.quiet();
         }
@@ -1238,6 +1245,8 @@ struct Turn<'t, C, S> {
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
+    /// The client may know the turn's id, so it ends with one too.
+    shown: Cell<bool>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
@@ -1324,6 +1333,10 @@ impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn emit(&self, event: Event<'_>) {
+        // Its updates carry the turn's id, and a fork may start from each id the client has.
+        if !matches!(event, Event::TurnStarted { .. }) {
+            self.shown.set(true);
+        }
         self.sink.event(event);
     }
 
@@ -1624,9 +1637,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything.
+    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it.
     async fn end(&self) -> Result<(), Failure> {
-        if !self.wrote.get() {
+        if !self.wrote.get() && !self.shown.get() {
             return Ok(());
         }
         let end = {
@@ -1724,7 +1737,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         thread.mcp.offer(in_prefix);
         thread.state.borrow_mut().logged = logged;
         if let Some((title, description)) = notice {
-            self.sink.event(Event::Notice {
+            self.emit(Event::Notice {
                 title,
                 description: &description,
             });
