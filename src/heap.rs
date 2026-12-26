@@ -298,7 +298,7 @@ impl Heap {
         self.try_lock(number).unwrap_or_else(|| self.wait(number))
     }
 
-    /// std's lock takes no memory on Linux, as of Rust 1.99.
+    /// std's lock takes no memory on Linux, as of Rust 1.100.
     #[cold]
     #[inline(never)]
     fn wait(&self, number: usize) -> MutexGuard<'_, Part> {
