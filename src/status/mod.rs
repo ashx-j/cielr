@@ -18,6 +18,7 @@
 //! `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` it was built with. A cache another
 //! version or other Claude settings built counts as none.
 
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -27,7 +28,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::chatgpt::Endpoints;
+use crate::auth::chatgpt::{ChatGpt, Endpoints};
 use crate::auth::key::KeyRoute;
 use crate::auth::store::rename_retrying;
 use crate::endpoints;
@@ -401,12 +402,18 @@ fn refresh_by(
         .build()
         .map_err(failed)?;
     let deadline = tokio::time::Instant::from_std(deadline);
-    let built = runtime
-        .block_on(async {
-            let build = build(home, route, claude, sources, previous.as_ref());
-            tokio::time::timeout_at(deadline, build).await
-        })
-        .map_err(|_| late())??;
+    let built = runtime.block_on(async {
+        let sign_in = OnceCell::new();
+        let build = build(home, route, claude, sources, previous.as_ref(), &sign_in);
+        let built = tokio::time::timeout_at(deadline, build).await;
+        // The provider may have replaced the token of the request that the deadline cut.
+        if let Some(chatgpt) = sign_in.get() {
+            let saved = chatgpt.finish_refreshes();
+            let _ = tokio::time::timeout(limits::STATUS_TOKEN_SAVE_WAIT, saved).await;
+        }
+        built
+    });
+    let built = built.map_err(|_| late())??;
     store(home, route, claude, built, previous, now_ms()).map_err(failed)
 }
 
@@ -477,15 +484,17 @@ fn store(
 }
 
 /// Asks `route`'s provider for its state. Each route that is built has its own builder here.
+/// `sign_in` gets what may refresh a token.
 async fn build(
     home: &Path,
     route: Route,
     claude: &ClaudeEnv,
     sources: &Sources,
     previous: Option<&Cache>,
+    sign_in: &OnceCell<ChatGpt>,
 ) -> Result<Built, String> {
     match route {
-        Route::ChatGpt => chatgpt::build(home, sources).await,
+        Route::ChatGpt => chatgpt::build(home, sources, sign_in).await,
         Route::OpenAi => key::build(home, KeyRoute::OpenAi, sources).await,
         Route::Anthropic => key::build(home, KeyRoute::Anthropic, sources).await,
         Route::Claude => claude::build(home, claude, previous).await,
