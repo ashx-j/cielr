@@ -1,11 +1,12 @@
 //! Starting, containing and stopping child processes, for every caller. See "Architecture" in `PLAN.md`.
 //!
 //! Every child cielR starts (shell commands, Claude Code, stdio MCP servers) goes through
-//! [`spawn`], which is the one place children are made:
+//! [`spawn`] or [`spawn_apart`], the one place children are made:
 //!
-//! - On Linux the child leads its own process group and gets the parent-death signal. The
-//!   signal fires when the thread that spawned the child exits, so call [`spawn`] from the
-//!   runtime's thread, which is the main thread in `cielr`. [`Child::kill_group`] kills the group.
+//! - On Linux the child leads its own process group, or with [`spawn_apart`] its own session, and
+//!   gets the parent-death signal. The signal fires when the thread that spawned the child exits,
+//!   so call either from the runtime's thread, which is the main thread in `cielr`.
+//!   [`Child::kill_group`] kills the group.
 //! - On Windows the child is created suspended, put in a kill-on-close job object, then resumed.
 //!   cielR is in such a job itself, so a child it did not get to put in one ends with it too.
 //!   [`Child::kill_group`] ends the job, and dropping the [`Child`] closes it, which ends every
@@ -95,7 +96,21 @@ pub struct Child {
 
 /// Starts `command` as a contained child. See the module comment for what that means per
 /// platform. On Linux, call it from the main thread.
-pub fn spawn(mut command: Command) -> io::Result<Child> {
+pub fn spawn(command: Command) -> io::Result<Child> {
+    start(command, false)
+}
+
+/// `spawn` for a command of the agent. On Linux it gets a session of its own, without the terminal
+/// that cielR may run in: a program such as `git`, `ssh` or `sudo` that asks for a password there
+/// would wait for an answer nobody gives.
+pub fn spawn_apart(command: Command) -> io::Result<Child> {
+    start(command, true)
+}
+
+fn start(
+    mut command: Command,
+    #[cfg_attr(windows, expect(unused_variables))] apart: bool,
+) -> io::Result<Child> {
     // The parent-death signal fires when the spawning thread exits, not the process. A child
     // spawned from a pool thread would be killed when tokio retires that thread, so only the
     // main thread, which lives as long as cielR, may spawn. Tests run each test on its own
@@ -112,15 +127,21 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // A process that leads a group cannot start a session. The session comes with a group.
+        if !(apart && cfg!(target_os = "linux")) {
+            command.process_group(0);
+        }
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
             // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
-            // functions (prctl, getppid, raise). One that allocates hangs when another thread was in
-            // the heap at the fork.
+            // functions (setsid, prctl, getppid, raise). One that allocates hangs when another
+            // thread was in the heap at the fork.
             unsafe {
                 command.pre_exec(move || {
+                    if apart && libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                         return Err(io::Error::last_os_error());
                     }
