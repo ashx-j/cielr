@@ -499,8 +499,9 @@ def claude_dies_idle(c):
     c.turn("zero")
     [claude] = c.claude()
     os.kill(claude, signal.SIGKILL)
-    until(lambda: claude not in stats(), 5, "the reaping of an idle Claude Code")
-    c.tidy("Claude Code died")
+    until(lambda: gone(claude), 5, "the death of Claude Code")
+    time.sleep(0.5)
+    c.said.append("a zombie until the next prompt" if claude in stats() else "reaped at once")
     c.turn("two", "TOOL")
     c.end()
 
@@ -524,6 +525,10 @@ SITUATIONS = {
     "5c Claude Code ends at a SIGTERM in an answer": claude_dies(TERM, "hang"),
     "5d Claude Code is killed between 2 turns": claude_dies_idle,
 }
+
+
+only = os.environ.get('ONLY', '').split()
+SITUATIONS = {k: v for k, v in SITUATIONS.items() if not only or k.split()[0] in only}
 
 
 def main():
@@ -578,6 +583,8 @@ def main():
             middle = lambda key: sorted(times[key] for _, times, _ in runs if key in times)
             print(f"  {name} ms median/max: " + ", ".join(
                 f"{key} {middle(key)[len(middle(key)) // 2] * 1000:.0f}/{middle(key)[-1] * 1000:.0f}" for key in keys))
+            slow = {key: [round(t * 1000) for t in middle(key) if t > 0.1] for key in keys if key.startswith(("exit", "close", "death", "stop"))}
+            print(f"  {name} over 100 ms: {({k: v for k, v in slow.items() if v}) or 'none'}")
             facts = collections.Counter(json.dumps(facts) for _, _, facts in runs if facts)
             for fact, count in facts.most_common(2):
                 print(f"  {name} {count}x {fact}")
