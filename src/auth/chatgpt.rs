@@ -70,7 +70,7 @@ impl Default for Endpoints {
 
 /// The command that signs the route in again, which `auth` errors name.
 pub fn login_command() -> String {
-    format!("{} login chatgpt", identity::NAME)
+    identity::terminal_command("login chatgpt")
 }
 
 fn remedy() -> String {
