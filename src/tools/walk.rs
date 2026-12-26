@@ -7,16 +7,18 @@
 //! git's rules only inside a repository, where alone they apply. It leaves out those of a worktree
 //! whose `commondir` starts with an empty line.
 
-use std::cell::{LazyCell, OnceCell};
+use std::cell::LazyCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock as OnceCell};
 
 use ignore::Match;
 use ignore::overrides::Override;
 
 use super::Private;
+use super::crowd;
 use super::ignore_file::{IgnoreFile, user_excludes};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
@@ -31,25 +33,31 @@ const JJ: &str = ".jj";
 /// not hide other folders. It follows no symlink but the folder itself, and leaves out the private
 /// paths and what cannot be read.
 pub struct Walk {
+    common: Arc<Common>,
+    rules: Vec<Arc<Rules>>,
+    /// How many folders are around this walk, which is then one of a part.
+    outside: usize,
+    enter: bool,
+    path: PathBuf,
+    open: Vec<Vec<(OsString, FileType)>>,
+}
+
+struct Common {
     private: Private,
-    /// Globs that decide before any ignore rule.
     globs: Override,
     skip_git: bool,
     max_depth: usize,
     root: PathBuf,
-    /// `root` with its symlinks followed, which the rules of the folders above it are for.
-    real_root: PathBuf,
-    /// The rules of the folders above `root`, then of the folders in `open`, the innermost last.
-    /// Folders without any are left out.
-    rules: Vec<Rules>,
-    /// The user's own git excludes, read when a path in a repository needs them.
+    real_root: OnceCell<PathBuf>,
     user_excludes: OnceCell<IgnoreFile>,
-    /// Whether the last entry is a folder to go into next. At first it is `root`.
-    enter: bool,
-    /// The path of the last entry.
+}
+
+/// A folder to walk, or the rest of one.
+pub struct Part {
     path: PathBuf,
-    /// What is still to visit in the folder being read and in the ones around it, the next entry last.
-    open: Vec<Vec<(OsString, FileType)>>,
+    rest: Option<Vec<(OsString, FileType)>>,
+    rules: Vec<Arc<Rules>>,
+    outside: usize,
 }
 
 /// A path under the walked folder.
@@ -75,51 +83,127 @@ struct Rules {
 impl Walk {
     /// All of `root` but `.git` folders. `globs` decide before the ignore rules.
     pub fn all(root: &Path, private: Private, globs: Override) -> Walk {
+        Walk::of(root, private, globs, true, usize::MAX)
+    }
+
+    /// Only the entries of `root` itself.
+    pub fn folder(root: &Path, private: Private) -> Walk {
+        Walk::of(root, private, Override::empty(), false, 1)
+    }
+
+    fn of(
+        root: &Path,
+        private: Private,
+        globs: Override,
+        skip_git: bool,
+        max_depth: usize,
+    ) -> Walk {
         Walk {
-            private,
-            globs,
-            skip_git: true,
-            max_depth: usize::MAX,
-            root: root.to_owned(),
-            real_root: PathBuf::new(),
+            common: Arc::new(Common {
+                private,
+                globs,
+                skip_git,
+                max_depth,
+                root: root.to_owned(),
+                real_root: OnceCell::new(),
+                user_excludes: OnceCell::new(),
+            }),
             rules: Vec::new(),
-            user_excludes: OnceCell::new(),
+            outside: 0,
             enter: true,
             path: root.to_owned(),
             open: Vec::new(),
         }
     }
 
-    /// Only the entries of `root` itself.
-    pub fn folder(root: &Path, private: Private) -> Walk {
-        Walk {
-            skip_git: false,
-            max_depth: 1,
-            ..Walk::all(root, private, Override::empty())
+    /// What is left, in its order.
+    pub fn parts(&mut self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        if std::mem::take(&mut self.enter) {
+            parts.push(self.part());
+        }
+        self.path.pop();
+        while let Some(rest) = self.open.pop() {
+            let depth = self.outside + self.open.len() + 1;
+            parts.push(Part {
+                path: self.path.clone(),
+                rest: Some(rest),
+                rules: self.rules.clone(),
+                outside: depth - 1,
+            });
+            self.rules.pop_if(|rules| rules.depth == depth);
+            self.path.pop();
+        }
+        parts
+    }
+
+    /// The folder that the last entry is, which this walk then leaves out.
+    pub fn part(&mut self) -> Part {
+        self.enter = false;
+        Part {
+            path: self.path.clone(),
+            rest: None,
+            rules: self.rules.clone(),
+            outside: self.outside + self.open.len(),
         }
     }
 
-    /// Opens the folder at `path`. `false` when it cannot be read.
-    fn enter(&mut self) -> bool {
-        let Ok(listing) = fs::read_dir(&self.path) else {
-            return false;
-        };
-        let mut entries: Vec<(OsString, FileType)> = listing
+    /// A walk of `part` alone.
+    pub fn walk(&self, part: Part) -> Walk {
+        let mut path = part.path;
+        let enter = part.rest.is_none();
+        if !enter {
+            path.push("x");
+        }
+        Walk {
+            common: self.common.clone(),
+            rules: part.rules,
+            outside: part.outside,
+            enter,
+            path,
+            open: part.rest.into_iter().collect(),
+        }
+    }
+
+    pub fn empty(&self) -> Walk {
+        Walk {
+            common: self.common.clone(),
+            rules: Vec::new(),
+            outside: 0,
+            enter: false,
+            path: PathBuf::new(),
+            open: Vec::new(),
+        }
+    }
+
+    fn list(&self) -> Option<Vec<(OsString, FileType)>> {
+        let mut entries: Vec<(OsString, FileType)> = fs::read_dir(&self.path)
+            .ok()?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 Some((entry.file_name(), entry.file_type().ok()?))
             })
             .collect();
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+        Some(entries)
+    }
+
+    /// Opens the folder at `path`. `false` when it cannot be read.
+    fn enter(&mut self) -> bool {
+        let Some(entries) = crowd::timed(0, || self.list()) else {
+            return false;
+        };
         // In any case, since Windows finds a file in any.
         let has = |name: &str| (entries.iter()).any(|(entry, _)| entry.eq_ignore_ascii_case(name));
         let is_repository = is_repository(&self.path, has);
-        if self.open.is_empty() {
+        if self.open.is_empty() && self.outside == 0 {
             self.read_rules_above(is_repository);
         }
         let in_repository = is_repository || self.in_repository();
-        let depth = self.open.len() + 1;
-        let rules = Rules::read(&self.path, depth, is_repository, in_repository, has);
+        let depth = self.outside + self.open.len() + 1;
+        let rules = crowd::timed(1, || {
+            Rules::read(&self.path, depth, is_repository, in_repository, has)
+        });
         self.add_rules(rules);
         self.open.push(entries);
         true
@@ -133,14 +217,14 @@ impl Walk {
                 self.path.pop();
             }
             let Some((name, kind)) = self.open.last_mut()?.pop() else {
-                let depth = self.open.len();
+                let depth = self.outside + self.open.len();
                 self.open.pop();
                 self.rules.pop_if(|rules| rules.depth == depth);
                 continue;
             };
             self.path.push(&name);
-            if !self.skips(&self.path, &name, kind) {
-                self.enter = kind.is_dir() && self.open.len() < self.max_depth;
+            if !crowd::timed(2, || self.skips(&self.path, &name, kind)) {
+                self.enter = kind.is_dir() && self.open.len() < self.common.max_depth;
                 return Some(Entry {
                     path: &self.path,
                     name,
@@ -152,7 +236,7 @@ impl Walk {
 
     /// Reads the rules of the folders above `root`, which `is_repository` or not.
     fn read_rules_above(&mut self, is_repository: bool) {
-        let Ok(real_root) = self.root.canonicalize() else {
+        let Ok(real_root) = self.common.root.canonicalize() else {
             return;
         };
         let any = |_: &str| true;
@@ -169,13 +253,13 @@ impl Walk {
             let is_repository = repository == Some(at);
             self.add_rules(Rules::read(folder, 0, is_repository, in_repository, any));
         }
-        self.real_root = real_root;
+        let _ = self.common.real_root.set(real_root.clone());
     }
 
     fn add_rules(&mut self, rules: Rules) {
         let files = [&rules.ignore, &rules.git_ignore, &rules.git_exclude];
         if rules.is_repository || files.iter().any(|file| !file.is_empty()) {
-            self.rules.push(rules);
+            self.rules.push(Arc::new(rules));
         }
     }
 
@@ -185,21 +269,25 @@ impl Walk {
 
     fn skips(&self, path: &Path, name: &OsString, kind: FileType) -> bool {
         self.is_ignored(path, name, kind.is_dir())
-            || self.skip_git && name == GIT
-            || self.private.hides(path)
+            || self.common.skip_git && name == GIT
+            || self.common.private.hides(path)
     }
 
     /// Whether the globs or the ignore files leave out `path`. Any `.ignore` counts before any
     /// `.gitignore`, then git's excludes of the repository and of the user, and among files of 1
     /// kind the innermost.
     fn is_ignored(&self, path: &Path, name: &OsStr, is_dir: bool) -> bool {
-        let chosen = self.globs.matched(path, is_dir);
+        let chosen = self.common.globs.matched(path, is_dir);
         if !chosen.is_none() {
             return chosen.is_ignore();
         }
         let real_path = LazyCell::new(|| {
-            let inside = path.strip_prefix(&self.root).unwrap_or(path);
-            self.real_root.join(inside)
+            let inside = path.strip_prefix(&self.common.root).unwrap_or(path);
+            self.common
+                .real_root
+                .get()
+                .unwrap_or(&self.common.root)
+                .join(inside)
         });
         let (mut ignore, mut git_ignore, mut exclude) = (Match::None, Match::None, Match::None);
         let mut left_repository = false;
@@ -221,7 +309,7 @@ impl Walk {
         }
         let mut found = ignore.or(git_ignore).or(exclude);
         if found.is_none() && self.in_repository() {
-            let excludes = self.user_excludes.get_or_init(user_excludes);
+            let excludes = self.common.user_excludes.get_or_init(user_excludes);
             found = excludes.matched(name, is_dir, || path);
         }
         found.is_ignore()

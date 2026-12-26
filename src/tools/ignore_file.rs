@@ -4,7 +4,7 @@
 //! costs more than the rest of a small search, and few of them match anything. So the crate gets a
 //! line only once an entry comes whose name the line can match.
 
-use std::cell::OnceCell;
+use std::sync::OnceLock as OnceCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind};

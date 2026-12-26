@@ -15,12 +15,13 @@
 //! stops the search within one read of the file.
 
 use std::borrow::Cow;
-use std::cell::{LazyCell, OnceCell};
+use std::cell::LazyCell;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock as OnceCell;
 
 use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
@@ -97,6 +98,9 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
 
     let mut found = Found::default();
     let mut buffer = vec![0; READ_BYTES];
+    let (threads, start) = super::crowd::plan();
+    let begun = std::time::Instant::now();
+    let mut seen = 0;
     if metadata.is_file() {
         let name = root.file_name().unwrap_or_default();
         let shown = || name.to_string_lossy().into_owned();
@@ -115,8 +119,46 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
             }
+            seen += 1;
+            if threads > 1 && seen >= start {
+                let visit = |entry: &super::walk::Entry, buffer: &mut Vec<u8>| {
+                    if !entry.kind.is_file() {
+                        return None;
+                    }
+                    if buffer.is_empty() {
+                        buffer.resize(READ_BYTES, 0);
+                    }
+                    let mut alone = Found::default();
+                    let shown = || relative(root, entry.path);
+                    search
+                        .file(entry.path, &shown, buffer, &mut alone, cancel)
+                        .ok()?;
+                    let any = alone.matches > 0 || alone.long_lines || alone.dropped.0 > 0;
+                    any.then(|| (entry.path.to_owned(), alone))
+                };
+                super::crowd::search(&mut walk, threads, &visit, |(path, alone)| {
+                    let matches = found.matches + alone.matches.max(alone.dropped.0);
+                    let bytes = found.text.len() + alone.text.len().max(alone.dropped.1);
+                    if matches >= search.limit || bytes > TOOL_RESULT_MAX_BYTES {
+                        let shown = || relative(root, &path);
+                        let _ = search.file(&path, &shown, &mut buffer, &mut found, cancel);
+                    } else {
+                        found.text += &alone.text;
+                        found.matches += alone.matches;
+                        found.long_lines |= alone.long_lines;
+                    }
+                    found.matches >= search.limit
+                        || found.bytes() > TOOL_RESULT_MAX_BYTES
+                        || cancel.is_cancelled()
+                });
+                if cancel.is_cancelled() {
+                    return Err("Operation aborted".into());
+                }
+                break;
+            }
         }
     }
+    super::crowd::told("grep", begun);
     if found.matches == 0 {
         return Ok(text_output("No matches found".into()));
     }
@@ -159,6 +201,8 @@ struct Found {
     text: String,
     matches: usize,
     long_lines: bool,
+    /// The matches and bytes of a file that turned out binary, which may have reached a limit before.
+    dropped: (usize, usize),
 }
 
 impl Found {
@@ -181,7 +225,7 @@ impl Search {
         found: &mut Found,
         cancel: &CancelSignal,
     ) -> Result<(), String> {
-        let Ok(file) = File::open(path) else {
+        let Ok(file) = super::crowd::timed(3, || File::open(path)) else {
             return Ok(());
         };
         let mut pieces = Pieces::new(file, buffer, cancel);
@@ -336,6 +380,10 @@ impl<'a> Matches<'a> {
 
     /// Takes back all matches of the file.
     fn discard(self) {
+        self.found.dropped = (
+            self.matches,
+            self.found.text.len() - self.kept + self.waiting_bytes,
+        );
         self.found.text.truncate(self.kept);
     }
 }
@@ -617,7 +665,7 @@ fn without_ending(line: &[u8]) -> &[u8] {
 
 /// A file read in pieces of whole lines.
 struct Pieces<'a> {
-    file: File,
+    file: std::mem::ManuallyDrop<File>,
     buffer: &'a mut Vec<u8>,
     cancel: &'a CancelSignal,
     /// The bytes of the file in `buffer`, and how many of them `next` returned.
@@ -651,7 +699,7 @@ enum Reading {
 impl<'a> Pieces<'a> {
     fn new(file: File, buffer: &'a mut Vec<u8>, cancel: &'a CancelSignal) -> Self {
         Pieces {
-            file,
+            file: std::mem::ManuallyDrop::new(file),
             buffer,
             cancel,
             filled: 0,
@@ -683,7 +731,9 @@ impl<'a> Pieces<'a> {
             }
             let end = self.buffer.len().min(self.filled + READ_BYTES);
             // A read error ends the file without the line it is in.
-            let Ok(read) = self.file.read(&mut self.buffer[self.filled..end]) else {
+            let from = self.filled;
+            let read = super::crowd::timed(4, || self.file.read(&mut self.buffer[from..end]));
+            let Ok(read) = read else {
                 self.state = Reading::End;
                 break;
             };
@@ -746,6 +796,14 @@ impl<'a> Pieces<'a> {
             self.checked = self.checked.saturating_sub(self.returned);
             self.returned = 0;
         }
+    }
+}
+
+impl Drop for Pieces<'_> {
+    fn drop(&mut self) {
+        super::crowd::timed(5, || unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.file)
+        });
     }
 }
 

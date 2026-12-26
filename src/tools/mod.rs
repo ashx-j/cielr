@@ -20,6 +20,7 @@
 
 pub mod background;
 mod bash;
+mod crowd;
 mod edit;
 mod find;
 mod grep;

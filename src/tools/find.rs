@@ -49,27 +49,44 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     };
     let glob = Pattern::new(&pattern)?;
 
+    let (threads, start) = super::crowd::plan();
+    let begun = std::time::Instant::now();
+    let mut seen = 0;
+    let matching = |entry: &super::walk::Entry, _: &mut Vec<u8>| {
+        let matched = match whole_path {
+            true => entry.path.as_os_str(),
+            false => &entry.name,
+        };
+        glob.is_match(matched).then(|| {
+            let mut path = relative(root, entry.path);
+            if entry.kind.is_dir() {
+                path.push('/');
+            }
+            path
+        })
+    };
     let mut found = Vec::new();
     let mut walk = Walk::all(root, private, Override::empty());
     while let Some(entry) = walk.next_entry() {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        let matched = match whole_path {
-            true => entry.path.as_os_str(),
-            false => &entry.name,
-        };
-        if glob.is_match(matched) {
-            let mut path = relative(root, entry.path);
-            if entry.kind.is_dir() {
-                path.push('/');
-            }
+        if let Some(path) = matching(&entry, &mut Vec::new()) {
             found.push(path);
             if found.len() >= limit {
                 break;
             }
         }
+        seen += 1;
+        if threads > 1 && seen >= start {
+            super::crowd::search(&mut walk, threads, &matching, |path| {
+                found.push(path);
+                found.len() >= limit || cancel.is_cancelled()
+            });
+            break;
+        }
     }
+    super::crowd::told("find", begun);
     if found.is_empty() {
         return Ok(text_output("No files found matching pattern".into()));
     }
