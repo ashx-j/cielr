@@ -116,7 +116,7 @@ fn write_call(id: &str) -> Record {
 
 /// A new locked session with `records` written and synced.
 fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) {
-    let mut history = History::create(home, header(id), interrupted).unwrap();
+    let mut history = History::create(home, header(id), interrupted, true).unwrap();
     let mut writer = history.lock().unwrap();
     for record in records {
         writer.append(&mut history, record).unwrap();
@@ -391,7 +391,7 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
     within(LIMIT, || {
         let home = TempHome::new();
         drop(session(&home, "s1", vec![user("one")]));
-        let new = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let new = History::<LogItem>::create(&home, header("s2"), interrupted, true).unwrap();
         let loaded = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
         let (sessions, moved) = (home.join("sessions"), home.join("moved"));
         fs::rename(&sessions, &moved).unwrap();
@@ -864,6 +864,23 @@ fn a_failed_sync_refuses_appends_also_after_the_log_was_read_again() {
 }
 
 #[test]
+fn a_log_that_ends_with_its_process_is_not_synced() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        for synced in [true, false] {
+            let id = format!("synced-{synced}");
+            let mut history = <History>::create(&home, header(&id), interrupted, synced).unwrap();
+            let mut writer = history.lock().unwrap();
+            writer.append(&mut history, user("one")).unwrap();
+            writer.write_blob(b"image", "png").unwrap();
+            writer.fail_next_sync();
+            assert_eq!(writer.sync().is_err(), synced);
+            assert_eq!(summary(&load(&home, &id).unwrap()), ["one"]);
+        }
+    });
+}
+
+#[test]
 fn what_something_else_adds_to_an_open_log_is_cut_off() {
     within(LIMIT, || {
         let long = format!("{}\n", "junk ".repeat(2000));
@@ -946,7 +963,7 @@ fn a_log_of_another_format_version_fails_session_missing() {
         let home = TempHome::new();
         let mut newer = header("s1");
         newer.version = LOG_VERSION + 1;
-        drop(<History>::create(&home, newer, interrupted).unwrap());
+        drop(<History>::create(&home, newer, interrupted, true).unwrap());
 
         let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a log of another version loaded");
@@ -1002,7 +1019,8 @@ fn memory_holds_the_bytes_the_log_does() {
         assert_eq!(loaded.prefix().unwrap().get(), "{\"a\":  1}");
 
         // A native thread's first request reads it right after the append.
-        let mut native = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let mut native =
+            History::<LogItem>::create(&home, header("s2"), interrupted, true).unwrap();
         let mut writer = native.lock().unwrap();
         writer.append(&mut native, Record::Prefix(item)).unwrap();
         assert_eq!(native.read_prefix().unwrap().unwrap().get(), "{\"a\":  1}");
