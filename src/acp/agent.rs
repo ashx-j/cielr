@@ -244,7 +244,7 @@ pub struct Usage {
     pub thought_tokens: u64,
 }
 
-/// `data` of a `-32000` error, inside `RpcError::Failed`, and `error` of a `TurnMark`.
+/// `data` of `RpcError::Failed` and `RpcError::Coded`, and `error` of a `TurnMark`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +263,12 @@ pub struct ErrorData {
     /// ISO 8601. Only when the provider gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
+    /// `reset_at` under ACP's name. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    /// The session of the request, when it is not there or not open. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// The error classes of "ACP: errors". Model clients fail with them too (`model::ModelError`).

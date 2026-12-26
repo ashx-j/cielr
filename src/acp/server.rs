@@ -20,8 +20,8 @@ use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
 use super::agent::{
-    AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
-    NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
+    AgentCapabilities, ConfigOptionsResponse, ErrorClass, Implementation, InitializeResponse,
+    McpCapabilities, NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
 };
 use super::client::{
     ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer, McpServer,
@@ -279,10 +279,7 @@ impl<E: Engine + 'static> Agent<E> {
                 "No session {} is open in this cielR process.",
                 id.0
             ));
-            self.peer.fail(
-                Some(request.clone()),
-                RpcError::Failed(error_data(&failure)),
-            );
+            (self.peer).fail_session(request.clone(), &id.0, &failure);
         }
         session
     }
@@ -338,8 +335,9 @@ impl<E: Engine + 'static> Agent<E> {
             registration,
             settings: fallback_settings(&models),
         };
+        let source = &fork.session_id.0;
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
-        match self.engine.fork(&fork.session_id.0, turn, thread).await {
+        match self.engine.fork(source, turn, thread).await {
             Ok(thread) => {
                 if let Some(id) = replaced {
                     self.drop_unprompted(id).await;
@@ -348,9 +346,15 @@ impl<E: Engine + 'static> Agent<E> {
                 let session = self.open(thread, models, catalog);
                 self.answer_new(request, &session);
             }
-            Err(failure) => self
-                .peer
-                .fail(Some(request), RpcError::Failed(error_data(&failure))),
+            Err(failure) => self.fail_source(request, source, &failure),
+        }
+    }
+
+    /// Fails a resume or a fork of the thread `source`.
+    fn fail_source(&self, request: RequestId, source: &str, failure: &Failure) {
+        match failure.class {
+            ErrorClass::SessionMissing => self.peer.fail_session(request, source, failure),
+            _ => (self.peer).fail(Some(request), RpcError::Failed(error_data(failure))),
         }
     }
 
@@ -416,9 +420,7 @@ impl<E: Engine + 'static> Agent<E> {
                     .answer(request, ConfigOptionsResponse { config_options });
                 session.send_commands();
             }
-            Err(failure) => self
-                .peer
-                .fail(Some(request), RpcError::Failed(error_data(&failure))),
+            Err(failure) => self.fail_source(request, &id.0, &failure),
         }
     }
 

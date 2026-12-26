@@ -14,7 +14,9 @@ use super::json;
 use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
+use super::session::error_data;
 use super::stdio::Out;
+use crate::engine::Failure;
 use crate::session::record::arrived;
 
 pub struct Peer {
@@ -55,11 +57,25 @@ impl Peer {
     /// Answers request `id` with an error. `id` is `None` only for a line cielR could not read
     /// an id from.
     pub fn fail(&self, id: Option<RequestId>, error: RpcError) {
+        let error = match error {
+            RpcError::Failed(mut data) if !self.client.get().ciel => {
+                data.resets_at.clone_from(&data.reset_at);
+                RpcError::Coded(data)
+            }
+            error => error,
+        };
         self.line(&ErrorResponse {
             jsonrpc: Version::V2,
             id,
             error,
         });
+    }
+
+    /// Answers request `id` with the failure of a session that is not there or not open.
+    pub fn fail_session(&self, id: RequestId, session: &str, failure: &Failure) {
+        let mut data = error_data(failure);
+        data.session_id = (!self.client.get().ciel).then(|| session.to_owned());
+        self.fail(Some(id), RpcError::Failed(data));
     }
 
     pub fn notify(&self, call: AgentNotification<'_>) {

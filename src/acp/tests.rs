@@ -133,6 +133,7 @@ fn replay_close_and_resume() {
 #[test]
 fn replay_resume_missing() {
     replay("resume-missing");
+    replay("plain/resume-missing");
 }
 
 #[test]
@@ -153,6 +154,7 @@ fn replay_fork_failed() {
 #[test]
 fn replay_prompt_error() {
     replay("prompt-error");
+    replay("plain/prompt-error");
 }
 
 #[test]
@@ -333,12 +335,14 @@ fn a_skill_and_a_user_command_named_in_a_prompt_reach_the_model_expanded() {
 
 #[test]
 fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
+    // To Ciel every failure has code -32000.
     let failed = |id: u32, class: &str, retryable: bool| {
         format!(
             r#"{{"from":"client","message":{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"<session:main>","prompt":[{{"type":"text","text":"Go."}}]}}}}}}
 {{"from":"agent","message":{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"<text:{class}>","data":{{"class":"{class}","message":"<text:{class}>","retryable":{retryable},"kept":false}}}}}}}}"#
         )
     };
+    let coded = |code: i32, name: &str| format!(r#""code":{code},"message":"<text:{name}>""#);
     let lines = script(&[
         INITIALIZE,
         NEW_SESSION,
@@ -357,6 +361,43 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:gone>","cwd":"<any>","mcpServers":[]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR has no readable thread with this id<any>","data":{"class":"session_missing","message":"cielR has no readable thread with this id<any>","retryable":false}}}}"#,
     ]);
+    // The same failures as another client gets them.
+    let mut plain = lines.clone();
+    let session_id = r#""retryable":false,"sessionId":"<session:"#;
+    for (ciels, others) in [
+        (INITIALIZE.to_owned(), PLAIN_INITIALIZE.to_owned()),
+        (coded(-32000, "limit"), coded(-32003, "limit")),
+        (
+            r#""resetAt":"2030-01-01T00:00:00Z""#.into(),
+            r#""resetAt":"2030-01-01T00:00:00Z","resetsAt":"2030-01-01T00:00:00Z""#.into(),
+        ),
+        (coded(-32000, "rate_limit"), coded(-32004, "rate_limit")),
+        (coded(-32000, "overloaded"), coded(-32004, "overloaded")),
+        (
+            coded(-32000, "context_overflow"),
+            coded(-32603, "context_overflow"),
+        ),
+        (coded(-32000, "internal"), coded(-32603, "internal")),
+        (
+            r#""code":-32000,"message":"<any>""#.into(),
+            r#""code":-32002,"message":"<any>""#.into(),
+        ),
+        (
+            r#""message":"<any>","retryable":false"#.into(),
+            format!(r#""message":"<any>",{session_id}other>""#),
+        ),
+        (
+            r#""code":-32000,"message":"cielR has"#.into(),
+            r#""code":-32002,"message":"cielR has"#.into(),
+        ),
+        (
+            r#"id<any>","retryable":false"#.into(),
+            format!(r#"id<any>",{session_id}gone>""#),
+        ),
+    ] {
+        assert_eq!(plain.matches(&ciels).count(), 1, "{ciels}");
+        plain = plain.replace(&ciels, &others);
+    }
     let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
     let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
     let busy = || refused(503, json!({"detail": "busy"}));
@@ -369,7 +410,8 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
             refused(400, json!({"error": {"message": "Bad field."}})),
         ],
     });
-    replay_inline(&lines, sidecar);
+    replay_inline(&lines, sidecar.clone());
+    replay_inline(&plain, sidecar);
 }
 
 #[test]

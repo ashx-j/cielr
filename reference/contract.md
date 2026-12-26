@@ -176,6 +176,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 
 - The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
+- Every failed request has the code `-32000` ("ACP: errors").
 
 ## ACP: config options
 
@@ -457,7 +458,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The exceptions are a value an option does not offer and a `_cielr/background_stop` for a command that does not run, which are `-32602`.
+A failed request of Ciel carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The exceptions are a value an option does not offer and a `_cielr/background_stop` for a command that does not run, which are `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
@@ -469,6 +470,18 @@ A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
 | `claude_unavailable` | Claude Code is missing, too old, or exited and could not be restarted. | `session/prompt` |
 | `internal` | Anything else. | any |
+
+**Other clients.** ACP defines `-32000` as "Authentication required", and clients such as Zed then ask the user to sign in. So every client but Ciel gets the code that ACP has for the failure, with the same `data`:
+
+| Failure | Code | More `data` |
+|---|---|---|
+| `auth` | `-32000` | |
+| `session_missing`, and a request for a session that is not open | `-32002` | `sessionId`, the one of the request |
+| `usage_limit` | `-32003` | `resetsAt`, the same as `resetAt` |
+| `rate_limit`, `overloaded` | `-32004` | |
+| `session_busy`, `context_overflow`, `claude_unavailable`, `internal` | `-32603` | |
+
+`-32003` and `-32004` are in ACP's unstable schema (1.39.1).
 
 A failed prompt keeps the thread. The next prompt is a normal turn.
 

@@ -605,7 +605,10 @@ impl<T: Thread + 'static> Session<T> {
     /// Sends the marker of `view`'s turn when none was sent and the turn was seen or is a wake
     /// that failed.
     fn end(&self, view: &View, result: Result<Stop, &Failure>) {
-        let error = result.err().filter(|_| view.wake).map(error_data);
+        let error = result
+            .err()
+            .filter(|_| view.wake)
+            .map(|failure| *error_data(failure));
         if (view.named.get() || error.is_some()) && !view.ended.get() {
             let marker = SessionUpdate::UsageUpdate {
                 used: self.thread.used(),
@@ -917,15 +920,17 @@ fn first_names<T: AsRef<str>>(names: &[T]) -> String {
 }
 
 /// The error data of a failure, without the prompt's `kept` and `turnId`.
-pub fn error_data(failure: &Failure) -> ErrorData {
-    ErrorData {
+pub fn error_data(failure: &Failure) -> Box<ErrorData> {
+    Box::new(ErrorData {
         class: failure.class,
         message: failure.message.clone(),
         retryable: failure.retryable,
         kept: None,
         turn_id: None,
         reset_at: failure.reset_at.clone(),
-    }
+        resets_at: None,
+        session_id: None,
+    })
 }
 
 /// The `Sink` of one turn.
