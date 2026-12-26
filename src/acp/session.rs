@@ -1302,7 +1302,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
     }
 
     fn shows_questions(&self) -> bool {
-        self.session.peer.client.get().forms
+        let client = self.session.peer.client.get();
+        // Without forms Ciel's user leaves the questions unanswered.
+        client.forms || client.ciel
     }
 
     fn shows_output(&self) -> bool {

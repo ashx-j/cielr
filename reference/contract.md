@@ -207,6 +207,8 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
 - `promptCapabilities.embeddedContext` is `false`, because Ciel puts what the user attached into its text.
 - These fields are left out: the `name` of a tool call, the `line` of a location, which is where a `read` starts, the `description` of a mode, and the route in `agentInfo.title`.
+- An `ask_user` without `elicitation.form` counts as not answered ("ACP: questions").
+- An error without an id is answered with `-32600` ("ACP: errors").
 - A `usage_update` may have the size 0. Another client gets none before cielR knows the model's window.
 - No `usage_update` comes when a thread is opened. Another client gets one ("ACP: sessions"). After a turn that a crash ended, a first turn that was interrupted, or a crash right after a compaction, its `used` is in part cielR's estimate and not the provider's count.
 - `session/list`, `session/delete` and `session/load` do not exist, because Ciel keeps its own list and history of threads.
@@ -509,7 +511,7 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 - Only what the form offered is an answer. A field with a value that is no choice, or with several values where the question takes one, leaves its question unanswered, and cielR ignores a field the form did not have.
 - Text from a field for typed text is never taken for a choice, also when it is the value of one. In a form with `cognition.ai/allowOther` cielR cannot tell the two apart. The Auto reviewer and a compaction get this distinction, or both readings where it is unknown. The model gets the text of the answer and not which of the two it was.
 
-The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, ` and `(no answer)` for a blank one. A declined or cancelled form reaches the model as "the user did not answer". On a client without `elicitation.form` the call fails, and its result tells the model to ask in its answer instead.
+The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, ` and `(no answer)` for a blank one. A declined or cancelled form reaches the model as "the user did not answer", and so does a question to Ciel without `elicitation.form`. On another client without it the call fails, and its result tells the model to ask in its answer instead.
 
 **Who answered.** In a delegated thread another agent may answer a form, and the Auto reviewer must not take its words for the user's. The client says who gave the answers in `_meta` on the result of `elicitation/create`, next to `action` and `content`:
 
@@ -606,7 +608,7 @@ These failures are about the request itself. They have a code of JSON-RPC and no
 | Code | When |
 |---|---|
 | `-32700` | The line is not JSON. |
-| `-32600` | The line has no method and no id. |
+| `-32600` | The line has no method and no id. Such a line with an `error`, which some clients send for a notification they do not know, gets no answer unless it is Ciel's. |
 | `-32601` | cielR does not have the method. |
 | `-32602` | cielR cannot read the params, the session has no such option, the option does not offer the value, or `_cielr/background_stop` names a command that does not run. |
 

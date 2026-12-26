@@ -5117,27 +5117,31 @@ fn a_field_cielr_cannot_read_leaves_only_its_question_unanswered() {
 
 #[test]
 fn a_client_without_forms_gets_no_form_and_the_model_is_told_to_ask_in_its_answer() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
-        let server = FakeServer::start(ask_user_replies(questions)).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        acp.forms = false;
-        let session = acp.new_session(&scratch).await;
-        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
-            .await;
-        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line["method"] == "elicitation/create"),
-            "{lines:?}"
-        );
-        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
-        acp.end().await;
-        let output = ask_user_output(&server, 1);
-        assert!(output.contains("Ask in your answer instead"), "{output}");
-    });
+    for (client, status, told) in [
+        ("zed", "failed", "Ask in your answer instead"),
+        ("t3-code", "completed", "The user did not answer."),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
+            let server = FakeServer::start(ask_user_replies(questions)).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            (acp.client, acp.forms) = (client, false);
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "Ask me.")]).await;
+            let lines = acp.lines_until(|line| line["id"] == 2).await;
+            let asks = |line: &Value| line["method"] == "elicitation/create";
+            assert!(!lines.iter().any(asks), "{lines:?}");
+            let ended = (lines.iter().rev())
+                .find(|line| kind(line) == "tool_call_update")
+                .expect("the call ended");
+            assert_eq!(ended["params"]["update"]["status"], status, "{ended}");
+            assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
+            acp.end().await;
+            let output = ask_user_output(&server, 1);
+            assert!(output.contains(told), "{output}");
+        });
+    }
 }
 
 #[test]
