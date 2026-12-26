@@ -488,6 +488,43 @@ fn a_found_tool_needs_no_new_search_after_a_resume_and_is_found_again_without_th
 }
 
 #[test]
+fn a_call_whose_server_is_gone_after_a_resume_fails_before_anyone_is_asked() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let notes = FakeMcp::start(|seen| standard(seen, "s1", NOTES)).await;
+        let server = FakeServer::start(vec![
+            search("toolu_1", "notes__add"),
+            say("Found."),
+            call(&[("toolu_2", "notes__add", json!({"text": "teal"}))]),
+            say("It is gone."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[entry("notes", &notes)]).await;
+        cielr.turn(1, &session, "Find it.").await;
+        cielr.end().await;
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        open(&mut cielr, &scratch, Some(&session), &[]).await;
+        cielr
+            .acp
+            .send(&[prompt_request(2, &session, "Note it.")])
+            .await;
+        let ends = |line: &Value| asks_permission(line) || answers(2)(line);
+        let lines = cielr.acp.lines_until(ends).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+        assert_eq!(statuses(&lines, "toolu_2"), ["pending", "failed"]);
+        let last = requests(&server).pop().unwrap();
+        let result = result(&last, "toolu_2")["content"].to_string();
+        assert!(
+            result.contains("No MCP server with the tool add is connected."),
+            "{result}"
+        );
+        cielr.end().await;
+    });
+}
+
+#[test]
 fn a_tool_that_a_call_made_its_server_list_can_be_called_in_the_same_turn() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
