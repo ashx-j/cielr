@@ -14,10 +14,11 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::gitignore::Gitignore;
 use ignore::overrides::Override;
 
 use super::Private;
+use super::ignore_file::{ignore_file, user_excludes};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -198,7 +199,7 @@ impl Walk {
         }
         let mut found = ignore.or(git_ignore).or(exclude);
         if found.is_none() && self.in_repository() {
-            let excludes = self.user_excludes.get_or_init(|| Gitignore::global().0);
+            let excludes = self.user_excludes.get_or_init(user_excludes);
             found = excludes.matched(path, is_dir).map(|_| ());
         }
         found.is_ignore()
@@ -271,13 +272,6 @@ fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
         .any(|name| has(name) && folder.join(name).exists())
 }
 
-/// The rules in `file` for what `folder` holds. A file or line that cannot be read adds none.
-fn ignore_file(folder: &Path, file: &Path) -> Gitignore {
-    let mut rules = GitignoreBuilder::new(folder);
-    rules.add(file);
-    rules.build().unwrap_or_else(|_| Gitignore::empty())
-}
-
 /// The folder that all worktrees of the repository with `git`, its `.git`, share. In a worktree
 /// `.git` is a file that names the worktree's own folder, and that one names the shared one.
 fn shared_git_folder(git: &Path) -> Option<PathBuf> {
@@ -301,24 +295,7 @@ mod tests {
     use ignore::overrides::OverrideBuilder;
 
     use super::*;
-    use crate::tools::test_support::{Scratch, write_file};
-
-    /// Numbers that are the same in every run.
-    struct Numbers(u64);
-
-    impl Numbers {
-        fn below(&mut self, end: usize) -> usize {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            (self.0 >> 33) as usize % end
-        }
-
-        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-            from[self.below(from.len())]
-        }
-    }
+    use crate::tools::test_support::{Numbers, Scratch, write_file};
 
     /// Fills `folder` with folders and files that ignore some of each other, and some repositories.
     fn fill(folder: &Path, depth: usize, numbers: &mut Numbers) {
