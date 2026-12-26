@@ -485,7 +485,7 @@ impl Answer {
     fn hear(&mut self, event: &Event<'_>) {
         match event {
             Event::Text(delta) => self.text.push_str(delta),
-            Event::TextLost { bytes } => {
+            Event::TextLost { bytes } | Event::AnswerLost { bytes } => {
                 let left = self.text.len().saturating_sub(*bytes);
                 self.text.truncate(left);
             }
@@ -586,6 +586,7 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         Event::Kept { .. }
         | Event::Text(_)
         | Event::TextLost { .. }
+        | Event::AnswerLost { .. }
         | Event::Thinking(_)
         | Event::Todos(_)
         | Event::PlanProposed { .. }

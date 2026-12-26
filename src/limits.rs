@@ -310,12 +310,13 @@ pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 /// this. It keeps the first of them from waiting for the last.
 pub const MODEL_PIECE_BYTES: usize = 256;
 
-/// Retries of one model request, all before its first output event. Past them it fails.
+/// Retries of one model request, all before its first output. Past them it fails. Also how often in
+/// a row a turn on the plan route asks again for an answer that broke off.
 pub const MODEL_RETRIES: u32 = 3;
 
-/// Retries of one model request on a key route after the provider had all of it and may have
-/// worked on it, such as after a stream that broke. They count towards `MODEL_RETRIES`. Also how often
-/// in a row an answer is asked for again whose call does not fit its strict tool.
+/// How often in a row a key route asks again for an answer that the provider may have worked on,
+/// such as after a stream that broke off. Those before any output count towards `MODEL_RETRIES` too.
+/// Also how often in a row an answer is asked for again whose call does not fit its strict tool.
 pub const MODEL_PAID_RESENDS: u32 = 1;
 
 /// The output of one answer on route `anthropic`, thinking included, which each request has to
