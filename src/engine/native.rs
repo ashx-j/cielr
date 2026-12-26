@@ -1007,6 +1007,17 @@ impl<C: Credentials> NativeThread<C> {
         order.try_lock_owned().expect("nothing uses the log")
     }
 
+    /// Lets go of `held` for the work on the log that waits already, and holds the log again before
+    /// any later work.
+    #[cfg(all(test, unix))]
+    pub(super) async fn hold_log_again(
+        &self,
+        held: tokio::sync::OwnedMutexGuard<()>,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let again = self.log_order.clone().lock_owned();
+        tokio::join!(biased; again, async { drop(held) }).0
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn has_session_lock(&self) -> bool {
         lock(&self.log).writer.is_some()
