@@ -4,6 +4,9 @@ mod toolbox;
 mod user;
 
 use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -523,6 +526,80 @@ fn a_call_whose_connection_drops_is_outcome_unknown_and_not_sent_again() {
             .count();
         assert_eq!(calls, 2, "each call was sent once");
     });
+}
+
+/// The server resets the connection it kept, and cielR has not heard of it when it sends the call.
+#[test]
+fn a_call_on_a_connection_the_server_closed_goes_out_on_a_new_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (reset, resets) = mpsc::channel();
+    let (done, dropped) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let answer_calls = |calls: usize| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut answered = 0;
+            while answered < calls {
+                let message = read_message(&mut stream);
+                let result = match message["method"].as_str().unwrap() {
+                    "initialize" => format!(r#"{{"protocolVersion":"{SERVER_VERSION}"}}"#),
+                    "tools/call" => {
+                        answered += 1;
+                        r#"{"content":[{"type":"text","text":"ran"}]}"#.to_owned()
+                    }
+                    _ => {
+                        let accepted = b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n";
+                        stream.write_all(accepted).unwrap();
+                        continue;
+                    }
+                };
+                let id = &message["id"];
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                stream.write_all((head + &body).as_bytes()).unwrap();
+            }
+            stream
+        };
+        let kept = answer_calls(1);
+        resets.recv().unwrap();
+        let options = socket2::SockRef::from(&kept);
+        options.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(kept);
+        done.send(()).unwrap();
+        answer_calls(1);
+    });
+    run(LIMIT, async {
+        let client = Client::http(&HttpClients::default(), "ciel", &url, [], TIMING).unwrap();
+        for call in 0..2 {
+            if call == 1 {
+                reset.send(()).unwrap();
+                // Blocks the runtime, so that it cannot see the reset.
+                dropped.recv().unwrap();
+            }
+            let sent = Cell::default();
+            let answer = client.call_tool("run", &args("{}"), &sent).await.unwrap();
+            assert_eq!(text(&answer.content), "ran");
+            assert!(sent.get());
+        }
+    });
+    server.join().unwrap();
+}
+
+/// Reads one request, and gives the JSON-RPC message in it.
+fn read_message(stream: &mut impl Read) -> serde_json::Value {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "));
+    let mut body = vec![0; length.unwrap().parse().unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 #[test]

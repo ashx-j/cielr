@@ -884,7 +884,8 @@ impl Http {
     }
 
     /// One POST of `body`, and its answer when the message has an `id`. `asked` turns true
-    /// once a connection is there, right before the request goes out on it.
+    /// once a connection is there, right before the request goes out on it, and false again when
+    /// that connection had ended.
     async fn round_trip(
         &self,
         body: &Bytes,
@@ -909,7 +910,10 @@ impl Http {
                     "could not take the request: {why}"
                 )));
             }
-            Ok(Err(error)) if !sent() => return Err(Failure::NotSent(error.cause())),
+            Ok(Err(error @ http::Error::Connect(..))) => {
+                asked.store(false, Ordering::Relaxed);
+                return Err(Failure::NotSent(error.cause()));
+            }
             Ok(Err(error)) => {
                 return Err(Failure::Unknown(format!(
                     "the connection failed: {}",

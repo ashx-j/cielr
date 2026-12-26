@@ -1283,6 +1283,50 @@ fn tls_ends_in_order_on_both_sides() {
     server.join().unwrap();
 }
 
+/// The server may close a kept connection between the look at it and the request.
+#[test]
+fn a_kept_connection_that_ends_before_the_request_counts_as_none() {
+    fn answer_once(mut stream: impl Read + Write) {
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+    }
+    for over_tls in [false, true] {
+        let (close, closes) = std::sync::mpsc::channel();
+        let (port, server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            let socket = stream.try_clone().unwrap();
+            if over_tls {
+                let mut stream = secured(stream);
+                answer_once(&mut stream);
+                closes.recv().unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            } else {
+                answer_once(&mut stream);
+                closes.recv().unwrap();
+            }
+            socket.shutdown(Shutdown::Write).unwrap();
+            let sent = (&socket).read(&mut [0; 9000]).unwrap_or(0);
+            assert!(sent < 100, "the request went out");
+        });
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let scheme = if over_tls { "https" } else { "http" };
+        let url = url(format!("{scheme}://localhost:{port}/"));
+        run(LIMIT, async {
+            let request = || Request::new("GET", url.clone());
+            let mut answer = client.send(request(), b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+            let connected = client.connect(request()).await.unwrap();
+            close.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let failed = connected.send(b"").await.map(drop).unwrap_err();
+            assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
+        });
+        server.join().unwrap();
+    }
+}
+
 fn through(scheme: Scheme, port: u16) -> Client {
     let proxy = Proxy {
         scheme,

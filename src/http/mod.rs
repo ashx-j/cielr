@@ -175,8 +175,9 @@ impl Client {
             return Err(Error::Unusable(why, Some(url.to_string())));
         }
         let origin = Origin::of(url);
-        let connection = match self.idle(&origin) {
-            Some(connection) => connection,
+        let kept = |connection: Connection| (Some(connection.link.sent()), connection);
+        let (kept_at, connection) = match self.idle(&origin) {
+            Some(connection) => kept(connection),
             None => {
                 let mut freed = self.0.wait_for(&origin);
                 let (client, to, at) = (self.clone(), url.clone(), origin.clone());
@@ -186,7 +187,7 @@ impl Client {
                     biased;
                     Ok(connection) = &mut freed => {
                         self.keep_once_open(origin.clone(), opened);
-                        connection
+                        kept(connection)
                     }
                     opened = &mut opened => {
                         opened.map_err(|cause| Error::Connect(url.to_string(), cause))?
@@ -196,6 +197,7 @@ impl Client {
         };
         Ok(Connected {
             connection,
+            kept_at,
             home: Home {
                 client: self.clone(),
                 origin,
@@ -455,6 +457,8 @@ fn user_agent() -> String {
 pub struct Connected {
     request: Request,
     connection: Connection,
+    /// How many bytes had left on a connection from before the request, `None` on a new one.
+    kept_at: Option<u64>,
     home: Home,
 }
 
@@ -526,8 +530,14 @@ impl Connected {
             .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
     }
 
+    /// The server may close a kept connection right before the request goes out. When no byte of it
+    /// left, that is as good as no connection.
     fn failed(&self, cause: io::Error) -> Error {
-        Error::Send(self.request.url.to_string(), cause)
+        let url = self.request.url.to_string();
+        match self.kept_at == Some(self.connection.link.sent()) {
+            true => Error::Connect(url, cause),
+            false => Error::Send(url, cause),
+        }
     }
 }
 
@@ -537,7 +547,7 @@ pub enum Error {
     /// The address or a header cannot be used, so trying again is no use. The first string is why,
     /// and only a host that no request can name brings its address.
     Unusable(String, Option<String>),
-    /// No connection, so the server got nothing.
+    /// No connection, or a kept one that ended before the request, so the server got nothing.
     Connect(String, io::Error),
     /// The connection broke, or no HTTP came back, before the answer's body.
     Send(String, io::Error),
