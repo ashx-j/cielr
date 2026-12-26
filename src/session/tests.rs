@@ -356,6 +356,35 @@ fn an_item_changed_in_the_log_is_never_read() {
     });
 }
 
+/// Else the history would keep hashes that no review and no compaction can read.
+#[test]
+fn a_log_with_broken_line_hashes_does_not_load_and_ends_an_open_thread() {
+    // The quote before the hashes, which leaves no JSON, or the first character of their base64.
+    for (at, broken) in [(0, b'x'), (1, b'*')] {
+        within(LIMIT, move || {
+            let home = TempHome::new();
+            let changed = Record::Changed(Changed {
+                path: "/a".into(),
+                state: ChangeState::Unseen {
+                    before: Some(Lines::of("a\n").to_json()),
+                },
+            });
+            drop(session(&home, "s1", vec![user("one"), changed]));
+            let load = || History::<LogItem>::load(&home, "s1", interrupted);
+            let mut history = load().unwrap();
+            let writer = history.lock().unwrap();
+            let log = Paths::new(&home, "s1").unwrap().log();
+            let mut bytes = fs::read(&log).unwrap();
+            let key = br#""before":"#;
+            let hashes = bytes.windows(key.len()).position(|part| part == key);
+            bytes[hashes.unwrap() + key.len() + at] = broken;
+            fs::write(&log, bytes).unwrap();
+            assert!(history.read_again(writer).is_err());
+            assert!(load().is_err());
+        });
+    }
+}
+
 /// Windows renames no folder with an open file in it.
 #[test]
 fn a_thread_without_a_prompt_holds_no_file_open() {

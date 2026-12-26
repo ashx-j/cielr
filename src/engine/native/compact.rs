@@ -93,6 +93,8 @@ struct Rest {
     tail: Vec<Record>,
     /// `acted_before`.
     acted: Vec<Record>,
+    /// The files the agent changed before the cut.
+    changed: Vec<Record>,
     /// How many entries the history had then.
     read: usize,
     ends: Option<Ends>,
@@ -118,9 +120,14 @@ impl Rest {
         let tail = (entries.iter().enumerate().skip(cut))
             .filter_map(|(index, entry)| kept(&mut items, entry, index >= last_round).transpose())
             .collect::<io::Result<Vec<Record>>>()?;
+        let changed = (files::latest(&entries[..cut]).into_iter())
+            .map(|changed| changed.clone().try_map(|lines| history.read(&lines)))
+            .map(|changed| changed.map(Record::Changed))
+            .collect::<io::Result<Vec<Record>>>()?;
         Ok(Rest {
             tail,
             acted: acted_before(history, cut)?,
+            changed,
             read: entries.len(),
             ends: ends(entries, cut, entries.len()),
         })
@@ -395,6 +402,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let Rest {
                     mut tail,
                     acted,
+                    changed,
                     read,
                     ends: planned,
                 } = rest;
@@ -442,8 +450,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     start.push(Record::ImagesLeftOut(names));
                 }
                 start.extend(acted);
-                let changed = files::latest(&entries[..cut]).into_iter().cloned();
-                start.extend(changed.map(Record::Changed));
+                start.extend(changed);
                 start.extend(tail);
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)

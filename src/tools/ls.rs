@@ -28,12 +28,12 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     if !metadata.is_dir() {
         return Err(format!("Not a directory: {}", dir.display()));
     }
-    std::fs::read_dir(dir).map_err(|e| format!("Cannot read directory: {e}"))?;
+    let walk = Walk::folder(dir, private).map_err(|e| format!("Cannot read directory: {e}"))?;
     let limit = count(args.limit.as_ref())
         .unwrap_or(LS_DEFAULT_ENTRIES)
         .max(1);
 
-    let mut entries: Vec<_> = Walk::folder(dir, private)
+    let mut entries: Vec<_> = walk
         .map(|entry| {
             let name = entry.name.to_string_lossy().into_owned();
             (name, entry.path)

@@ -7,10 +7,10 @@
 //! git's rules only inside a repository, where alone they apply. It leaves out those of a worktree
 //! whose `commondir` starts with an empty line.
 
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;
-use std::fs::{self, File, FileType};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, FileType, ReadDir};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
@@ -93,19 +93,20 @@ impl Walk {
         }
     }
 
-    /// Only the entries of `root` itself.
-    pub fn folder(root: &Path, private: Private) -> Walk {
-        Walk {
+    /// Only the entries of `root` itself. Fails when it cannot be read.
+    pub fn folder(root: &Path, private: Private) -> io::Result<Walk> {
+        let listing = fs::read_dir(root)?;
+        let mut walk = Walk {
             skip_git: false,
             max_depth: 1,
+            enter: None,
             ..Walk::all(root, private, Override::empty())
-        }
+        };
+        walk.open(root.to_owned(), listing);
+        Ok(walk)
     }
 
-    fn enter(&mut self, path: PathBuf) {
-        let Ok(listing) = fs::read_dir(&path) else {
-            return;
-        };
+    fn open(&mut self, path: PathBuf, listing: ReadDir) {
         let mut entries: Vec<(OsString, FileType)> = listing
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -172,35 +173,33 @@ impl Walk {
         if !chosen.is_none() {
             return chosen.is_ignore();
         }
-        let real_path = match self.rules.first() {
-            Some(rules) if rules.depth == 0 => {
-                let inside = path.strip_prefix(&self.root).unwrap_or(path);
-                self.real_root.join(inside)
-            }
-            _ => PathBuf::new(),
+        let real_path = LazyCell::new(|| {
+            let inside = path.strip_prefix(&self.root).unwrap_or(path);
+            self.real_root.join(inside)
+        });
+        let matched = |rules: &Rules, file: &Gitignore| match (file.is_empty(), rules.depth) {
+            (true, _) => Match::None,
+            (false, 0) => file.matched(&*real_path, is_dir).map(|_| ()),
+            (false, _) => file.matched(path, is_dir).map(|_| ()),
         };
         let (mut ignore, mut git_ignore, mut exclude) = (Match::None, Match::None, Match::None);
         let mut left_repository = false;
         for rules in self.rules.iter().rev() {
-            let path = match rules.depth {
-                0 => &real_path,
-                _ => path,
-            };
             if ignore.is_none() {
-                ignore = rules.ignore.matched(path, is_dir);
+                ignore = matched(rules, &rules.ignore);
             }
             if git_ignore.is_none() && !left_repository {
-                git_ignore = rules.git_ignore.matched(path, is_dir);
+                git_ignore = matched(rules, &rules.git_ignore);
             }
             if exclude.is_none() && !left_repository {
-                exclude = rules.git_exclude.matched(path, is_dir);
+                exclude = matched(rules, &rules.git_exclude);
             }
             left_repository |= rules.is_repository;
         }
         let mut found = ignore.or(git_ignore).or(exclude);
         if found.is_none() && self.in_repository() {
             let excludes = self.user_excludes.get_or_init(|| Gitignore::global().0);
-            found = excludes.matched(path, is_dir);
+            found = excludes.matched(path, is_dir).map(|_| ());
         }
         found.is_ignore()
     }
@@ -210,8 +209,10 @@ impl Iterator for Walk {
     type Item = Entry;
 
     fn next(&mut self) -> Option<Entry> {
-        if let Some(folder) = self.enter.take() {
-            self.enter(folder);
+        if let Some(folder) = self.enter.take()
+            && let Ok(listing) = fs::read_dir(&folder)
+        {
+            self.open(folder, listing);
         }
         while let Some(folder) = self.open.last_mut() {
             let Some((name, kind)) = folder.entries.pop() else {
@@ -330,6 +331,11 @@ mod tests {
                     fill(&inner, depth + 1, numbers);
                 }
                 2 => write_file(&folder.join(name), ""),
+                #[cfg(unix)]
+                3 => {
+                    let target = numbers.pick(&[".", "a", "b.rs", "../target", "nowhere"]);
+                    std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
+                }
                 _ => {}
             }
         }
@@ -355,7 +361,11 @@ mod tests {
                 let shared = format!("./shared{}", numbers.pick(&ends));
                 write_file(&own.join("commondir"), shared);
                 write_file(&own.join("shared/info/exclude"), numbers.pick(&rules));
-                let git = format!("gitdir: {}{}", own.display(), numbers.pick(&ends));
+                let own = match numbers.below(4) {
+                    0 => "own".into(),
+                    _ => own.display().to_string(),
+                };
+                let git = format!("gitdir: {own}{}", numbers.pick(&ends));
                 write_file(&folder.join(GIT), git);
             }
             _ => {}
