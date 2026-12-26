@@ -1,0 +1,30 @@
+name: climb soak
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    name: ${{ matrix.part }}
+    runs-on: ${{ matrix.part == 'win' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { part: [@ONE@] } }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # As in ci.yml, the default has a short name in it.
+      - if: matrix.part == 'win'
+        run: echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV" && echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - run: bash climb/ci/soak.sh "${{ matrix.part }}" "@BINARIES@"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.part }}", path: "*-${{ matrix.part }}.*", retention-days: 7 }
+  done:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"

@@ -1,0 +1,46 @@
+name: climb limits
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Let the runner's user trace page counts, use cgroups and trace system calls
+        run: |
+          sudo mkdir -p /sys/kernel/tracing/instances/climb /sys/fs/cgroup/climb
+          sudo chmod o+x /sys/kernel/tracing /sys/kernel/tracing/instances
+          echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/climb/cgroup.subtree_control
+          sudo chown -R "$USER" /sys/kernel/tracing/instances/climb /sys/fs/cgroup/climb
+          # A process may move between 2 cgroups only when its user may write to the one above both.
+          sudo chmod o+w /sys/fs/cgroup/cgroup.procs
+          command -v strace || sudo apt-get install -yq strace
+          uname -r; lscpu -e
+          cd climb; python3 -c "import limits; assert limits.Peak.traced and limits.Peak.grouped, 'the peaks would not be exact'"
+      - run: |
+          bash climb/ci/fetch.sh "@BINARIES@"
+          rounds="@ONE@"; rounds=${rounds:-6}
+          others=$(for b in @BINARIES@; do [ "${b%%=*}" = main ] || echo "bin/${b%%=*}"; done)
+          python3 climb/limits.py bin/main $others --rounds "$rounds" --only "@TWO@" --seed $((1 + ${{ matrix.n }} * 100)) --out out${{ matrix.n }}.jsonl
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "out${{ matrix.n }}", path: "out*.jsonl", retention-days: 7 }
+  result:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: { contents: write, actions: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          gh run download ${{ github.run_id }} -R ashx-j/cielr -D out
+          python3 climb/limits.py --table --all out/*/*.jsonl | tee result.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: result, path: result.txt, retention-days: 7 }
+      - if: always()
+        run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"

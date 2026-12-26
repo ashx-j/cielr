@@ -1,0 +1,55 @@
+name: small work
+on: { push: { branches: [climb/cold-code-lab] } }
+permissions: { contents: read, actions: read }
+env:
+  CARGO_TERM_COLOR: never
+  ZIG_VERSION: 0.17.0
+  ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+  TARGET: x86_64-unknown-linux-musl
+  GH_TOKEN: "${{ github.token }}"
+defaults: { run: { shell: bash } }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: { max-parallel: 2, matrix: { include: [{ n: base, sha: 28e06b4b91813141cb668c701f88b49f49f63275 }] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          git worktree add -q --detach /tmp/src "${{ matrix.sha }}"; cd /tmp/src; rustup toolchain install
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: |
+          mkdir -p /tmp/out; cd /tmp/src; export CARGO_PROFILE_RELEASE_STRIP=none
+          cargo build --release --locked --target $TARGET 2>&1 | tail -3; cp target/$TARGET/release/cielr /tmp/out/${{ matrix.n }}.sym; strip -o /tmp/out/${{ matrix.n }} /tmp/out/${{ matrix.n }}.sym
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.n }}", path: /tmp/out, retention-days: 7 }
+  play:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+          git worktree add -q --detach /tmp/src "${{ github.sha }}"; cd /tmp/src; rustup toolchain install
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: |
+          mkdir -p /tmp/out; for n in base; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D bin; done; chmod +x bin/*
+          sudo apt-get install -y -q valgrind > /dev/null
+          cd ${GITHUB_WORKSPACE:-.}; bin=$PWD/bin; cd /tmp/src
+          for b in $bin/*.sym; do n=$(basename $b .sym); python3 -B climb/cold/blocks.py $b /tmp/out/$n.blocks.json at_empty at_first at_turn at_long everyday varied reopened | tee -a /tmp/out/log.txt; done
+          b=$(ls $bin/*.sym | head -1); n=$(basename $b .sym); python3 -B climb/cold/data.py $b /tmp/out/$n.data.json at_empty at_first at_turn at_long | tee -a /tmp/out/log.txt
+          for b in $bin/*.sym; do n=$(basename $b .sym); mkdir /tmp/inv; python3 climb/inv2/inv.py $b /tmp/inv --states "empty fleet"; for s in empty fleet0 fleet4; do mkdir -p /tmp/out/$n.$s; cp /tmp/inv/$s/{pages.json,maps,smaps_rollup} /tmp/out/$n.$s/; done; rm -r /tmp/inv; done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "play", path: /tmp/out, retention-days: 7 }

@@ -1,0 +1,39 @@
+name: climb claude route
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read }
+jobs:
+  play:
+    name: tests of the Claude route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: "@BINARIES@", fetch-depth: 0 }
+      - name: Install zig
+        run: |
+          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' .github/workflows/ci.yml)"
+          curl -fsSL --retry 5 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
+          readlink -f ~/.local/bin/claude; ~/.local/bin/claude --version
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { key: test, save-if: false }
+      - run: git log -1 --format=%H; cargo test 2>&1 | tee claude.txt; exit ${PIPESTATUS[0]}
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: claude, path: claude.txt, retention-days: 7 }
+  done:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"

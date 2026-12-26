@@ -1,0 +1,11 @@
+[package]
+name = "selftest"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+libc = "=0.2.191"
+[profile.release]
+panic = "abort"
+lto = true
+debug = "line-tables-only"
+[workspace]

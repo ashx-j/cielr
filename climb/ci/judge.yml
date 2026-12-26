@@ -1,0 +1,48 @@
+name: climb judge
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read }
+jobs:
+  play:
+    name: the repo's judge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: main, fetch-depth: 0 }
+      - name: Install zig and the sandbox
+        run: |
+          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' .github/workflows/ci.yml)"
+          curl -fsSL --retry 5 -o ~/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $HOME/zig.tar.xz" | sha256sum -c
+          mkdir -p ~/.local/bin ~/.local/zig && tar -xf ~/zig.tar.xz -C ~/.local/zig --strip-components 1
+          ln -s ~/.local/zig/zig ~/.local/bin/zig
+          sudo apt-get install -yq bubblewrap >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          rustup toolchain install
+      - name: Let the user's own systemd hand out cgroups
+        run: |
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload; sudo loginctl enable-linger "$USER"; sudo systemctl restart "user@$(id -u)"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - run: |
+          set +e
+          git fetch -q origin "@BINARIES@"
+          # In a scope of its own, because the judge starts its measurements in the slice it runs in.
+          systemd-run --user --scope --quiet scripts/judge.sh --reviewed "@BINARIES@" 2>&1 | tee "$RUNNER_TEMP/judge.txt"; code=${PIPESTATUS[0]}
+          mkdir out; cp "$RUNNER_TEMP/judge.txt" out; cp -r ~/.cache/cielr-judge/records ~/.cache/cielr-judge/logs out/ || true
+          echo "exit $code"
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: result, path: out, retention-days: 7 }
+  done:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: git push "https://x-access-token:${{ github.token }}@github.com/ashx-j/cielr" --delete "${{ github.ref_name }}"
