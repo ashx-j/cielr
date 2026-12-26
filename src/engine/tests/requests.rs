@@ -535,6 +535,32 @@ fn a_refused_prompt_and_its_partial_answer_leave_the_thread() {
     });
 }
 
+#[test]
+fn a_steering_prompt_after_a_refused_first_one_goes_out_with_the_folder() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[text("Half.")], "refusal"),
+            Reply::blocks(&[text("Sure.")], "end_turn"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        let mut steered = false;
+        let sink = Listen::new(|event| {
+            if matches!(event, Event::Text(_)) && !mem::replace(&mut steered, true) {
+                assert!(thread.steer(prompt(2, "something else")).is_ok());
+            }
+        });
+        let ended = thread.turn(prompt(1, "a forbidden thing"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let sent = json!(messages(&server, 1)).to_string();
+        assert!(!sent.contains("forbidden"), "{sent}");
+        assert!(sent.contains("something else"), "{sent}");
+        assert_eq!(sent.matches("<environment>").count(), 1, "{sent}");
+    });
+}
+
 /// A search next to a call of cielR's is answered at the start of the next answer, where a
 /// compaction may cut.
 #[test]

@@ -788,7 +788,7 @@ pub fn image_names(item: &str) -> Vec<String> {
 }
 
 /// Whether a message is an environment item (`prompt::environment`).
-fn is_environment(message: &str) -> bool {
+pub fn is_environment(message: &str) -> bool {
     const START: &str = "<environment>";
     // These quotes unescaped cannot be inside a text.
     message.contains("\"developer\"")

@@ -1257,6 +1257,11 @@ struct Pending {
 }
 
 impl Pending {
+    /// Whether this is the item with the thread's folder and the date.
+    fn is_environment(&self) -> bool {
+        matches!(&self.record, Record::User(item) if record::is_environment(item.get()))
+    }
+
     /// The background command whose exit this record says the model was told of.
     fn told(&self) -> Option<&str> {
         match &self.record {
@@ -1474,7 +1479,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
+                    let is_environment = |pending: &mut Pending| pending.is_environment();
+                    let environment: Vec<Pending> = (self.pending.borrow_mut())
+                        .extract_if(.., is_environment)
+                        .collect();
                     self.drop_pending().await;
+                    // No prompt brought it, and a steering prompt that waits needs it.
+                    self.pending.borrow_mut().extend(environment);
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1769,7 +1780,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let dropped = mem::take(&mut prompt.dropped);
         let mut asked = prompt.asked.take();
         let started = (self.pending.borrow().iter())
-            .any(|pending| matches!(pending.record, Record::User(_)))
+            .any(|pending| matches!(pending.record, Record::User(_)) && !pending.is_environment())
             || (lock(&self.thread.log).history.entries().iter())
                 .any(|entry| matches!(entry.record, Record::User(_)));
         if let (true, Some(asked)) = (started, &mut asked) {
