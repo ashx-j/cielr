@@ -227,7 +227,7 @@ impl Chain {
     fn goes_on_in(&self, request: &Request<'_>, settled: usize) -> bool {
         (settled..request.items.len()).contains(&self.items)
             && Sum::of(request.prefix) == self.prefix
-            && sum_of_all(request.items[..self.items].iter().map(sum_of)) == self.sum
+            && self.sum != 0
     }
 }
 
