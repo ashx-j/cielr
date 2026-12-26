@@ -605,6 +605,12 @@ impl<B: Body> History<B> {
         }
     }
 
+    /// Gives up the lock that `writer` holds. The next `lock` reads the log again only if something
+    /// else wrote to it since.
+    pub(super) fn unlock(&mut self, writer: LogWriter) {
+        (self.seen, self.whole_len) = (stamp(&writer.log.file).ok(), writer.committed);
+    }
+
     /// Whether the log still has every item of the history, and the lines of its changed files.
     fn is_unchanged(&self) -> bool {
         self.entries.iter().all(|entry| {

@@ -106,7 +106,9 @@ pub fn finish<B: Body>(
         }
         let mut writer = history.lock()?;
         writer.append_all(&mut history, records)?;
-        Ok(writer.sync()?)
+        writer.sync()?;
+        history.unlock(writer);
+        Ok(())
     });
     let Err(error) = written else {
         return Ok(history);

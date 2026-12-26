@@ -1119,6 +1119,31 @@ fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
 }
 
 #[test]
+fn the_first_prompt_of_a_fork_does_not_read_its_log_again() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
+        let copy = ForkCopy::History;
+        let forked = fork(&home, "src", header("fk"), None, copy, interrupted).unwrap();
+        let mut forked = fork::finish(&home, forked, Ok(vec![user("own")])).unwrap();
+        let read = forked.entries().as_ptr();
+        let mut writer = forked.lock().unwrap();
+        assert_eq!(forked.entries().as_ptr(), read, "it made new entries");
+        writer.append(&mut forked, user("two")).unwrap();
+        drop(writer);
+
+        let mut stale = load(&home, "fk").unwrap();
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two"]);
+        // What something else wrote since is still read.
+        let mut writer = forked.lock().unwrap();
+        writer.append(&mut forked, user("three")).unwrap();
+        drop(writer);
+        drop(stale.lock().unwrap());
+        assert_eq!(summary(&stale), ["one", "end t1", "own", "two", "three"]);
+    });
+}
+
+#[test]
 fn a_fork_that_fails_to_load_leaves_no_files() {
     within(LIMIT, || {
         let home = TempHome::new();
