@@ -3430,9 +3430,14 @@ fn a_server_named_ciel_that_another_client_sends_is_left_out() {
 fn a_permission_request_shows_no_private_file() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let write = json!([{"name": "write", "arguments":
-            {"path": scratch.home().join("auth.json"), "content": "{}"}}]);
-        let replies = vec![calls_reply(0, write), text_reply("Fine.")];
+        scratch.write("home/notes.txt", "one two");
+        let path = scratch.home().join("notes.txt");
+        let path = path.to_str().unwrap();
+        let calls = json!([
+            {"name": "write", "arguments": {"path": path, "content": "{}"}},
+            edit_text(path, "one", "1"),
+        ]);
+        let replies = vec![calls_reply(0, calls), text_reply("Fine.")];
         let server = FakeServer::start(replies).await;
         let mut acp = Acp::start(&scratch, &server).await;
         acp.client = "zed";
@@ -3443,6 +3448,43 @@ fn a_permission_request_shows_no_private_file() {
         assert_eq!(content[0]["oldText"], Value::Null, "{asked}");
         assert_eq!(content[1]["type"], "content", "{asked}");
         acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let content = &asked["params"]["toolCall"]["content"];
+        assert_eq!(content[0]["oldText"], "one", "{asked}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_permission_request_shows_the_change_of_a_file_that_is_not_there() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = json!([
+            {"name": "write", "arguments": {"path": "new.txt", "content": "new\n"}},
+            {"name": "edit", "arguments": {"path": "gone.txt", "edits": [
+                {"oldText": "one", "newText": "1"}, {"oldText": "two", "newText": "2"}]}},
+        ]);
+        let replies = vec![calls_reply(0, calls), text_reply("Fine.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Change them.")])
+            .await;
+        for changes in [
+            json!([[null, "new\n"]]),
+            json!([["one\n...\ntwo", "1\n...\n2"]]),
+        ] {
+            let asked = acp.next_where(asks_permission).await;
+            let content = asked["params"]["toolCall"]["content"].as_array().unwrap();
+            let shown = content
+                .iter()
+                .map(|change| json!([change["oldText"], change["newText"]]));
+            assert_eq!(Value::from_iter(shown), changes);
+            acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        }
         acp.next_where(|line| line["id"] == 3).await;
         acp.end().await;
     });
