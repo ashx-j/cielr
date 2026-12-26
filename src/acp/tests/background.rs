@@ -925,6 +925,7 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
         let registration = sign_in.registration().await.unwrap();
         let config = native::Config {
             home,
+            resumable: true,
             homes: homes.clone(),
             api: Api::ChatGpt,
             url: server.url(),

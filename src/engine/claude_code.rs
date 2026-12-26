@@ -83,8 +83,9 @@ pub struct Config {
     /// The folder whose status cache learns what each Claude Code says about the route.
     /// `None` for `cielr run`.
     pub status: Option<PathBuf>,
-    /// Another process may resume the threads, so Claude Code writes transcripts.
-    pub transcripts: bool,
+    /// Another process may resume the threads, so Claude Code writes transcripts and the logs of new
+    /// threads are synced.
+    pub resumable: bool,
 }
 
 /// How long a Claude Code process lives while no turn runs.
@@ -237,8 +238,10 @@ impl Engine for ClaudeCode {
             parent: None,
         };
         let home = self.shared.config.home.clone();
+        let synced = self.shared.config.resumable;
         let history =
-            blocking(move || History::create(&home, header, record::interrupted_result)).await?;
+            blocking(move || History::create(&home, header, record::interrupted_result, synced))
+                .await?;
         Ok(self.open(history, thread.settings, false))
     }
 
@@ -518,7 +521,7 @@ impl Inner {
                     prefix: prefix.clone(),
                     tools: (self.mcp)
                         .with_offers(|offers| sdk_server::with_offers(&prefix.tools, offers)),
-                    transcript: self.shared.config.transcripts,
+                    transcript: self.shared.config.resumable,
                     used_so_far: match settled {
                         true => logged.used_so_far,
                         false => Usage::default(),

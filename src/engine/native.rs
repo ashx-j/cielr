@@ -155,6 +155,8 @@ const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again duri
 pub struct Config {
     /// cielR's folder (`identity::home`). Sessions live in its `sessions/`.
     pub home: PathBuf,
+    /// Another process may resume the new threads, so their logs are synced.
+    pub resumable: bool,
     /// Where the global instruction file is looked up.
     pub homes: Homes,
     /// The route it serves. Each new thread's header names it.
@@ -278,7 +280,8 @@ impl<C: Credentials> Engine for Native<C> {
         &self,
         plan: impl FnOnce() -> (Option<NewThread>, R) + Send + 'static,
     ) -> Result<(Option<NativeThread<C>>, R), Failure> {
-        let (home, api) = (self.shared.config.home.clone(), self.shared.config.api);
+        let config = &self.shared.config;
+        let (home, api, synced) = (config.home.clone(), config.api, config.resumable);
         let (created, read) = blocking(move || {
             let (thread, read) = plan();
             let Some(thread) = thread else {
@@ -293,7 +296,7 @@ impl<C: Credentials> Engine for Native<C> {
                 parent: None,
                 cache_session: None,
             };
-            let history = History::create(&home, header, interrupted_result)?;
+            let history = History::create(&home, header, interrupted_result, synced)?;
             let opened = Opened::read(history, api, |_| thread.settings)?;
             Ok((Some(opened), read))
         })
