@@ -26,11 +26,14 @@ class Blocks(Program):
                 for s in self.starts:
                     if a <= s < a + z: marked[s - a] = INT3
                 self.code.append((a, plain, bytes(marked)))
+    def runs_in(self, pid):
+        # A session asks for the version first, which no thread does.
+        with open(f"/proc/{pid}/cmdline", "rb") as f: return b"--version" not in f.read() and super().runs_in(pid)
 if __name__ == "__main__":
     b, out, *plays = sys.argv[1:]
     p = Blocks(b); print(len(p.functions), "functions", len(p.starts), "blocks", flush=True); res = {}
     for play in plays:
-        t = time.time(); ran, code = trace(p, [sys.executable, "-B", Path(__file__).parent / "play.py", p.path, play], log=f"{out}.{play}.log")
+        t = time.time(); ran, code = trace(p, [sys.executable, "-B", R / "climb/lab.py", p.path, play[4:]] if play.startswith("lab:") else [sys.executable, "-B", Path(__file__).parent / "play.py", p.path, play], log=f"{out}.{play.replace(chr(58), chr(45))}.log")
         print(play, len(ran), "blocks", "exit", code, f"{time.time()-t:.0f} s", flush=True); res[play] = ran
     funcs = sorted((a, p.sizes[a], n[0]) for a, n in p.functions.items() if p.sizes[a])
     json.dump({"starts": p.starts, "funcs": funcs, "ran": res}, open(out, "w"))
