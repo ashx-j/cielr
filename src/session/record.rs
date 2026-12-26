@@ -380,6 +380,14 @@ pub struct Changed<L = Box<RawValue>> {
 }
 
 impl<L> Changed<L> {
+    /// The lines the file had before its first unseen change.
+    pub fn before(&self) -> Option<&L> {
+        match &self.state {
+            ChangeState::Unseen { before } => before.as_ref(),
+            ChangeState::Seen | ChangeState::Unchanged => None,
+        }
+    }
+
     pub fn try_map<M, E>(self, change: impl FnOnce(L) -> Result<M, E>) -> Result<Changed<M>, E> {
         Ok(Changed {
             path: self.path,
