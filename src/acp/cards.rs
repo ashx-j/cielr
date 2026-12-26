@@ -116,8 +116,20 @@ pub fn background_started<'a>(call_id: &'a str, task_id: &'a str) -> ToolCallUpd
     }
 }
 
-/// The `tool_call_update` that ends the call of a background command.
-pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
+/// The text of a tool's output. A client that shows it as markdown gets it as a code block
+/// (`fenced`), whose fence is longer than each run of backticks in it.
+fn output_text(text: &str, fenced: bool) -> Cow<'_, str> {
+    if !fenced {
+        return Cow::Borrowed(text);
+    }
+    let runs = text.split(|c| c != '`').map(str::len);
+    let fence = "`".repeat(runs.max().unwrap_or(0).max(2) + 1);
+    let end = if text.ends_with('\n') { "" } else { "\n" };
+    Cow::Owned(format!("{fence}\n{text}{end}{fence}"))
+}
+
+/// The `tool_call_update` that ends the call of a background command. `fenced` as in `output_text`.
+pub fn background_exited(exit: &Exit, fenced: bool) -> ToolCallUpdate<'_> {
     let (reason, completed) = match exit.reason {
         record::ExitReason::Stopped | record::ExitReason::StoppedByUser => {
             (ExitReason::Stopped, true)
@@ -138,7 +150,7 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
             true => Vec::new(),
             false => vec![ToolCallContent::Content {
                 content: ContentBlock::Text {
-                    text: Cow::Borrowed(&exit.output),
+                    text: output_text(&exit.output, fenced),
                 },
             }],
         }),
@@ -151,8 +163,8 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
 }
 
 /// The `tool_call_update` that ends a call: the file change of a `write` or `edit`, else the
-/// result's content, and a `bash` call's exit code.
-pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> {
+/// result's content, and a `bash` call's exit code. `fenced` as in `output_text`.
+pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolCallUpdate<'a> {
     let content = match &output.diff {
         Some(diff) => vec![ToolCallContent::diff(
             &diff.path,
@@ -165,7 +177,7 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> 
             .map(|content| ToolCallContent::Content {
                 content: match content {
                     Content::Text(text) => ContentBlock::Text {
-                        text: Cow::Borrowed(text),
+                        text: output_text(text, fenced),
                     },
                     Content::Image { mime_type, data } => ContentBlock::Image {
                         data: Cow::Borrowed(data),
@@ -278,7 +290,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{title, tool_call};
+    use super::{output_text, title, tool_call};
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
     use crate::tools::test_support::{Scratch, run_test};
@@ -333,6 +345,18 @@ mod tests {
         let binary = asked(&scratch.path("binary"));
         assert_eq!(binary[0]["oldText"], Value::Null);
         assert_eq!(binary[1]["content"]["type"], "text", "{binary}");
+    }
+
+    #[test]
+    fn a_fence_is_longer_than_the_backticks_in_the_output() {
+        for (text, fenced) in [
+            ("# a", "```\n# a\n```"),
+            ("a `b`\n", "```\na `b`\n```"),
+            ("````md\n```\n````\n", "`````\n````md\n```\n````\n`````"),
+        ] {
+            assert_eq!(output_text(text, true), fenced);
+            assert_eq!(output_text(text, false), text);
+        }
     }
 
     #[test]

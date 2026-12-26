@@ -181,6 +181,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - Every failed request has the code `-32000` ("ACP: errors").
 - A proposed plan comes as `plan_update` although the client does not advertise `plan` ("ACP: plans and todos").
 - A question with choices that allows free text has one field and the form's mark `cognition.ai/allowOther` ("ACP: questions").
+- The text of a tool's output comes as it is, not as a code block ("ACP: a turn").
 - An answer to a form without `_meta.cielr.answer.from` is not the user's ("ACP: questions").
 - The form about a project's MCP server offers "Always use it in this project" ("Tools").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
@@ -297,6 +298,7 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 - On the native routes a `write` or `edit` starts once the client left at most 256 KiB of cielR's lines unread, or after 1 s.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
 - A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- For another client than Ciel, the text of a tool's output in `content` is a code block, whose fence is longer than each run of backticks in the output, because such a client shows it as markdown.
 - A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.

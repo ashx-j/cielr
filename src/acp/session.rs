@@ -693,7 +693,10 @@ impl<T: Thread + 'static> Session<T> {
     pub async fn stop_command(&self, task_id: &str) -> Result<(), RpcError> {
         let exit = self.thread.stop_command(task_id).await;
         if let Some(exit) = exit.map_err(RpcError::InvalidParams)? {
-            let exited = SessionUpdate::ToolCallUpdate(cards::background_exited(&exit));
+            let exited = SessionUpdate::ToolCallUpdate(cards::background_exited(
+                &exit,
+                self.fences_output(),
+            ));
             let running = (self.live.borrow().iter())
                 .find(|view| view.id.borrow().is_some() && !view.ended.get())
                 .cloned();
@@ -708,7 +711,7 @@ impl<T: Thread + 'static> Session<T> {
     /// Stops the thread's background commands and sends their final updates, outside any turn.
     pub async fn stop_commands(&self) {
         for exit in self.thread.stop_commands().await {
-            let exited = cards::background_exited(&exit);
+            let exited = cards::background_exited(&exit, self.fences_output());
             self.send(SessionUpdate::ToolCallUpdate(exited), None);
         }
     }
@@ -762,6 +765,11 @@ impl<T: Thread + 'static> Session<T> {
     /// Sends one update of `view`'s turn, which names the turn from now on.
     fn update(&self, view: &View, update: SessionUpdate<'_>) {
         self.send_marked(view, update, false, None);
+    }
+
+    /// Whether the client shows a tool's output as markdown.
+    fn fences_output(&self) -> bool {
+        !self.peer.client.get().ciel
     }
 
     /// Shows `text` as a paragraph of the answer, for what the client has no update for.
@@ -1018,7 +1026,11 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.update(view, running);
             }
             Event::ToolDone { call_id, output } => {
-                let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
+                let done = SessionUpdate::ToolCallUpdate(cards::done(
+                    call_id,
+                    output,
+                    session.fences_output(),
+                ));
                 session.update(view, done);
             }
             Event::BackgroundStarted { call_id, task_id } => {
@@ -1026,7 +1038,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 session.update(view, SessionUpdate::ToolCallUpdate(started));
             }
             Event::BackgroundExited(exit) => {
-                let exited = cards::background_exited(exit);
+                let exited = cards::background_exited(exit, session.fences_output());
                 session.update(view, SessionUpdate::ToolCallUpdate(exited));
             }
             Event::Todos(todos) => {
