@@ -101,6 +101,11 @@ impl Peer {
         }
     }
 
+    /// Completes once the client closed stdout, which shows when cielR next writes a line.
+    pub async fn broken(&self) {
+        self.out.broken().await;
+    }
+
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: std::time::Duration) {
         self.out.finish(wait);
