@@ -222,7 +222,7 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
-/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
+/// How long `cielr run` and a status refresh wait at exit for blocking work that still runs, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
@@ -246,6 +246,10 @@ pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 /// another refresh's lock, a token refresh and the model list. Past it the refresh fails and
 /// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
 pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
+
+/// How long a status refresh past its deadline still waits until a token refresh saved its tokens.
+/// With `RUN_SHUTDOWN_WAIT` after it the command still ends before Ciel's limit.
+pub const STATUS_TOKEN_SAVE_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);

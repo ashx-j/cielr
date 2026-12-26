@@ -17,6 +17,6 @@ pub mod login;
 pub mod route;
 pub mod store;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
