@@ -20,8 +20,13 @@ use crate::model::Api;
 use crate::model::catalog;
 use crate::model::responses::{NOT_ELIGIBLE_CODE, USAGE_URL, http_client, iso_8601};
 
-/// The ChatGPT route's state and models, from the store in `home` and `sources`.
-pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, String> {
+/// The ChatGPT route's state and models, from the store in `home` and `sources`. `chatgpt` is the
+/// sign-in of a process that serves the route.
+pub(super) async fn build(
+    home: &Path,
+    sources: &Sources,
+    chatgpt: Option<&ChatGpt>,
+) -> Result<Built, String> {
     let checked_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -37,7 +42,9 @@ pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, Strin
 
     let store = Store::new(home);
     let http = http_client().map_err(|error| error.to_string())?;
-    let chatgpt = ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone());
+    let chatgpt = chatgpt
+        .cloned()
+        .unwrap_or_else(|| ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone()));
     let id = match chatgpt.current_registration().await {
         Ok(id) => id,
         Err(error) if error.class == ErrorClass::Auth => {

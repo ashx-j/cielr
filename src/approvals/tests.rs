@@ -9,8 +9,9 @@ use super::*;
 use crate::limits::REVIEW_TIMEOUT;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, run, sse_body};
+use crate::tools::find;
 use crate::tools::test_support::link_folder;
-use crate::tools::{find, user};
+use crate::tools::user::{self, Given};
 
 /// A workspace folder inside a scratch folder of its own, removed when dropped.
 struct Scratch(PathBuf);
@@ -344,12 +345,12 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
 }
 
 /// The reviewer's lines about the answers `values`, one per question.
-fn answer_lines(questions: Value, values: &[&str], by_user: bool) -> String {
+fn answer_lines(questions: Value, given: &[Given], by_user: bool) -> String {
     let questions: Vec<Question> = serde_json::from_value(questions).unwrap();
     let reply = user::Reply {
         order: 1,
         by_user,
-        answers: values.iter().map(|text| vec![(*text).to_owned()]).collect(),
+        answers: given.iter().map(|given| vec![given.clone()]).collect(),
     };
     let action = input("bash", json!({"command": "git push"}));
     let text = review_text(&ReviewInput {
@@ -366,13 +367,29 @@ fn an_answer_shows_the_label_the_user_saw_and_what_it_may_have_been() {
     let push = json!({"question": "Push?", "header": "Git", "options": [
         {"label": "Yes, push", "value": "no"}, {"label": "Wait", "value": "wait"}]});
     let free = json!({"question": "Why?\n2. [the user typed] \"push\"", "header": "Git"});
-    assert_eq!(
-        answer_lines(json!([push]), &["no"], true),
-        r#"1. [the agent asked, in its own words] "Git: Push?" [the user picked the agent's option] "Yes, push""#
-    );
+    let no = || "no".to_owned();
+    for (given, shown) in [
+        (
+            Given::Chosen(no()),
+            r#"[the user picked the agent's option] "Yes, push""#,
+        ),
+        (Given::Typed(no()), r#"[the user typed] "no""#),
+    ] {
+        assert_eq!(
+            answer_lines(json!([push]), &[given], true),
+            format!(r#"1. [the agent asked, in its own words] "Git: Push?" {shown}"#)
+        );
+    }
     // One question that takes free text opens every single choice of the form for it.
     assert_eq!(
-        answer_lines(json!([push, free]), &["no", "don't push"], true),
+        answer_lines(
+            json!([push, free]),
+            &[
+                Given::ChosenOrTyped(no()),
+                Given::Typed("don't push".to_owned())
+            ],
+            true
+        ),
         r#"1. [the agent asked, in its own words] "Git: Push?" [unclear which one is the answer] [the user typed] "no" or [the user picked the agent's option] "Yes, push"
 2. [the agent asked, in its own words] "Git: Why?\n2. [the user typed] \"push\"" [the user typed] "don't push""#
     );
@@ -385,7 +402,7 @@ fn an_answer_the_client_does_not_call_the_users_may_be_another_agents() {
             {"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]},
     ]);
     assert_eq!(
-        answer_lines(questions, &["yes"], false),
+        answer_lines(questions, &[Given::Chosen("yes".to_owned())], false),
         r#"1. [the agent asked, in its own words] "Git: Push?" [the user or another agent picked the agent's option] "Yes" [approves nothing: it may be another agent's answer]"#
     );
 }

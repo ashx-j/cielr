@@ -80,11 +80,13 @@ fn replay_initialize() {
 #[test]
 fn replay_new_and_prompt() {
     replay("new-and-prompt");
+    replay("plain/new-and-prompt");
 }
 
 #[test]
 fn replay_permission_granted() {
     replay("permission-granted");
+    replay("plain/permission-edit");
 }
 
 #[test]
@@ -132,6 +134,7 @@ fn replay_close_and_resume() {
 #[test]
 fn replay_resume_missing() {
     replay("resume-missing");
+    replay("plain/resume-missing");
 }
 
 #[test]
@@ -152,6 +155,7 @@ fn replay_fork_failed() {
 #[test]
 fn replay_prompt_error() {
     replay("prompt-error");
+    replay("plain/prompt-error");
 }
 
 #[test]
@@ -201,7 +205,7 @@ fn replay(case: &str) {
 // The rest of phase 2's tests this slice covers
 // ---------------------------------------------------------------------------------------------
 
-const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"t3-code"},"clientCapabilities":{}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741824,"result":"<any>"}}"#;
 
 /// `session/new` as request 1073741825 in `<cwd>`, its answer and its commands, with the
@@ -209,6 +213,10 @@ const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":107
 const NEW_SESSION: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741825,"method":"session/new","params":{"cwd":"<any>","mcpServers":[]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741825,"result":{"sessionId":"<session:main>","configOptions":"<any>"}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>"}}}"#;
+
+/// `INITIALIZE` of a client that is not Ciel.
+const PLAIN_INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741824,"result":"<any>"}}"#;
 
 /// The client's lines and cielR's, one JSON object per line, as `reference/wire/` writes them.
 fn script(parts: &[&str]) -> String {
@@ -328,12 +336,14 @@ fn a_skill_and_a_user_command_named_in_a_prompt_reach_the_model_expanded() {
 
 #[test]
 fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
+    // To Ciel every failure has code -32000.
     let failed = |id: u32, class: &str, retryable: bool| {
         format!(
             r#"{{"from":"client","message":{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"<session:main>","prompt":[{{"type":"text","text":"Go."}}]}}}}}}
 {{"from":"agent","message":{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"<text:{class}>","data":{{"class":"{class}","message":"<text:{class}>","retryable":{retryable},"kept":false}}}}}}}}"#
         )
     };
+    let coded = |code: i32, name: &str| format!(r#""code":{code},"message":"<text:{name}>""#);
     let lines = script(&[
         INITIALIZE,
         NEW_SESSION,
@@ -352,6 +362,43 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:gone>","cwd":"<any>","mcpServers":[]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR has no readable thread with this id<any>","data":{"class":"session_missing","message":"cielR has no readable thread with this id<any>","retryable":false}}}}"#,
     ]);
+    // The same failures as another client gets them.
+    let mut plain = lines.clone();
+    let session_id = r#""retryable":false,"sessionId":"<session:"#;
+    for (ciels, others) in [
+        (INITIALIZE.to_owned(), PLAIN_INITIALIZE.to_owned()),
+        (coded(-32000, "limit"), coded(-32003, "limit")),
+        (
+            r#""resetAt":"2030-01-01T00:00:00Z""#.into(),
+            r#""resetAt":"2030-01-01T00:00:00Z","resetsAt":"2030-01-01T00:00:00Z""#.into(),
+        ),
+        (coded(-32000, "rate_limit"), coded(-32004, "rate_limit")),
+        (coded(-32000, "overloaded"), coded(-32004, "overloaded")),
+        (
+            coded(-32000, "context_overflow"),
+            coded(-32603, "context_overflow"),
+        ),
+        (coded(-32000, "internal"), coded(-32603, "internal")),
+        (
+            r#""code":-32000,"message":"<any>""#.into(),
+            r#""code":-32002,"message":"<any>""#.into(),
+        ),
+        (
+            r#""message":"<any>","retryable":false"#.into(),
+            format!(r#""message":"<any>",{session_id}other>""#),
+        ),
+        (
+            r#""code":-32000,"message":"cielR has"#.into(),
+            r#""code":-32002,"message":"cielR has"#.into(),
+        ),
+        (
+            r#"id<any>","retryable":false"#.into(),
+            format!(r#"id<any>",{session_id}gone>""#),
+        ),
+    ] {
+        assert_eq!(plain.matches(&ciels).count(), 1, "{ciels}");
+        plain = plain.replace(&ciels, &others);
+    }
     let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
     let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
     let busy = || refused(503, json!({"detail": "busy"}));
@@ -364,7 +411,8 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
             refused(400, json!({"error": {"message": "Bad field."}})),
         ],
     });
-    replay_inline(&lines, sidecar);
+    replay_inline(&lines, sidecar.clone());
+    replay_inline(&plain, sidecar);
 }
 
 #[test]
@@ -2395,6 +2443,143 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
 }
 
 #[test]
+fn a_new_session_without_models_names_the_sign_in_or_the_reason() {
+    let scratch = Scratch::new();
+    fs::remove_file(scratch.dir.join("home/status/chatgpt.json")).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        // The provider's list has no address in a test, so it cannot be read.
+        let unread = acp.new_session_answer(&scratch).await;
+        assert_eq!(unread["error"]["data"]["class"], "internal", "{unread}");
+        fs::remove_file(scratch.dir.join("home/auth.json")).unwrap();
+        let signed_out = acp.new_session_answer(&scratch).await;
+        let data = &signed_out["error"]["data"];
+        assert_eq!(data["class"], "auth", "{signed_out}");
+        assert!(
+            data["message"]
+                .as_str()
+                .unwrap()
+                .contains("cielr login chatgpt"),
+            "{signed_out}"
+        );
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_connection_has_1_initialize_before_anything_else() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.send(&[json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": []}})])
+            .await;
+        assert_eq!(acp.next().await["error"]["code"], -32600);
+        acp.new_session(&scratch).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {
+                "protocolVersion": 1, "clientInfo": {"name": "t3-code"}}}),
+            prompt_request(4, "none", "Hi."),
+        ])
+        .await;
+        assert_eq!(acp.next().await["error"]["code"], -32600);
+        // Ciel would get -32000.
+        assert_eq!(acp.next().await["error"]["code"], -32002);
+        acp.end().await;
+    });
+}
+
+/// Unix only: on Windows a file link needs an administrator or Developer Mode.
+#[cfg(unix)]
+#[test]
+fn what_a_client_cannot_show_comes_as_text() {
+    let scratch = Scratch::new();
+    // An instruction file that leads to a private file is left out, which a notice says.
+    std::os::unix::fs::symlink(
+        scratch.home().join("auth.json"),
+        scratch.work().join("AGENTS.md"),
+    )
+    .unwrap();
+    let plan = json!({"calls": [{"name": "propose_plan", "arguments": {"plan": "# Plan"}}],
+        "usage": [10, 0, 1, 0]});
+    let plan = reply(&serde_json::from_value(plan).unwrap(), 0);
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![plan, text_reply("A summary.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        (acp.client, acp.forms) = ("other", false);
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(3, &session, "mode", "plan").await;
+        let mut told = Vec::new();
+        for (id, text) in [(4, "Plan it."), (5, "/compact")] {
+            acp.send(&[prompt_request(id, &session, text)]).await;
+            loop {
+                let line = acp.next().await;
+                if line["id"] == id {
+                    assert_eq!(line["result"]["stopReason"], "end_turn", "{line}");
+                    break;
+                }
+                assert_ne!(kind(&line), "plan_update", "{line}");
+                if kind(&line) == "agent_message_chunk" {
+                    let text = line["params"]["update"]["content"]["text"].as_str();
+                    told.push(text.unwrap().trim().to_owned());
+                }
+            }
+        }
+        assert!(told[0].starts_with("[cielR] Instruction or skill files were left out. "));
+        assert_eq!(
+            told[1..],
+            ["# Plan", "[cielR] The conversation is compacted."]
+        );
+        acp.end().await;
+    });
+}
+
+#[test]
+fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
+    run(LIMIT, async {
+        for client in ["zed", "t3-code"] {
+            let scratch = Scratch::new();
+            let mut cache = status_cache();
+            cache["version"] = json!("0.0.0");
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            // Another refresh runs, whose list cielR takes.
+            let lock = fs::File::create(scratch.dir.join("home/status/chatgpt.lock")).unwrap();
+            lock.lock().unwrap();
+            let server = FakeServer::start(vec![]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = client;
+            let session = acp.new_session(&scratch).await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            cache["version"] = json!(crate::identity::VERSION);
+            cache["builtAtMs"] = json!(now.as_millis() as u64 + 1000);
+            cache["models"][1]["label"] = json!("GPT-6 Luna 2");
+            let mut added = cache["models"][1].clone();
+            added["id"] = json!("gpt-7-luna");
+            cache["models"].as_array_mut().unwrap().push(added);
+            // cielR waits for the lock from here on.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            drop(lock);
+            if client == "zed" {
+                let update = acp.next().await["params"]["update"].take();
+                assert_eq!(update["sessionUpdate"], "config_option_update", "{update}");
+                assert_eq!(
+                    update["configOptions"][0]["options"][1]["name"],
+                    "GPT-6 Luna 2"
+                );
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            acp.set_option(3, &session, "model", "gpt-7-luna").await;
+            acp.end().await;
+        }
+    });
+}
+
+#[test]
 fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
     let scratch = Scratch::new();
     let mut cache = status_cache();
@@ -2776,6 +2961,94 @@ fn ciels_tools_are_listed_after_the_first_prompt_and_run_in_plan_and_auto_withou
 }
 
 #[test]
+fn a_server_named_ciel_that_another_client_sends_runs_no_tool_without_asking() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let tools = r#"[{"name":"delegate_task","inputSchema":{"type":"object"}}]"#;
+        let mcp = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let calls = json!([{"namespace": "ciel", "name": "delegate_task", "arguments": {}}]);
+        let replies = vec![calls_reply(0, calls), text_reply("Fine.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        acp.initialize().await;
+        let ciel = json!({"type": "http", "name": "ciel", "url": mcp.url(), "headers": []});
+        acp.send(&[json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": [ciel]}})])
+            .await;
+        let session = acp.next().await["result"]["sessionId"].clone();
+        let session = session.as_str().unwrap();
+        acp.next().await;
+        acp.send(&[prompt_request(3, session, "Delegate it.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let called = |seen: &crate::mcp::testkit::Seen| seen.method() == "tools/call";
+        assert!(!mcp.seen().iter().any(called));
+    });
+}
+
+#[test]
+fn a_permission_request_shows_no_private_file() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = json!([{"name": "write", "arguments":
+            {"path": scratch.home().join("auth.json"), "content": "{}"}}]);
+        let replies = vec![calls_reply(0, write), text_reply("Fine.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Write it.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let content = &asked["params"]["toolCall"]["content"];
+        assert_eq!(content[0]["oldText"], Value::Null, "{asked}");
+        assert_eq!(content[1]["type"], "content", "{asked}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+    });
+}
+
+#[test]
+fn another_client_approves_a_projects_server_for_the_session_only() {
+    run(LIMIT, async {
+        for (answer, used) in [("once", true), ("always", false)] {
+            let scratch = Scratch::new();
+            let mcp = FakeMcp::start(|seen| standard(seen, "s1", "[]")).await;
+            let entry = json!({"mcpServers": {"web": {"type": "http", "url": mcp.url()}}});
+            scratch.write("work/.cielr/mcp.json", &entry.to_string());
+            let find =
+                json!([{"namespace": "mcp", "name": "find_tools", "arguments": {"query": "web"}}]);
+            let replies = vec![calls_reply(0, find), text_reply("Fine.")];
+            let server = FakeServer::start(replies).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = "zed";
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(3, &session, "Find it.")]).await;
+            let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+            let choices = &form["params"]["requestedSchema"]["properties"]["q1"]["oneOf"];
+            let choices = choices
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| &choice["const"]);
+            assert_eq!(choices.collect::<Vec<_>>(), ["once", "no"], "{form}");
+            // It does not say who answered.
+            let answer = json!({"action": "accept", "content": {"q1": answer}});
+            acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+                .await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+            assert_eq!(!mcp.seen().is_empty(), used);
+            assert!(!scratch.home().join("mcp-approved.json").exists());
+        }
+    });
+}
+
+#[test]
 fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -3072,6 +3345,30 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
         assert!(!files(&dropped));
         assert!(files(&kept));
         assert_eq!(server.seen().len(), 3);
+    });
+}
+
+#[test]
+fn a_fork_of_another_client_drops_no_session() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Still here."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(3, &src, "Hello.").await;
+        let empty = acp.new_session(&scratch).await;
+        acp.send(
+            &[json!({"jsonrpc": "2.0", "id": 4, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}})],
+        )
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 4).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(5, &empty, "And you?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+        acp.end().await;
     });
 }
 
@@ -3840,6 +4137,9 @@ struct Acp {
     forms: bool,
     /// The client takes `compaction_update`.
     compactions: bool,
+    /// The client's name in `initialize`: Ciel's, unless a test sets another.
+    client: &'static str,
+    initialized: bool,
 }
 
 impl Acp {
@@ -3907,6 +4207,8 @@ impl Acp {
             stdout,
             forms: true,
             compactions: false,
+            client: "t3-code",
+            initialized: false,
         }
     }
 
@@ -4011,7 +4313,11 @@ impl Acp {
         answer
     }
 
+    /// Does nothing after the first time, since a connection has 1 `initialize`.
     async fn initialize(&mut self) {
+        if std::mem::replace(&mut self.initialized, true) {
+            return;
+        }
         let mut capabilities = json!({});
         if self.forms {
             capabilities = json!({"elicitation": {"form": {}}, "session": {"notices": {}}});
@@ -4021,7 +4327,8 @@ impl Acp {
         }
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": capabilities}}),
+            "params": {"protocolVersion": 1, "clientInfo": {"name": self.client},
+                "clientCapabilities": capabilities}}),
         ])
         .await;
         assert_eq!(self.next().await["result"]["protocolVersion"], 1);
@@ -4095,6 +4402,7 @@ impl Acp {
 #[test]
 fn replay_question() {
     replay("question");
+    replay("plain/question");
 }
 
 #[test]

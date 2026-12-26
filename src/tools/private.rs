@@ -18,6 +18,7 @@
 //! cannot be confined this way. `cielr run --read-only` does not offer it.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
@@ -60,7 +61,8 @@ impl Private {
         Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
-    /// The private paths for the files a prompt loads, but for the `allowed` ones.
+    /// The private paths for the files a prompt loads, but for the `allowed` ones, and for a file that
+    /// a permission request shows.
     pub fn of_prompt(allowed: &[PathBuf]) -> Private {
         Private::new(&private_paths(), allowed)
     }
@@ -112,6 +114,11 @@ impl Private {
     /// leads nowhere.
     pub fn denies(&self, path: &Path) -> bool {
         real(path).is_none_or(|path| self.holds(&path))
+    }
+
+    /// `denies` for `file`, which was opened at `path`: that may lead to another file by now.
+    pub fn denies_open(&self, file: &File, path: &Path) -> bool {
+        self.denies(path) || real_of(file, path).is_none_or(|real| self.holds(&real))
     }
 
     /// The same as `denies` for a path from `real`.
@@ -237,6 +244,38 @@ pub fn real(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(real)
+}
+
+/// Opens `path` to read it. A FIFO that nothing writes to does not keep it waiting.
+pub fn open_unwaiting(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.read(true).open(path)
+}
+
+/// The real path of `file`, which was opened at `path`. `None` when `path` leads elsewhere by now.
+#[cfg(unix)]
+fn real_of(file: &File, path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = real(path)?;
+    let (there, open) = (std::fs::metadata(&real).ok()?, file.metadata().ok()?);
+    ((there.dev(), there.ino()) == (open.dev(), open.ino())).then_some(real)
+}
+
+#[cfg(windows)]
+fn real_of(file: &File, _: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut name = vec![0u16; limits::PATH_MAX_BYTES];
+    let size = name.len() as u32;
+    // SAFETY: the handle is open, and `name` has room for `size` characters.
+    let len =
+        unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), size, 0) };
+    // 0 is a failure, and more than `size` a name that did not fit.
+    let name = name.get(..len as usize).filter(|name| !name.is_empty())?;
+    Some(OsString::from_wide(name).into())
 }
 
 /// Whether a part of `path` names an NTFS stream, as in `a.txt:x` and `a.txt::$DATA`. No tool opens
@@ -476,6 +515,19 @@ mod tests {
         assert!(private.check(&log, "x").is_ok());
         let other = scratch.path("cielr/sessions/b.out/call_1.log");
         assert!(private.check(&other, "x").is_err());
+    }
+
+    #[test]
+    fn an_open_file_is_private_also_when_its_path_leads_elsewhere_by_now() {
+        let scratch = Scratch::new();
+        let private = private(&scratch);
+        let (secret, plain) = (scratch.path("cielr/auth.json"), scratch.path("plain.txt"));
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::write(&plain, "plain").unwrap();
+        let open = |path: &Path| super::open_unwaiting(path).unwrap();
+        assert!(private.denies_open(&open(&secret), &plain));
+        assert!(private.denies_open(&open(&secret), &secret));
+        assert!(!private.denies_open(&open(&plain), &plain));
     }
 
     #[test]

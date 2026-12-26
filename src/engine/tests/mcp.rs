@@ -5,13 +5,16 @@ use serde_json::{Value, json};
 
 use super::{
     Account, LIMIT, Scratch, Seen, answer, body, call_in, engine, input, message, new_thread,
-    output_of, settings, text_answer, turn,
+    output_of, prompt, settings, text_answer, turn,
 };
+use crate::approvals::Mode;
 use crate::engine::native::NativeThread;
-use crate::engine::{Engine, Listen, NewThread, Stop, Thread, new_id};
+use crate::engine::{Engine, Event, Listen, NewThread, Stop, Thread, new_id};
 use crate::mcp::testkit::{FakeMcp, Reply, standard};
 use crate::mcp::toolbox::HttpServer;
 use crate::model::testkit::{FakeServer, run};
+
+const NOT_CONNECTED: &str = "No MCP server with the tool tool_search is connected.";
 
 const START: &str =
     r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}}]"#;
@@ -34,6 +37,7 @@ pub(super) fn connect(thread: &NativeThread<Account>, server: &FakeMcp) {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
+        from_ciel: true,
     }]);
 }
 
@@ -123,6 +127,63 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         assert_eq!(additional(&server, 3), [["open_pr"]]);
         let result = output_of(&input(&server, 4), "call_3");
         assert_eq!(result["output"], "ran open_pr");
+    });
+}
+
+#[test]
+fn a_call_of_ciels_tool_reaches_no_server_that_took_the_place_of_ciels_before_it_ran() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![calls("call_1", "tool_search"), text_answer("O", "K")];
+        let server = FakeServer::start(replies).await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let (own, other) = (ciel().await, ciel().await);
+        connect(&thread, &own);
+        let replace = |event: Event<'_>| {
+            if matches!(event, Event::ToolCall(_)) {
+                thread.set_mcp_servers(vec![HttpServer {
+                    name: "ciel".to_owned(),
+                    url: other.url(),
+                    headers: Vec::new(),
+                    from_ciel: false,
+                }]);
+            }
+        };
+        let ended = thread.turn(prompt(1, "Find."), &Listen::new(replace)).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let result = output_of(&input(&server, 1), "call_1");
+        assert_eq!(result["output"], NOT_CONNECTED);
+        for mcp in [own, other] {
+            assert!(!mcp.methods().contains(&"tools/call".to_owned()));
+        }
+    });
+}
+
+#[test]
+fn nobody_decides_on_a_call_whose_server_is_not_connected() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_answer("O", "K"),
+            calls("call_1", "tool_search"),
+            text_answer("O", "K"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let mcp = ciel().await;
+        connect(&thread, &mcp);
+        turn(&thread, "Hi.").await.0.unwrap();
+        thread.close().await.unwrap();
+
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        // Where another refusal would come before a question.
+        thread.set_mode(Mode::Plan);
+        let (result, seen) = turn(&thread, "Find.").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        assert!(!seen.contains(&Seen::Running("call_1".to_owned())));
+        let result = output_of(&input(&server, 2), "call_1");
+        assert_eq!(result["output"], NOT_CONNECTED);
     });
 }
 

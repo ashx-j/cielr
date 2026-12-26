@@ -1667,7 +1667,10 @@ impl Sink for Answering<'_> {
         Some(user::Reply {
             order: 1,
             by_user: true,
-            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+            answers: questions
+                .iter()
+                .map(|_| vec![user::Given::Chosen("jest".to_owned())])
+                .collect(),
         })
     }
 }
