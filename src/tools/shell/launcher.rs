@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -63,10 +63,16 @@ fn direct(launcher: &Path) -> Option<Command> {
 /// version of Git.
 pub fn check_when_idle() {
     static RUNS: AtomicBool = AtomicBool::new(false);
+    /// The file counts the tries too, but may be one that cielR cannot write.
+    static TRIES: AtomicU32 = AtomicU32::new(0);
     let mut unchecked = UNCHECKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if unchecked.is_none() || RUNS.swap(true, Ordering::Relaxed) {
+    if unchecked.is_none()
+        || TRIES.load(Ordering::Relaxed) >= LAUNCHER_CHECK_TRIES
+        || RUNS.swap(true, Ordering::Relaxed)
+    {
         return;
     }
+    TRIES.fetch_add(1, Ordering::Relaxed);
     let launcher = unchecked.take();
     spawn_local(async move {
         if let (Some(launcher), Ok(home)) = (launcher, identity::home()) {
@@ -79,7 +85,8 @@ pub fn check_when_idle() {
 
 const VERDICT_FILE: &str = "git-bash.json";
 
-/// What a comparison found.
+/// What a comparison found. When `compare` or `Git::variables` changes, add a field that has to be
+/// there, so that no older verdict counts.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 struct Verdict {
@@ -169,9 +176,10 @@ async fn compare(git: &Git, launcher: impl Fn() -> Command) -> io::Result<Option
     let root = git.root.to_str().unwrap_or_default();
     let (drive, folder) = root.split_at_checked(2).unwrap_or_default();
     let missing = format!(r"{folder}\none");
-    let cases: [[(&str, Option<&str>); 6]; 3] = [
+    let cases: [[(&str, Option<&str>); 7]; 3] = [
         [
-            ("HOME", Some(root)),
+            ("HOME", Some(drive)),
+            ("USERPROFILE", None),
             ("HOMEDRIVE", None),
             ("HOMEPATH", None),
             ("PLINK_PROTOCOL", Some("raw")),
@@ -182,6 +190,7 @@ async fn compare(git: &Git, launcher: impl Fn() -> Command) -> io::Result<Option
             ("HOME", None),
             ("HOMEDRIVE", Some(drive)),
             ("HOMEPATH", Some(folder)),
+            ("USERPROFILE", None),
             ("PLINK_PROTOCOL", None),
             ("MSYSTEM", None),
             ("EXEPATH", None),
@@ -190,6 +199,7 @@ async fn compare(git: &Git, launcher: impl Fn() -> Command) -> io::Result<Option
             ("HOME", None),
             ("HOMEDRIVE", Some(drive)),
             ("HOMEPATH", Some(&missing)),
+            ("USERPROFILE", Some(root)),
             ("PLINK_PROTOCOL", None),
             ("MSYSTEM", None),
             ("EXEPATH", None),
@@ -230,9 +240,12 @@ async fn compare(git: &Git, launcher: impl Fn() -> Command) -> io::Result<Option
     Ok(found)
 }
 
-/// The variables of a command that `bash` runs, its folder among them.
+/// The variables of a command that `bash` runs, its folder among them, and what bash takes for its
+/// own path and for `/`.
 async fn seen(mut bash: Command) -> io::Result<Vec<Vec<u8>>> {
-    bash.args(["-c", "/usr/bin/env -0"])
+    bash.args(["-c", "/usr/bin/env -0 && echo $0 $BASH && cd / && pwd -W"])
+        // The user's script would run once more for each start, and may set something else each time.
+        .env_remove("BASH_ENV")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -327,7 +340,7 @@ impl Git {
         let home = match get("HOME") {
             Some(home) => home,
             None => {
-                let home = home(&get)?;
+                let home = self.home(&get)?;
                 set.push(("HOME", home.clone()));
                 home
             }
@@ -339,35 +352,57 @@ impl Git {
         for folder in [
             self.root.join(system.to_ascii_lowercase()).join("bin"),
             self.root.join(r"usr\bin"),
-            Path::new(&home).join("bin"),
         ] {
             path.push(folder);
             path.push(";");
         }
+        // As the launcher joins them. `Path::join` makes `H:bin` of `H:`, which is another folder.
+        path.push(&home);
+        if !home.as_encoded_bytes().ends_with(b"\\") {
+            path.push(r"\");
+        }
+        path.push("bin;");
         path.push(get("PATH").unwrap_or_default());
         set.push(("PATH", path));
         Some(set)
     }
+
+    /// The home folder when `HOME` is not set.
+    fn home(&self, get: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+        if let Some(path) = get("HOMEPATH") {
+            let mut home = get("HOMEDRIVE").unwrap_or_default();
+            home.push(path);
+            let folder = Path::new(&home);
+            // The launcher does not take Windows' own folder, and a relative `folder` starts at that
+            // of the command.
+            let system32 =
+                (folder.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("system32"));
+            // A look at a network drive may take long, and only the launcher can be stopped then.
+            let system = get("SystemDrive").unwrap_or_default();
+            let near = [Path::new(&system), &self.root].map(drive);
+            if system32
+                || !folder.is_absolute()
+                || !(drive(folder).is_some() && near.contains(&drive(folder)))
+            {
+                return None;
+            }
+            if folder.is_dir() {
+                return Some(home);
+            }
+        }
+        get("USERPROFILE")
+    }
 }
 
-/// The home folder when `HOME` is not set.
-fn home(get: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
-    if let Some(path) = get("HOMEPATH") {
-        let mut home = get("HOMEDRIVE").unwrap_or_default();
-        home.push(path);
-        let folder = Path::new(&home);
-        // The launcher does not take Windows' own folder, and a relative `folder` starts at that of
-        // the command.
-        let system32 =
-            (folder.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("system32"));
-        if system32 || !folder.is_absolute() {
-            return None;
-        }
-        if folder.is_dir() {
-            return Some(home);
-        }
+/// The letter of the drive `path` is on.
+fn drive(path: &Path) -> Option<u8> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) => Some(letter.to_ascii_uppercase()),
+        _ => None,
     }
-    get("USERPROFILE")
 }
 
 #[cfg(test)]
@@ -385,6 +420,18 @@ mod tests {
             launcher,
             Git::of(launcher).expect("a Git whose launcher is known"),
         )
+    }
+
+    /// A Git with 2 files that Windows cannot start.
+    fn empty_git(scratch: &Scratch) -> (PathBuf, Git) {
+        let root = scratch.path("Git");
+        for file in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "").unwrap();
+        }
+        let launcher = root.join(r"bin\bash.exe");
+        let git = Git::of(&launcher).unwrap();
+        (launcher, git)
     }
 
     fn kept(file: &Path) -> Verdict {
@@ -468,6 +515,21 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_that_cannot_be_compared_starts_bash_after_3_tries() {
+        run_test(LIMIT, async {
+            let scratch = Scratch::new();
+            let (launcher, git) = empty_git(&scratch);
+            let file = scratch.path("git-bash.json");
+            for tries in 1..=LAUNCHER_CHECK_TRIES {
+                assert!(!file.exists() || !kept(&file).stands_for(&git));
+                check(&launcher, &file).await.unwrap();
+                assert_eq!((kept(&file).failures, kept(&file).system), (tries, None));
+            }
+            assert!(kept(&file).stands_for(&git));
+        });
+    }
+
+    #[test]
     fn a_git_behind_a_junction_goes_by_its_real_folder() {
         let (_, git) = installed();
         let scratch = Scratch::new();
@@ -486,25 +548,37 @@ mod tests {
     #[test]
     fn what_the_launcher_may_do_otherwise_is_left_to_it() {
         let scratch = Scratch::new();
+        let (launcher, git) = empty_git(&scratch);
         let root = scratch.path("Git");
-        for file in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
-            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
-            fs::write(root.join(file), "").unwrap();
-        }
-        let launcher = root.join(r"bin\bash.exe");
-        let git = Git::of(&launcher).unwrap();
-        let with = |set: &[(&str, &str)]| {
+        let variables = |set: &[(&str, &str)]| {
             let get = |name: &str| set.iter().find(|(other, _)| *other == name);
-            (git.variables("MINGW64", |name| get(name).map(|(_, value)| value.into()))).is_some()
+            git.variables("MINGW64", |name| get(name).map(|(_, value)| value.into()))
         };
+        let with = |set: &[(&str, &str)]| variables(set).is_some();
         assert!(with(&[("USERPROFILE", r"C:\home")]));
         assert!(!with(&[]));
         assert!(!with(&[("HOME", "")]));
         assert!(!with(&[
             ("HOMEDRIVE", "C:"),
-            ("HOMEPATH", r"\Windows\System32")
+            ("HOMEPATH", r"\Windows\System32"),
+            ("SystemDrive", "C:"),
+            ("USERPROFILE", r"C:\home"),
         ]));
         assert!(!with(&[("HOMEPATH", r"\home")]));
+        for (drive, path) in [("Q:", r"\home"), ("", r"\\server\home")] {
+            let home = [("HOMEDRIVE", drive), ("HOMEPATH", path)];
+            let user = [("SystemDrive", "C:"), ("USERPROFILE", r"C:\home")];
+            assert!(!with(&[home, user].concat()), "{drive}{path}");
+        }
+        for (home, bin) in [
+            ("Q:", r"Q:\bin;"),
+            (r"Q:\", r"Q:\bin;"),
+            ("Q:/me/", r"Q:/me/\bin;"),
+        ] {
+            let path = variables(&[("HOME", home)]).unwrap().pop().unwrap().1;
+            let path = path.into_string().unwrap();
+            assert!(path.ends_with(&format!(r"usr\bin;{bin}")), "{path}");
+        }
         fs::create_dir_all(root.join("etc")).unwrap();
         fs::write(root.join(r"etc\git-bash.config"), "MSYS=winsymlinks:lnk\n").unwrap();
         assert!(Git::of(&launcher).is_none());
