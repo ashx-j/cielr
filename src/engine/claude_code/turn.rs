@@ -1525,6 +1525,11 @@ impl<S: Sink> Turn<'_, S> {
             if let Input::Invalid { error, .. } = call.input {
                 return failure(error.clone());
             }
+            if let Callee::Mcp(found) = callee
+                && !found.connected
+            {
+                return toolbox::not_connected(call.name);
+            }
             let granted = match self.permitted(callee, call, check, cancel).await {
                 Ok(granted) => granted,
                 Err(refused) => return failure(refused),
@@ -1534,8 +1539,13 @@ impl<S: Sink> Turn<'_, S> {
                     call_id: call.call_id,
                 });
             }
-            let Callee::Own(tool) = callee else {
-                return (self.run_mcp(call, granted.grant.as_deref(), offering, cancel)).await;
+            let tool = match callee {
+                Callee::Own(tool) => tool,
+                Callee::Mcp(found) => {
+                    let grant = granted.grant.as_deref();
+                    return self.run_mcp(call, found, grant, offering, cancel).await;
+                }
+                Callee::Unknown => return toolbox::not_connected(call.name),
             };
             if tool.talks_to_user() {
                 let mode = self.thread.state.borrow().want.mode;
@@ -1585,12 +1595,13 @@ impl<S: Sink> Turn<'_, S> {
         output
     }
 
-    /// Runs a call of an MCP tool, with `grant` as in `toolbox::Call`. The tools a server lists
+    /// Runs a call of an MCP tool, with `found` and `grant` as in `toolbox::Call`. The tools a server lists
     /// after its `tool_search`, or a `find_tools` found, reach Claude Code before the call's result
     /// does, so the next model request names them.
     async fn run_mcp(
         &self,
         call: &ToolCall<'_>,
+        found: Found,
         grant: Option<&str>,
         mut offering: Offering,
         cancel: &CancelSignal,
@@ -1601,6 +1612,7 @@ impl<S: Sink> Turn<'_, S> {
             namespace: call.namespace.unwrap_or_default(),
             name: call.name,
             arguments: &arguments,
+            found,
             grant,
         };
         let output_dir = &thread.context.output_dir;
@@ -1639,8 +1651,9 @@ impl<S: Sink> Turn<'_, S> {
                 self.sink.ask(call.call_id, questions).await
             };
             let namespace = call.namespace.unwrap_or_default();
+            let for_good = self.sink.approves_for_good();
             tokio::select! {
-                approved = self.thread.mcp.approve(namespace, ask) => approved?,
+                approved = self.thread.mcp.approve(namespace, for_good, ask) => approved?,
                 () = cancel.cancelled() => return Err("Operation aborted".to_owned()),
             }
         }
