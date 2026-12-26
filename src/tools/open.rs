@@ -86,13 +86,14 @@ pub fn change(real: &Path) -> io::Result<File> {
 }
 
 /// Makes the folders that `path` leads through on its way to the resolved path `real`, as in
-/// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one outside of the folder that
-/// `real` is in, as `missing` in `missing/../folder/a.txt`.
+/// `missing/../a.txt`, where `create_dir_all` makes them. Fails for one that is neither in the
+/// folder of `real` nor around it, as `missing` in `missing/../folder/a.txt`. Which folders exist
+/// does not count, since that can change meanwhile.
 pub fn make_way(path: &Path, real: &Path) -> io::Result<()> {
-    let around = real.ancestors().skip(1).find(|folder| folder.is_dir());
+    let (around, _) = split(real)?;
     for folder in missing_folders(path)?.into_iter().rev() {
         let folder = super::real(folder)
-            .filter(|folder| around.is_some_and(|around| folder.starts_with(around)))
+            .filter(|folder| folder.starts_with(around) || around.starts_with(folder))
             .ok_or_else(|| {
                 let why = "the path goes through a missing folder and back";
                 io::Error::new(ErrorKind::NotFound, why)
@@ -893,13 +894,13 @@ mod tests {
         );
     }
 
-    /// A folder that a link to one outside of the project takes the place of. Nothing is made,
-    /// emptied or written there.
-    fn changes_stay_where_they_were_approved() {
+    /// A folder that a link to `outside` takes the place of. Nothing is made, emptied or written
+    /// there.
+    fn changes_stay_where_they_were_approved(outside: &str) {
         let scratch = Scratch::new();
         let ctx = scratch.context();
         let folder = scratch.path("project/folder");
-        let outside = scratch.path("outside");
+        let outside = scratch.path(outside);
         for folder in [&folder, &outside] {
             fs::create_dir_all(folder).unwrap();
             write_file(&folder.join("a.txt"), "before");
@@ -1002,7 +1003,12 @@ mod tests {
 
     #[test]
     fn a_link_swapped_in_leads_no_change_elsewhere() {
-        changes_stay_where_they_were_approved();
+        changes_stay_where_they_were_approved("outside");
+    }
+
+    #[test]
+    fn a_link_swapped_in_leads_no_change_to_another_folder_of_the_project() {
+        changes_stay_where_they_were_approved("project/other");
     }
 
     #[test]
@@ -1122,7 +1128,7 @@ mod tests {
             );
         }
         reads_stay_out_of_private_folders();
-        changes_stay_where_they_were_approved();
+        changes_stay_where_they_were_approved("outside");
         failed_writes_are_undone_where_they_were_approved();
     }
 
@@ -1195,21 +1201,25 @@ mod tests {
         }
     }
 
-    /// `create_dir_all` would make `missing`, which is outside of the folder that the call is for.
+    /// `create_dir_all` would make the first folder, which is outside of the one the call is for.
     #[cfg(unix)]
     #[test]
     fn a_way_through_a_missing_folder_outside_fails_with_its_reason() {
         let scratch = Scratch::new();
         fs::create_dir(scratch.path("folder")).unwrap();
         write_file(&scratch.path("folder/a.txt"), "before");
-        let arguments = json!({"path": "missing/../folder/a.txt", "content": "after"});
-        let input = Input::parse(find("write"), &arguments.to_string());
         let ctx = scratch.context();
-        let output = change(input, &MayChange::Anything, &ctx, &CancelSignal::default());
-        let why = "the path goes through a missing folder and back";
-        let text = crate::tools::test_support::text(&output);
-        assert_eq!(text, format!("Could not write missing/../folder/a.txt: {why}"));
-        assert!(!scratch.path("missing").exists());
+        for name in ["missing/../folder/a.txt", "missing/../missing2/new"] {
+            let arguments = json!({"path": name, "content": "after"});
+            let input = Input::parse(find("write"), &arguments.to_string());
+            let output = change(input, &MayChange::Anything, &ctx, &CancelSignal::default());
+            let why = "the path goes through a missing folder and back";
+            let text = crate::tools::test_support::text(&output);
+            assert_eq!(text, format!("Could not write {name}: {why}"));
+            for folder in ["missing", "missing2"] {
+                assert!(!scratch.path(folder).exists(), "{name}: {folder}");
+            }
+        }
         let kept = fs::read_to_string(scratch.path("folder/a.txt")).unwrap();
         assert_eq!(kept, "before");
     }
@@ -1246,7 +1256,7 @@ mod tests {
             "missing/../other",
             "missing2/../new2",
             "a/b/../../other",
-            "a2/../b2/new",
+            "x/y/way/../new",
             "folder/../other",
             "link/../other",
             "link/../new",
