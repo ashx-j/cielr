@@ -218,13 +218,16 @@ def refuse(code):
 
 # ---------------------------------------------------------------- the client
 
+slow_ends = []
+
+
 class Wrong(Exception):
     pass
 
 
 class Cielr:
     def __init__(self, binary, port, mode):
-        self.dir = tempfile.mkdtemp(prefix="play-", dir="/tmp")
+        self.dir = tempfile.mkdtemp(prefix="play-", dir=os.environ.get("PLAY_IN", "/tmp"))
         for folder in ("home", "user", "work", "claude", "tmp"):
             os.mkdir(f"{self.dir}/{folder}")
         # A made-up sign-in, as the tests of the Claude route write it.
@@ -377,12 +380,22 @@ class Cielr:
 
     def finish(self, what, limit):
         """Waits for the exit of cielR, and for all that it ever started to be gone."""
-        started = time.monotonic()
+        started, claude = time.monotonic(), self.claude()[:1]
+        started, seen_end = time.monotonic(), None
         while (code := self.child.poll()) is None:
+            if claude and not seen_end:
+                try:
+                    state = open(f"/proc/{claude[0]}/stat").read().rsplit(")", 1)[1].split()[0]
+                except OSError:
+                    state = "X"
+                if state in "ZX":
+                    seen_end = time.monotonic() - started
             if time.monotonic() - started > limit:
                 raise Wrong(f"cielR still runs {limit} s after {what}")
             time.sleep(0.001)
         self.times[f"exit after {what}"] = time.monotonic() - started
+        if self.times[f"exit after {what}"] > 0.1:
+            slow_ends.append((self.name, round(1000 * self.times[f"exit after {what}"]), round(1000 * seen_end) if seen_end else None))
         left = lambda: [pid for pid in self.ever if not gone(pid)]
         end = started + 2
         while left() and time.monotonic() < end:
@@ -544,6 +557,7 @@ def main():
                 c = None
                 try:
                     c = Cielr(binaries[name], port, mode)
+                    c.name = name
                     play(c)
                     said = " // ".join(c.said)
                 except Exception as error:
@@ -593,6 +607,8 @@ def main():
         bad += not (same and clean)
         print(f"  -> {'SAME' if same else 'DIFFERENT'}, {'clean' if clean else 'NOT CLEAN'}")
     print(f"\n{bad} of {len(SITUATIONS)} situations differ or are not clean")
+    for name in sorted(binaries):
+        print(f"slow ends of {name}, (cielR, Claude Code) in ms:", [one[1:] for one in slow_ends if one[0] == name])
     print("requests:", dict(seen), "refused hosts:", dict(refused))
 
 
