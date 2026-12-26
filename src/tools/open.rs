@@ -761,6 +761,8 @@ mod os {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
 
     use ignore::overrides::Override;
@@ -777,31 +779,34 @@ mod tests {
         while_moved(|| swap(a, b), calls);
     }
 
-    /// Runs `swap`, which says whether it did something, and `calls` again and again.
+    /// Runs `swap`, which says whether it did something, and `calls` again and again. A slow machine
+    /// gets more time, until both ran often enough to meet.
     fn while_moved(swap: impl Fn() -> bool + Sync, mut calls: impl FnMut(usize)) {
+        let start = Instant::now();
+        let time = Duration::from_millis(if cfg!(windows) { 5000 } else { 1500 });
+        let [called, swapped] = [const { AtomicUsize::new(0) }; 2];
         // Both sides look at the clock, so a call that fails the test leaves no thread behind.
-        let time = if cfg!(windows) { 5000 } else { 1500 };
-        let end = Instant::now() + Duration::from_millis(time);
+        let goes_on = || {
+            let took = start.elapsed();
+            let few = called.load(Relaxed) <= 10 || swapped.load(Relaxed) <= 10;
+            took < time || few && took < Duration::from_secs(60)
+        };
         std::thread::scope(|scope| {
-            let swapping = scope.spawn(|| {
-                let mut swaps = 0;
-                while Instant::now() < end {
-                    swaps += usize::from(swap());
+            scope.spawn(|| {
+                while goes_on() {
+                    swapped.fetch_add(usize::from(swap()), Relaxed);
                 }
-                swaps
             });
-            let mut call = 0;
-            while Instant::now() < end {
-                calls(call);
-                call += 1;
+            while goes_on() {
+                calls(called.fetch_add(1, Relaxed));
                 if cfg!(windows) {
                     // It moves no folder with an open file in it, and a fast machine always has one.
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            let swaps = swapping.join().unwrap();
-            assert!(call > 10 && swaps > 10, "{call} calls, {swaps} swaps");
         });
+        let (calls, swaps) = (called.into_inner(), swapped.into_inner());
+        assert!(calls > 10 && swaps > 10, "{calls} calls, {swaps} swaps");
     }
 
     #[cfg(target_os = "linux")]
@@ -822,7 +827,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn swap(a: &Path, b: &Path) -> bool {
         let aside = a.with_extension("aside");
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(60);
         for (from, to) in [(a, &*aside), (b, a), (a, b), (&*aside, a)] {
             while let Err(error) = fs::rename(from, to) {
                 // A write made the folder again while it was away.
@@ -1000,7 +1005,7 @@ mod tests {
             &folder.join("a.txt"),
             "x".to_owned() + &"line\n".repeat(100_000),
         );
-        let made_again = std::sync::atomic::AtomicUsize::new(0);
+        let made_again = AtomicUsize::new(0);
         let move_away = || {
             // Windows refuses while the file is open.
             if fs::rename(&folder, &aside).is_err() {
@@ -1009,7 +1014,7 @@ mod tests {
             // Longer than an edit takes, so one that began before ends in here.
             std::thread::sleep(Duration::from_millis(10));
             if folder.exists() {
-                made_again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                made_again.fetch_add(1, Relaxed);
             }
             while fs::rename(&aside, &folder).is_err() {
                 let _ = fs::remove_dir_all(&folder);
@@ -1127,8 +1132,8 @@ mod tests {
         assert_eq!(holds(&scratches[0]), holds(&scratches[1]));
     }
 
-    /// Windows takes such a name for another one, and `NtCreateFile` would make it as it is. Windows
-    /// 11 makes `aux`.
+    /// Windows takes such a name for another one, and `NtCreateFile` would make it as it is.
+    /// Windows 11 makes `aux`.
     #[cfg(windows)]
     #[test]
     fn a_folder_with_a_name_that_windows_changes_is_not_made() {
