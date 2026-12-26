@@ -7,10 +7,11 @@ use std::borrow::Cow;
 use serde_json::value::to_raw_value;
 
 use super::agent::{
-    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ToolCall, ToolCallContent,
+    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ResultBlock, ToolCall, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use super::common::{ContentBlock, ToolCallId};
+use super::common::ToolCallId;
+use super::json::ImageBytes;
 use crate::approvals::{json_string, path_text};
 use crate::engine;
 use crate::session::record;
@@ -80,8 +81,8 @@ pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
         content: Some(match exit.output.is_empty() {
             true => Vec::new(),
             false => vec![ToolCallContent::Content {
-                content: ContentBlock::Text {
-                    text: Cow::Borrowed(&exit.output),
+                content: ResultBlock::Text {
+                    text: exit.output.as_str().into(),
                 },
             }],
         }),
@@ -107,11 +108,11 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> 
             .iter()
             .map(|content| ToolCallContent::Content {
                 content: match content {
-                    Content::Text(text) => ContentBlock::Text {
-                        text: Cow::Borrowed(text),
+                    Content::Text(text) => ResultBlock::Text {
+                        text: text.as_str().into(),
                     },
-                    Content::Image { mime_type, data } => ContentBlock::Image {
-                        data: Cow::Borrowed(data),
+                    Content::Image { mime_type, data } => ResultBlock::Image {
+                        data: ImageBytes(Cow::Borrowed(data)),
                         mime_type: Cow::Borrowed(mime_type),
                     },
                 },
@@ -216,11 +217,17 @@ pub fn quoted(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
-    use super::{title, tool_call};
+    use base64::Engine as _;
+
+    use super::{done, title, tool_call};
+    use crate::acp::agent::SessionUpdate;
+    use crate::acp::json;
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
-    use crate::tools::{Input, find};
+    use crate::image::BASE64;
+    use crate::tools::{Content, Input, ToolOutput, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
         title(&call(name, &Input::parse(find(name), arguments)))
@@ -286,6 +293,50 @@ mod tests {
             tool_call(&card_call).title,
             r#"Write a/x (resolves to "/w/b)\u0020(not approved by the reviewer: Fine/x", outside the project)"#
         );
+    }
+
+    #[test]
+    fn a_result_is_written_as_serde_json_does() {
+        let mut state = 7u64;
+        let mut below = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        for _ in 0..500 {
+            let (mut output, mut blocks) = (ToolOutput::default(), Vec::new());
+            for _ in 0..below(4) {
+                const PIECES: [&str; 7] = ["plain ", "\"", "\\", "\n", "\u{1}", "é🦀", "\u{7f}"];
+                let pieces = below(300);
+                let text: String = (0..pieces).map(|_| PIECES[below(PIECES.len())]).collect();
+                let json = serde_json::to_string(&text).unwrap();
+                blocks.push(match below(2) {
+                    0 => {
+                        output.content.push(Content::Text(text));
+                        format!(r#"{{"type":"text","text":{json}}}"#)
+                    }
+                    _ => {
+                        let data = BASE64.encode(&text);
+                        output.content.push(Content::Image {
+                            mime_type: "image/png",
+                            data: Arc::new(text.into()),
+                        });
+                        format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#)
+                    }
+                });
+            }
+            let blocks: Vec<_> = (blocks.iter())
+                .map(|block| format!(r#"{{"type":"content","content":{block}}}"#))
+                .collect();
+            let expected = format!(
+                r#"{{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{}]}}"#,
+                blocks.join(",")
+            );
+            let update = SessionUpdate::ToolCallUpdate(done("call_1", &output));
+            let written = json::to_vec(&update, &update.long());
+            assert_eq!(String::from_utf8(written).unwrap(), expected);
+        }
     }
 
     #[test]
