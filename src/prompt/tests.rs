@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::catalog::{Catalog, Expanded};
+#[cfg(unix)]
+use super::environment::checkout;
 use super::environment::{Head, environment, git_head};
 use super::frontmatter::{self, Frontmatter};
 use super::instructions::without_verbatim_prefix;
@@ -402,8 +404,65 @@ fn a_worktree_head_is_read_through_its_gitdir_file() {
         git_head(&tmp.dir("other")),
         Some(Head::Detached(detached.into()))
     );
+    tmp.write("main/.git/modules/sub/HEAD", "ref: refs/heads/sub\n");
+    tmp.write("main/sub/.git", "gitdir: ../.git/modules/sub\n");
+    assert_eq!(
+        git_head(&tmp.dir("main/sub")),
+        Some(Head::Branch("sub".into()))
+    );
     let text = environment(&tmp.dir("other"), "sh", UNIX_EPOCH);
     assert!(text.contains("git branch: none, HEAD is detached at 0fa1cff\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_head_that_is_a_pipe_or_has_no_end_is_unknown() {
+    use crate::tools::test_support::{in_time, make_pipe};
+
+    let zero = |path: &Path| std::os::unix::fs::symlink("/dev/zero", path).unwrap();
+    for make in [make_pipe, zero] {
+        for file in [
+            "repo/.git/HEAD",
+            "repo/.git",
+            "main/.git/worktrees/wt/HEAD",
+            "main/.git/worktrees/wt/gitdir",
+        ] {
+            let tmp = TempDir::new();
+            tmp.write("wt/.git", "gitdir: ../main/.git/worktrees/wt");
+            let path = tmp.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            make(&path);
+            let cwd = tmp.dir(match file.starts_with("repo") {
+                true => "repo",
+                false => "wt",
+            });
+            let of = cwd.canonicalize().unwrap();
+            let (head, checkout) = in_time(move || (git_head(&cwd), checkout(&cwd)));
+            assert_eq!(head, Some(Head::Unknown), "{file}");
+            // The folder counts as the one of no other repository.
+            let own = [of.clone(), of.join(".git")];
+            assert!(own.contains(&checkout), "{file} {checkout:?}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_worktree_leads_only_to_a_drive() {
+    let tmp = TempDir::new();
+    tmp.write("main/HEAD", "ref: refs/heads/topic");
+    let main = tmp.0.join("main");
+    let (drive, rest) = main.to_str().unwrap().split_at(2);
+    let share = format!("{}$", &drive[..1]);
+    for (start, expected) in [
+        (drive.to_owned(), Head::Branch("topic".into())),
+        (format!(r"\\localhost\{share}"), Head::Unknown),
+        (format!(r"\\?\UNC\localhost\{share}"), Head::Unknown),
+        (format!(r"\\.\{drive}"), Head::Unknown),
+    ] {
+        tmp.write("wt/.git", &format!("gitdir: {start}{rest}"));
+        assert_eq!(git_head(&tmp.0.join("wt")), Some(expected), "{start}");
+    }
 }
 
 #[test]
