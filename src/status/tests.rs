@@ -9,6 +9,7 @@ use super::{ClaudeEnv, Route, Sources, document, refresh};
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::auth::testkit::FakeOAuth;
+use crate::identity::terminal_command;
 use crate::limits;
 use crate::model::testkit::{FakeServer, Part, Reply, run};
 use crate::tools::test_support::Scratch;
@@ -308,12 +309,10 @@ fn signed_out_keeps_the_last_good_models() {
         )
         .await;
         assert_eq!(doc["state"], "signed_out");
+        let detail = doc["detail"].as_str().unwrap();
         assert!(
-            doc["detail"]
-                .as_str()
-                .unwrap()
-                .contains("`cielr login chatgpt`"),
-            "{doc}"
+            detail.contains(&terminal_command("login chatgpt")),
+            "{detail}"
         );
         assert_eq!(doc["models"], json!([]));
 
@@ -370,7 +369,10 @@ fn plan_use_off_is_unavailable() {
         assert_eq!(doc["state"], "unavailable");
         let detail = doc["detail"].as_str().unwrap();
         assert!(detail.contains("plan use is off"), "{detail}");
-        assert!(detail.contains("`cielr login chatgpt`"), "{detail}");
+        assert!(
+            detail.contains(&terminal_command("login chatgpt")),
+            "{detail}"
+        );
         assert!(server.seen().is_empty());
     });
 }
