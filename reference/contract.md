@@ -177,6 +177,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 - Every failed request has the code `-32000` ("ACP: errors").
+- The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`.
 
 ## ACP: config options
@@ -319,6 +320,8 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `ask` | cielR sends `session/request_permission` before every `bash`, `bash_stop`, `write` and `edit` call and before every call to a user MCP server, with the tool call's `kind` and `locations` and the options `allow_once`, `allow_always` and `reject_once`. The read-only tools, web search, `mcp.find_tools`, and Ciel's own MCP tools never ask. A rejected call reaches the model as a failed tool result. |
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
 | `plan` | `write`, `edit`, `bash` with `background`, `bash_stop`, user MCP tools and `mcp.find_tools` are refused without asking. That holds too when the user allows such a call after switching to `plan` while its request was open. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
+
+**The change in the request.** Other clients than Ciel may not show `rawInput`, so for them the `toolCall` of the request for a `write` or `edit` also has `content`: one `diff` for each replacement of an `edit`, and one `diff` of the whole file for a `write`. When the file that a `write` replaces is over 256 KiB, no text or private ("Environment"), its `oldText` is `null`, and a text says that the file is there.
 
 **`allow_always`** lasts until the session is released. A resumed session and a fork start without any. A `session/resume` of a session that is still open in the process ends them too. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
 

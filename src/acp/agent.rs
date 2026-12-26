@@ -382,6 +382,9 @@ pub struct ToolCall<'a> {
     pub locations: Vec<ToolCallLocation<'a>>,
     #[cfg_attr(test, serde(deserialize_with = "raw_json"))]
     pub raw_input: RawJson<'a>,
+    /// Only in a permission request, and not for Ciel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<ToolCallContent<'a>>,
 }
 
 /// A tool call's `kind`, by tool as the contract's table gives it.

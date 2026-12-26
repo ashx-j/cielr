@@ -840,6 +840,9 @@ impl<T: Thread + 'static> Session<T> {
             kind,
         };
         let mut tool_call = cards::tool_call(call);
+        if !self.peer.client.get().ciel {
+            tool_call.content = cards::asked_change(call).await;
+        }
         let title = tool_call.title.to_mut();
         let changed = self.answers.borrow().changed_since(mode, call);
         if !changed.is_empty() {

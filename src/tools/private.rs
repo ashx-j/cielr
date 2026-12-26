@@ -60,7 +60,8 @@ impl Private {
         Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
-    /// The private paths for the files a prompt loads, but for the `allowed` ones.
+    /// The private paths for the files a prompt loads, but for the `allowed` ones, and for a file that
+    /// a permission request shows.
     pub fn of_prompt(allowed: &[PathBuf]) -> Private {
         Private::new(&private_paths(), allowed)
     }

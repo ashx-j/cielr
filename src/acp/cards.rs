@@ -3,6 +3,9 @@
 //! title.
 
 use std::borrow::Cow;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 
 use serde_json::value::to_raw_value;
 
@@ -11,11 +14,13 @@ use super::agent::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use super::common::{ContentBlock, ToolCallId};
+use super::json::LongText;
 use crate::approvals::{json_string, path_text};
 use crate::engine;
+use crate::limits::ASKED_OLD_TEXT_MAX_BYTES;
 use crate::session::record;
 use crate::tools::background::Exit;
-use crate::tools::{Content, Input, ToolOutput, same_path};
+use crate::tools::{Content, Input, Private, ToolOutput, same_path};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
 /// request. With the call's `target`, the title says when it is outside the project or hidden.
@@ -36,7 +41,59 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
             .into_iter()
             .collect(),
         raw_input: Cow::Owned(to_raw_value(call.input).expect("arguments always serialize")),
+        content: Vec::new(),
     }
+}
+
+/// The change a `write` or `edit` asks for, which a client that shows no `rawInput` needs in the
+/// permission request: each replacement of an `edit`, and the whole file of a `write`.
+pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallContent<'a>> {
+    let Some(path) = call.location else {
+        return Vec::new();
+    };
+    match call.input {
+        Input::Edit(args) => (args.edits.iter())
+            .map(|edit| ToolCallContent::diff(path, Some(&edit.old_text), &edit.new_text))
+            .collect(),
+        Input::Write(args) => {
+            let file = path.to_owned();
+            let old = tokio::task::spawn_blocking(move || old_text(&file)).await;
+            let (old_text, unshown) = match old.unwrap_or(Err(())) {
+                Ok(old_text) => (old_text, false),
+                Err(()) => (None, true),
+            };
+            let mut content = vec![ToolCallContent::Diff {
+                path: path.to_string_lossy(),
+                old_text: old_text.map(|text| LongText(text.into())),
+                new_text: LongText(Cow::Borrowed(&args.content)),
+            }];
+            if unshown {
+                content.push(ToolCallContent::Content {
+                    content: ContentBlock::Text {
+                        text: "This replaces a file whose present text is not shown.".into(),
+                    },
+                });
+            }
+            content
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The text of the file that a `write` to `path` replaces, `None` without one. Fails for a file that
+/// cannot be shown, such as a private one, whose write fails after the question. It blocks.
+fn old_text(path: &Path) -> Result<Option<String>, ()> {
+    if Private::of_prompt(&[]).denies(path) {
+        return Err(());
+    }
+    let meta = match fs::metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        meta => meta.map_err(|_| ())?,
+    };
+    if !meta.is_file() || meta.len() > ASKED_OLD_TEXT_MAX_BYTES {
+        return Err(());
+    }
+    fs::read_to_string(path).map(Some).map_err(|_| ())
 }
 
 /// The `tool_call_update` that starts a call running.
@@ -215,11 +272,16 @@ pub fn quoted(json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::Value;
 
     use super::{title, tool_call};
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
+    use crate::tools::test_support::{Scratch, run_test};
     use crate::tools::{Input, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
@@ -253,6 +315,24 @@ mod tests {
         );
         assert_eq!(title_of("grep", r#"{"pattern":"fn main"}"#), "grep fn main");
         assert_eq!(title_of("web", "{}"), "cielr.web");
+    }
+
+    #[test]
+    fn a_write_that_is_asked_for_says_when_the_old_text_is_not_shown() {
+        let scratch = Scratch::new();
+        let asked = |path: &Path| {
+            let input = Input::parse(find("write"), r#"{"path":"a","content":"new"}"#);
+            let mut card_call = call("write", &input);
+            card_call.location = Some(path);
+            let content = run_test(Duration::from_secs(5), super::asked_change(&card_call));
+            serde_json::from_slice::<Value>(&crate::acp::json::to_vec(&content, 0)).unwrap()
+        };
+        let new = asked(&scratch.path("new"));
+        assert_eq!((&new[0]["oldText"], new.get(1)), (&Value::Null, None));
+        fs::write(scratch.path("binary"), [0xff]).unwrap();
+        let binary = asked(&scratch.path("binary"));
+        assert_eq!(binary[0]["oldText"], Value::Null);
+        assert_eq!(binary[1]["content"]["type"], "text", "{binary}");
     }
 
     #[test]

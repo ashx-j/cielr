@@ -86,6 +86,7 @@ fn replay_new_and_prompt() {
 #[test]
 fn replay_permission_granted() {
     replay("permission-granted");
+    replay("plain/permission-edit");
 }
 
 #[test]
@@ -2912,6 +2913,28 @@ fn a_server_named_ciel_that_another_client_sends_runs_no_tool_without_asking() {
         acp.end().await;
         let called = |seen: &crate::mcp::testkit::Seen| seen.method() == "tools/call";
         assert!(!mcp.seen().iter().any(called));
+    });
+}
+
+#[test]
+fn a_permission_request_shows_no_private_file() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = json!([{"name": "write", "arguments":
+            {"path": scratch.home().join("auth.json"), "content": "{}"}}]);
+        let replies = vec![calls_reply(0, write), text_reply("Fine.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Write it.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let content = &asked["params"]["toolCall"]["content"];
+        assert_eq!(content[0]["oldText"], Value::Null, "{asked}");
+        assert_eq!(content[1]["type"], "content", "{asked}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
     });
 }
 
