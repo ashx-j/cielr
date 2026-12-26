@@ -244,8 +244,9 @@ def create(body):
     if m := re.search(rb',"previous_response_id":"([^"]*)","input":\[', body): return body[:m.start()], m[1].decode(), body[m.end():-2]
     settings, _, items = body.partition(b',"input":[{"role":"developer"'); return settings, None, b'{"role":"developer"' + items[:-2]
 def say(c, ev):
-    d = json.dumps(ev).encode(); n = len(d)
-    with c.lock: c.sendall((b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big"))) + d)
+    with c.lock: c.sendall(message_of(ev))
+def message_of(ev):
+    d = json.dumps(ev).encode(); n = len(d); return b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big")) + d
 def frame(ev):
     d = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
     return b"%x\r\n%s\r\n" % (len(d), d) + (b"0\r\n\r\n" if ev["type"] == "response.completed" else b"")

@@ -297,15 +297,18 @@ class Paced(lab.Model):
         self.notes = l.dir / "left.json"
         self.pid = os.fork()
         if self.pid: return
-        try: os.sched_setaffinity(0, SERVER); self.script = [None]; super().accept()
+        try: os.sched_setaffinity(0, SERVER); self.script = [[{"text": "warm"}], ()]; super().accept()
         finally: os._exit(1)
 
-    def answer(self, c, _):
+    def answer(self, c, items, *say):
+        """The first answer is short, so that a client with a WebSocket has it open for the second."""
+        if items: return super().answer(c, items, *say)
+        frame = lab.message_of if say else lab.frame
         text = "".join(self.pieces)
         first, *_, last, done, completed = lab.events([{"text": text}], 1)
         added = {"type": "response.output_item.added", "output_index": 0, "item_id": "i1_0", "item": {**done["item"], "content": []}}
-        for ev in first, added: c.sendall(lab.frame(ev))
-        frames, left, kinds = [lab.frame({**last, "delta": p}) for p in self.pieces], [], []
+        for ev in first, added: c.sendall(frame(ev))
+        frames, left, kinds = [frame({**last, "delta": p}) for p in self.pieces], [], []
         at, i = time.monotonic() + 0.05, 0
         for name, (groups, size, wait) in {"warm": (100, 1, 0.004), **self.PATTERNS}.items():
             for _ in range(groups):
@@ -318,14 +321,15 @@ class Paced(lab.Model):
                     if name == "pause" and n < size - 1: time.sleep(0.004)
         time.sleep(0.05)
         self.notes.write_text(json.dumps([left, kinds]))
-        for ev in done, completed: c.sendall(lab.frame(ev))
+        for ev in done, completed: c.sendall(frame(ev))
+        return "", []
 
 
 def delay(l, _):
-    usual, l.model = l.model, Paced(); l.model.fork(l)
+    usual, l.model = l.model, Paced(); l.model.sockets = usual.sockets; l.model.fork(l)
     mine = os.sched_getaffinity(0)
     try:
-        x = l.open(); time.sleep(0.2)
+        x = l.open(); x.ask([]); x.wait(); time.sleep(0.2)
         fd = x.p.stdout.fileno(); os.set_blocking(fd, False); x.p.stdout.read(); os.set_blocking(fd, True)
         os.sched_setaffinity(0, CLIENT & mine or mine)
         x.ask([]); got = []
