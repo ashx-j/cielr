@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy: { max-parallel: 2, matrix: { include: [{ n: s7, sha: 37d3b5444c6c69f05e0e6bbd981cf0c87dafc25b }, { n: new, sha: 02fd6692c33384b7f46852a56ad860c902fa889e }, { n: new-lines, sha: 02fd6692c33384b7f46852a56ad860c902fa889e }] } }
+    strategy: { max-parallel: 2, matrix: { include: [{ n: s7, sha: 37d3b5444c6c69f05e0e6bbd981cf0c87dafc25b }, { n: new, sha: e4a553691c21260a5094cea76bfc7b5598f145d3 }, { n: new-lines, sha: e4a553691c21260a5094cea76bfc7b5598f145d3 }] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
