@@ -605,11 +605,15 @@ fn a_connection_whose_event_stream_ends_after_the_answer_is_used_again() {
             let head =
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked";
             let chunk = format!("{head}\r\n\r\n{:x}\r\n{event}\r\n", event.len());
-            stream.write_all(chunk.as_bytes()).unwrap();
+            let mut rest = chunk.into_bytes();
             if message["method"] == "tools/call" {
+                stream.write_all(&rest).unwrap();
                 answers.recv().unwrap();
+                rest.clear();
             }
-            stream.write_all(b"0\r\n\r\n").unwrap();
+            // The start of the session waits for no end, so that comes in 1 piece with the answer.
+            rest.extend(b"0\r\n\r\n");
+            stream.write_all(&rest).unwrap();
         }
     });
     run(LIMIT, async {
