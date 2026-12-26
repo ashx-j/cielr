@@ -392,17 +392,18 @@ impl Client {
                     self.name
                 )));
             }
+            let credentials = self.secrets.credentials();
             for tool in page.tools {
                 match serde_json::from_str::<Tool>(tool.get()) {
-                    Ok(tool) if self.secrets.hide_credentials(tool.name.clone()) != tool.name => {
+                    Ok(tool) if credentials.hide(tool.name.clone()) != tool.name => {
                         super::warn(&format!(
                             "leaving out a tool of MCP server {} whose name holds a credential of its entry",
                             self.name
                         ))
                     }
                     Ok(tool) => tools.push(Tool {
-                        description: (tool.description).map(|d| self.secrets.hide_credentials(d)),
-                        input_schema: self.secrets.hide_credentials_in_schema(tool.input_schema),
+                        description: (tool.description).map(|d| credentials.hide(d)),
+                        input_schema: credentials.hide_in_schema(tool.input_schema),
                         ..tool
                     }),
                     Err(error) => super::warn(&format!(
@@ -441,16 +442,15 @@ impl Client {
         let result: CallResult = self
             .request(Kind::Call(sent), "tools/call", &params, self.timing.call)
             .await?;
-        let secrets = &self.secrets;
+        let credentials = self.secrets.credentials();
         let content = result.content.into_iter().map(|content| match content {
-            Content::Text(text) => Content::Text(secrets.hide_credentials(text)),
-            Content::Other(raw) => Content::Other(secrets.hide_credentials_in(raw)),
+            Content::Text(text) => Content::Text(credentials.hide(text)),
+            Content::Other(raw) => Content::Other(credentials.hide_in(raw)),
             image => image,
         });
         Ok(CallResult {
             content: content.collect(),
-            structured_content: (result.structured_content)
-                .map(|json| secrets.hide_credentials_in(json)),
+            structured_content: (result.structured_content).map(|json| credentials.hide_in(json)),
             is_error: result.is_error,
         })
     }
