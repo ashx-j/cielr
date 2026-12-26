@@ -9,9 +9,10 @@ env:
   GH_TOKEN: "${{ github.token }}"
 defaults: { run: { shell: bash } }
 jobs:
-  test:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy: { max-parallel: 2, matrix: { include: [{ n: s7, sha: 37d3b5444c6c69f05e0e6bbd981cf0c87dafc25b }, { n: new, sha: 02fd6692c33384b7f46852a56ad860c902fa889e }, { n: new-lines, sha: 02fd6692c33384b7f46852a56ad860c902fa889e }] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -20,13 +21,18 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "cbaba9c3d595b21ea0695b82ce5147a12595b947"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "${{ matrix.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
-          cd /tmp/src; cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-          CIELR_SKIP_CLAUDE_TESTS=1 cargo test --locked > /tmp/test.txt 2>&1 || { grep -E "^error|panicked|FAILED" -A6 /tmp/test.txt | head -150; exit 1; }; grep "^test result" /tmp/test.txt
-  record:
-
+          cd /tmp/src; export CARGO_PROFILE_RELEASE_STRIP=none; n=${{ matrix.n }}; case $n in *lines) export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only;; esac
+          cargo rustc --bin cielr --release --locked --target $TARGET --message-format json -- -C link-arg=-Wl,--print-map -W linker-messages > /tmp/build.json
+          python3 -c "import json;print(''.join(m['message']['message'] for m in map(json.loads,open('/tmp/build.json')) if m['reason']=='compiler-message' and m['message']['message'].startswith('linker stdout')))" > /tmp/out/$n.map
+          cp target/$TARGET/release/cielr /tmp/out/$n.sym; strip -o /tmp/out/$n /tmp/out/$n.sym
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.n }}", path: /tmp/out, retention-days: 7 }
+  look:
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -37,14 +43,13 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "cbaba9c3d595b21ea0695b82ce5147a12595b947"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "${{ github.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
-          sudo apt-get -qq update && sudo apt-get -qq install valgrind >/dev/null; npm install -g @anthropic-ai/claude-code@2.1.322
-          export CIELR_CLAUDE_PATH=$(realpath $(which claude)); cd /tmp/src
-          python3 -B scripts/layout/layout.py record > /tmp/out/record.log 2>&1 || { tail -40 /tmp/out/record.log; cp target/layout/*.log /tmp/out/; exit 1; }
-          cat /tmp/out/record.log; cp scripts/layout/order.txt /tmp/out/; export CARGO_PROFILE_RELEASE_STRIP=none
-          cargo build --release --locked --target $TARGET 2>&1 | tail -3; cp target/$TARGET/release/cielr /tmp/out/new.sym; strip -o /tmp/out/new /tmp/out/new.sym
+          mkdir -p /tmp/bin; touch /tmp/bin/x; for n in s7 new new-lines; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D /tmp/bin; done; chmod +x /tmp/bin/*; cd /tmp/lab
+          C=climb/cold; O=/tmp/out
+          for b in /tmp/bin/*.sym; do n=$(basename $b .sym); python3 -B $C/blocks.py $b $O/$n.blocks.json at_empty at_first at_turn at_long; { echo "=== $n"; python3 $C/cov.py $O/$n.blocks.json at_turn 0; } | tee -a $O/cov.txt; done
+          for p in at_turn at_long; do python3 $C/lines.py /tmp/bin/new-lines.sym $O/new-lines.blocks.json $p /tmp/lines.json; python3 $C/lines_report.py /tmp/lines.json > $O/lines-$p.txt; done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "record", path: /tmp/out, retention-days: 7 }
+        with: { name: "look", path: /tmp/out, retention-days: 7 }
