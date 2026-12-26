@@ -647,10 +647,6 @@ fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::E
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
-/// The result of a write whose path led elsewhere once it was approved.
-const MOVED: &str =
-    "The path leads to another file than when this call was approved, so it did not run.";
-
 /// Where a `write` or `edit` of `location` in a thread of `cwd` lands as the file system is now.
 /// `Ok(None)` for a call without a location, such as `bash`. Fails for a path that leads nowhere.
 async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>, String> {

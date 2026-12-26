@@ -18,10 +18,11 @@
 //! cannot be confined this way. `cielr run --read-only` does not offer it.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
-use super::ToolContext;
+use super::{ToolContext, open};
 use crate::{identity, limits};
 
 /// Codex's variable that moves `~/.codex`.
@@ -37,8 +38,8 @@ const PROCESS_FILES: [&str; 3] = ["environ", "mem", "cmdline"];
 pub struct Private {
     /// The private paths, resolved.
     denied: Vec<PathBuf>,
-    /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved. A
-    /// walk resolves only an entry with one of these names.
+    /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved, each
+    /// once as `folded`. A walk resolves only an entry with one of these names.
     names: Vec<OsString>,
     /// The files and folders inside private paths that stay readable, resolved.
     allowed: Vec<PathBuf>,
@@ -70,15 +71,23 @@ impl Private {
         Private::new(private_paths(), allowed)
     }
 
+    /// Only `folder` is private.
+    #[cfg(test)]
+    pub fn only(folder: PathBuf) -> Private {
+        Private::new(vec![folder.into()], &[])
+    }
+
     /// Resolves `allowed` once, for every check of the call, as `paths` already are.
     fn new(paths: Vec<PrivatePath>, allowed: &[PathBuf]) -> Private {
-        let names = paths
+        let mut names: Vec<OsString> = paths
             .iter()
             .flat_map(|path| [&path.configured, &path.real])
             .filter_map(|path| path.file_name())
             .chain(PROCESS_FILES.map(OsStr::new))
-            .map(OsStr::to_owned)
+            .map(folded)
             .collect();
+        names.sort_unstable();
+        names.dedup();
         Private {
             names,
             denied: paths.into_iter().map(|path| path.real).collect(),
@@ -87,18 +96,35 @@ impl Private {
         }
     }
 
-    /// Fails when `path` is a private path or lies inside one, or leads nowhere. `shown` is the
-    /// path as the model wrote it.
-    pub fn check(&self, path: &Path, shown: &str) -> Result<(), String> {
-        let Some(path) = real(path) else {
-            return Err(UNREACHABLE.to_owned());
-        };
-        match self.holds(&path) {
+    /// Where `path` leads. Fails when that is a private path or lies inside one, or nowhere.
+    /// `shown` is the path as the model wrote it. A link can lead elsewhere right afterwards, so
+    /// open the result only with `open`'s functions.
+    pub fn check(&self, path: &Path, shown: &str) -> Result<PathBuf, String> {
+        let real = real(path).ok_or(UNREACHABLE)?;
+        self.permit(&real, shown)?;
+        Ok(real)
+    }
+
+    fn permit(&self, real: &Path, shown: &str) -> Result<(), String> {
+        match self.holds(real) {
             true => Err(format!(
                 "Access denied: {shown} is private data of cielR, a sign-in or a process"
             )),
             false => Ok(()),
         }
+    }
+
+    /// Opens the file `path` to read it, and gives the path where it is. Fails as `check` does, and
+    /// for what is no regular file. The inner error is why the file can't be opened.
+    pub fn open(&self, path: &Path, shown: &str) -> Result<(PathBuf, io::Result<File>), String> {
+        let direct = absolute(path).and_then(|path| open::direct(&path));
+        if let Some((real, file)) = direct.filter(|(real, _)| !too_long(real)) {
+            self.permit(&real, shown)?;
+            return Ok((real, Ok(file)));
+        }
+        let real = self.check(path, shown)?;
+        let file = regular(path, shown)?.and_then(|()| open::read(&real));
+        Ok((real, file))
     }
 
     /// Whether a walk leaves out `path`, and everything under it. Only an entry named like a
@@ -108,7 +134,7 @@ impl Private {
         let Some(name) = path.file_name() else {
             return false;
         };
-        self.names.iter().any(|private| same_name(private, name)) && self.denies(path)
+        self.names.iter().any(|private| is_named(name, private)) && self.denies(path)
     }
 
     /// Whether `path` is a private path or lies inside one, outside the allowed folders, or
@@ -193,7 +219,7 @@ fn private_paths() -> Vec<PrivatePath> {
         ] {
             let configured = user.join(inside);
             let real = real_user.clone();
-            let real = real.and_then(|user| follow(user, reversed_parts(inside)));
+            let real = real.and_then(|user| follow(user, inside));
             paths.push(PrivatePath {
                 real: real.unwrap_or_else(|| configured.clone()),
                 configured,
@@ -224,18 +250,46 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
-/// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call for each part that exists and 1 for the first that does not. `None` past
+/// they are, since a write creates them. Windows resolves all that exists in 1 step. Elsewhere it
+/// walks the path once from front to back, with 1 system call for each part that exists and 1 for
+/// the first that does not. `None` past
 /// `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an NTFS stream, and through a link in
 /// a process's `/proc` folder, such as `fd/3` or `root`: Linux opens the file itself there, and
 /// the link's text can name another one. On Windows the result starts with `\\?\`, and
 /// `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
-    // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
-    let path = std::path::absolute(path)
+    follow(PathBuf::new(), &absolute(path)?)
+}
+
+/// `path` from the root on. `None` for one that `real` refuses by its text. On Windows this also
+/// applies `..` before any symlink, as Windows does when it opens a path.
+fn absolute(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path)
         .ok()
-        .filter(|path| !too_long(path) && !names_stream(path))?;
-    follow(PathBuf::new(), reversed_parts(&path))
+        .filter(|path| !too_long(path) && !names_stream(path))
+}
+
+/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
+/// device such as `/dev/zero` could block a pool thread forever, and Windows
+/// throws away what is written to `nul`. The inner error is why the system can't look at the file,
+/// as when it is missing.
+fn regular(path: &Path, shown: &str) -> Result<io::Result<()>, String> {
+    let (is_regular, found) = match std::fs::metadata(path) {
+        Ok(found) => (found.is_file(), Ok(())),
+        Err(error) => (!is_windows_device(path), Err(error)),
+    };
+    match is_regular {
+        true => Ok(found),
+        false => Err(format!("Not a regular file: {shown}")),
+    }
+}
+
+/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
+/// folder, which `absolute` turns into `\\.\nul`.
+fn is_windows_device(path: &Path) -> bool {
+    cfg!(windows)
+        && std::path::absolute(path)
+            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
 fn too_long(path: &Path) -> bool {
@@ -248,8 +302,36 @@ fn reversed_parts(path: &Path) -> Vec<OsString> {
     parts.map(|part| part.as_os_str().to_owned()).collect()
 }
 
-/// Where the parts `rest`, the last one first, lead from the resolved folder `real`.
-fn follow(mut real: PathBuf, mut rest: Vec<OsString>) -> Option<PathBuf> {
+/// Where `path` leads from the resolved folder `real`.
+fn follow(real: PathBuf, path: &Path) -> Option<PathBuf> {
+    if cfg!(windows)
+        && let Some((start, rest)) = resolved_start(&real.join(path))
+    {
+        return follow_parts(start, rest);
+    }
+    follow_parts(real, reversed_parts(path))
+}
+
+/// How far the absolute `path` exists, resolved, and the parts after that, the last one first.
+/// `None` for a device, and for a path with `..` or `.`, which Windows takes for the name of a file
+/// after `\\?\`.
+fn resolved_start(path: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let is_plain = |part: Component| match part {
+        Component::Prefix(prefix) => !matches!(prefix.kind(), Prefix::DeviceNS(_)),
+        part => !matches!(part, Component::ParentDir | Component::CurDir),
+    };
+    if !path.components().all(is_plain) {
+        return None;
+    }
+    path.ancestors().find_map(|start| {
+        let rest = path.strip_prefix(start).ok()?;
+        Some((start.canonicalize().ok()?, reversed_parts(rest)))
+    })
+}
+
+/// Where the parts `rest`, the last one first, lead from the resolved folder `real`, one after
+/// the other.
+fn follow_parts(mut real: PathBuf, mut rest: Vec<OsString>) -> Option<PathBuf> {
     let mut links = 0;
     while let Some(part) = rest.pop() {
         if part == ".." {
@@ -354,12 +436,37 @@ pub fn file_key(real: &Path) -> PathBuf {
     }
 }
 
-/// Whether 2 file names name the same file, as the OS matches names.
-fn same_name(a: &OsStr, b: &OsStr) -> bool {
+/// `name` as `is_named` takes it.
+fn folded(name: &OsStr) -> OsString {
     match cfg!(windows) {
-        true => same_path(Path::new(a), Path::new(b)),
-        false => a == b,
+        true => folded_chars(&name.to_string_lossy())
+            .collect::<String>()
+            .into(),
+        false => name.to_owned(),
     }
+}
+
+/// Whether a file with the name `name` may be the one with the name that `folded` is of, as the OS
+/// matches names.
+fn is_named(name: &OsStr, folded: &OsStr) -> bool {
+    match cfg!(windows) {
+        true => folded_chars(&name.to_string_lossy()).eq(folded.to_string_lossy().chars()),
+        false => name == folded,
+    }
+}
+
+/// The characters of 1 of `windows_parts`. 2 names with equal parts have equal characters, also
+/// with a sigma, whose small letter depends on its place in a word.
+fn folded_chars(name: &str) -> impl Iterator<Item = char> {
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
+    let lower = name
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .flat_map(char::to_lowercase);
+    lower.map(|letter| match letter {
+        'ς' => 'σ',
+        letter => letter,
+    })
 }
 
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots
@@ -498,6 +605,66 @@ mod tests {
         assert!(private(&scratch).check(&path, "x").is_err());
     }
 
+    /// Every way to name a file on Windows leads to the same path as folder by folder.
+    #[test]
+    #[cfg(windows)]
+    fn a_path_resolved_at_once_is_the_one_its_folders_give() {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(scratch.path("Folder/inner")).unwrap();
+        std::fs::write(scratch.path("Folder/inner/a.txt"), "").unwrap();
+        std::fs::create_dir(scratch.path("gone")).unwrap();
+        link_folder(&scratch.path("Folder"), &scratch.path("link"));
+        link_folder(&scratch.path("link/inner"), &scratch.path("Folder/again"));
+        link_folder(&scratch.path("gone"), &scratch.path("nowhere"));
+        std::fs::remove_dir(scratch.path("gone")).unwrap();
+        // Only an administrator may make these.
+        let symlink = std::os::windows::fs::symlink_file;
+        let _ = symlink(r"..\link\inner\a.txt", scratch.path("Folder/up.txt"));
+        let _ = symlink("missing.txt", scratch.path("Folder/dangling.txt"));
+        let real_scratch = scratch.0.canonicalize().unwrap();
+        let verbatim = |rest: &str| real_scratch.join(rest);
+        let share = |rest: &str| {
+            let text = scratch.path(rest).to_str().unwrap().replacen(':', "$", 1);
+            PathBuf::from(format!(r"\\localhost\{text}"))
+        };
+        let paths = [
+            scratch.0.clone(),
+            scratch.path(r"Folder\inner\a.txt"),
+            scratch.path("FOLDER/INNER/A.TXT"),
+            scratch.path(r"Folder.\inner\a.txt. ."),
+            scratch.path(r"Folder\inner\new.txt"),
+            scratch.path(r"Folder\new\folder\New.txt"),
+            scratch.path(r"Folder\inner\a.txt\below"),
+            scratch.path(r"Folder\missing\..\inner\a.txt"),
+            scratch.path(r"link\inner\a.txt"),
+            scratch.path(r"link\inner\new.txt"),
+            scratch.path(r"link\again\a.txt"),
+            scratch.path(r"link\up.txt"),
+            scratch.path(r"link\dangling.txt"),
+            scratch.path(r"nowhere\new.txt"),
+            verbatim(r"link\inner\a.txt"),
+            verbatim(r"link\inner\new.txt"),
+            verbatim(r"link\again\..\inner\a.txt"),
+            verbatim(r"link\.\inner\a.txt"),
+            share(r"link\inner\a.txt"),
+            share(r"link\inner\new.txt"),
+            r"C:\".into(),
+            r"C:\PROGRA~1".into(),
+            r"C:\PROGRA~1\COMMON~1\new.txt".into(),
+            r"C:\PROGRA~1\NEWFOL~1\new.txt".into(),
+            r"Q:\no\such\drive.txt".into(),
+            r"\\.\nul".into(),
+            r"\\.\C:\Windows\new.txt".into(),
+        ];
+        for path in paths {
+            let whole = std::path::absolute(&path).unwrap();
+            let by_folder = follow_parts(PathBuf::new(), reversed_parts(&whole));
+            assert_eq!(real(&path), by_folder, "{}", path.display());
+        }
+        let resolved = verbatim(r"Folder\inner\a.txt");
+        assert_eq!(real(&scratch.path(r"link\again\a.txt")), Some(resolved));
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_link_too_deep_for_the_os_to_read_is_refused() {
@@ -549,6 +716,36 @@ mod tests {
         ] {
             assert!(!parts(path).starts_with(&home), "{path}");
         }
+    }
+
+    #[test]
+    fn a_name_is_private_in_every_spelling_windows_takes() {
+        let folded = |name| folded_chars(name).collect::<String>();
+        let names = [
+            ".cielr",
+            ".CIELR",
+            ".Cielr. .",
+            ".cielr::$DATA",
+            ".cielr2",
+            "cielr",
+            "auth.json",
+            "AUTH.JSON ",
+            "ΑΣ",
+            "ας",
+            "ασ",
+            "İ",
+            "i̇",
+            "",
+            ".",
+        ];
+        for a in names {
+            for b in names {
+                let same = windows_parts(Path::new(a)) == windows_parts(Path::new(b));
+                assert!(!same || folded(a) == folded(b), "{a} {b}");
+            }
+        }
+        assert_ne!(folded(".cielr"), folded(".cielr2"));
+        assert_ne!(folded(".cielr"), folded("cielr"));
     }
 
     #[test]

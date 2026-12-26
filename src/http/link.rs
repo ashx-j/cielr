@@ -3,15 +3,17 @@
 //! Whoever asks a link for bytes polls the socket itself. No task stands between them, so a piece
 //! of an answer costs 1 wake and 1 read.
 
+use std::future::poll_fn;
 use std::io::{self, IoSlice, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::{ClientConfig, ClientConnection, IoState};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::spawn_blocking;
 
 use super::url::bare;
 
@@ -68,12 +70,22 @@ impl Link {
     /// Does the TLS handshake of `session` over this link. The last flight of it may still be
     /// queued afterwards, and goes out with the first bytes sent.
     pub async fn secured(self, session: ClientConnection) -> io::Result<Link> {
-        let mut tls = Tls {
+        let mut tls = Box::new(Tls {
             under: self,
             session,
-        };
-        std::future::poll_fn(|cx| tls.poll_handshake(cx)).await?;
-        Ok(Link::Tls(Box::new(tls)))
+        });
+        while tls.session.is_handshaking() {
+            poll_fn(|cx| tls.poll_flight(cx)).await?;
+            let processed;
+            (tls, processed) = processed_flight(tls).await?;
+            poll_fn(|cx| {
+                tls.after_records(cx, &processed);
+                Poll::Ready(())
+            })
+            .await;
+            processed.map_err(invalid)?;
+        }
+        Ok(Link::Tls(tls))
     }
 
     /// Reads into `into`. 0 bytes mean that the peer ended the connection in order.
@@ -190,19 +202,20 @@ impl Tcp {
 }
 
 impl Tls {
-    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.session.is_handshaking() {
-            // It reads even while the socket takes no more, so 2 full sockets cannot wait for
-            // each other.
-            if let Poll::Ready(Err(error)) = self.poll_flush(cx) {
-                return Poll::Ready(Err(error));
-            }
-            if ready!(self.poll_receive(cx))? == 0 {
-                let error = io::Error::new(io::ErrorKind::UnexpectedEof, "tls handshake eof");
-                return Poll::Ready(Err(error));
-            }
+    /// Reads the next bytes of the handshake once.
+    fn poll_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // It reads even while the socket takes no more, so 2 full sockets cannot wait for each
+        // other.
+        if let Poll::Ready(Err(error)) = self.poll_flush(cx) {
+            return Poll::Ready(Err(error));
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(match ready!(self.poll_records(cx))? {
+            0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tls handshake eof",
+            )),
+            _ => Ok(()),
+        })
     }
 
     fn poll_read(
@@ -240,15 +253,27 @@ impl Tls {
     /// Reads encrypted bytes from below once, and decrypts the records they complete. rustls
     /// takes care of session tickets, key updates and alerts among them.
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let read = ready!(self.poll_records(cx))?;
+        let processed = self.session.process_new_packets();
+        self.after_records(cx, &processed);
+        processed.map_err(invalid)?;
+        Poll::Ready(Ok(read))
+    }
+
+    /// Reads encrypted bytes from below once.
+    fn poll_records(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut under = Blocking {
             link: &mut self.under,
             cx,
         };
-        let read = match self.session.read_tls(&mut under) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-            read => read?,
-        };
-        let processed = self.session.process_new_packets();
+        match self.session.read_tls(&mut under) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            read => Poll::Ready(read),
+        }
+    }
+
+    /// Sends what rustls has to say about the records it `processed`, unless they end the connection.
+    fn after_records(&mut self, cx: &mut Context<'_>, processed: &Result<IoState, rustls::Error>) {
         let ended = (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
         let answers = self.session.wants_write() && !self.session.is_handshaking() && !ended;
         if answers || processed.is_err() {
@@ -256,8 +281,6 @@ impl Tls {
             // out if the socket takes it now, and an error of it shows at the next read.
             let _ = self.poll_flush(cx);
         }
-        processed.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        Poll::Ready(Ok(read))
     }
 
     /// Takes all of `parts` or fails, since nobody would send the rest of a part.
@@ -282,6 +305,25 @@ impl Tls {
             };
         }
         self.under.poll_flush(cx)
+    }
+}
+
+fn invalid(error: rustls::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Lets rustls process what was read of a handshake. Windows checks the server's certificate itself
+/// then, and may ask the network about it for up to 10 s, so that runs on the blocking pool.
+async fn processed_flight(
+    mut tls: Box<Tls>,
+) -> io::Result<(Box<Tls>, Result<IoState, rustls::Error>)> {
+    let process = move || {
+        let processed = tls.session.process_new_packets();
+        (tls, processed)
+    };
+    match cfg!(windows) {
+        true => Ok(spawn_blocking(process).await?),
+        false => Ok(process()),
     }
 }
 

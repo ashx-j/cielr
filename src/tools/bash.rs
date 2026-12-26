@@ -343,7 +343,7 @@ mod tests {
             let cancel = CancelSignal::default();
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, None, "call_1", &ctx, &cancel);
             let interrupt = async {
                 while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -494,7 +494,7 @@ mod tests {
             );
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
-            let call = run(input, "call_1", &ctx, &cancel);
+            let call = run(input, None, "call_1", &ctx, &cancel);
             let interrupt = async {
                 shell_exited(&scratch.path("shell")).await;
                 // Windows tells cielR of the exit from another thread, so let it read on.
