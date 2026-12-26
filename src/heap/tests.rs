@@ -587,6 +587,10 @@ fn a_wrong_free_or_count_ends_the_process() {
             "last pages",
             "a count",
         ] {
+            // The release build checks no count, and the recorder of the function list runs its tests.
+            if case == "a count" && !cfg!(debug_assertions) {
+                continue;
+            }
             let status = alone("a_wrong_free_or_count_ends_the_process", case);
             assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}");
         }
