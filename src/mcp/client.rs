@@ -906,7 +906,7 @@ impl Http {
         let sent = || asked.load(Ordering::Relaxed);
         let response = match timeout_at(deadline, exchange).await {
             Ok(Ok(response)) => response,
-            Ok(Err(error @ http::Error::Unusable(..))) => {
+            Ok(Err(error @ (http::Error::Unusable(..) | http::Error::Untrusted(..)))) => {
                 return Err(Failure::Refused(format!(
                     "could not take the request: {}",
                     error.cause()

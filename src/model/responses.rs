@@ -2043,9 +2043,14 @@ impl<C: Credentials> Client<C> {
             };
             let mut failure = match why {
                 NoAnswer::Body(path, error) => stream.unreadable(&path, &error),
-                NoAnswer::Http(error @ http::Error::Unusable(..)) => {
-                    let lead = "The request to the provider could not be built";
-                    stream.fatal(lead, Some(error.to_string()))
+                NoAnswer::Http(
+                    error @ (http::Error::Unusable(..) | http::Error::Untrusted(..)),
+                ) => {
+                    let lead = "The connection to the provider cannot work";
+                    let mut failure = stream.fatal(lead, Some(error.to_string()));
+                    // Another network or a corrected clock can help.
+                    failure.error.retryable = matches!(error, http::Error::Untrusted(..));
+                    failure
                 }
                 NoAnswer::Http(error) => unanswered(CONNECTION_FAILED, Some(error.to_string())),
                 NoAnswer::Closed => unanswered(CONNECTION_FAILED, None),

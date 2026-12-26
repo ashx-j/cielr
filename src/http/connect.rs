@@ -23,7 +23,8 @@ pub fn first_hop<'a>(url: &'a Url, proxy: Option<&'a Proxy>) -> io::Result<(&'a 
         None => (url.host(), url.port()),
         Some(proxy) => {
             if let Scheme::Socks(scheme) = &proxy.scheme {
-                return Err(io::Error::other(format!("unsupported scheme {scheme}")));
+                let why = format!("unsupported scheme {scheme}");
+                return Err(io::Error::new(io::ErrorKind::Unsupported, why));
             }
             (proxy.host.as_str(), proxy.port)
         }
@@ -158,6 +159,14 @@ async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
     let stream = socket.connect(address).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+/// Whether every other try to connect fails like this: a SOCKS proxy (`first_hop`), or a server
+/// whose certificate fails its check.
+pub fn is_final(cause: &io::Error) -> bool {
+    // An error of the system has no inner one.
+    let is_own = cause.get_ref().is_some();
+    is_untrusted(cause) || is_own && cause.kind() == io::ErrorKind::Unsupported
 }
 
 /// Whether the server's certificate failed its check.

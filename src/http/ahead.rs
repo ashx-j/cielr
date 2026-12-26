@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio::task::{self, JoinHandle};
 use tokio::time::{Instant, timeout_at};
 
-use super::connect::first_hop;
+use super::connect::{first_hop, is_final};
 use super::connection::Connection;
 use super::link::Link;
 use super::{Client, Origin, Shared, Stop, Url};
@@ -27,11 +27,15 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    /// `None` when it failed, or when the server closed it meanwhile.
-    async fn connection(&mut self) -> Option<Connection> {
-        let link = (&mut self.task).await.ok()?.ok()?;
-        let mut connection = Connection::new(link);
-        connection.is_idle().then_some(connection)
+    /// `None` when it failed and another one may not, or when the server closed it meanwhile.
+    async fn connection(&mut self) -> Option<io::Result<Connection>> {
+        match (&mut self.task).await.ok()? {
+            Ok(link) => {
+                let mut connection = Connection::new(link);
+                connection.is_idle().then_some(Ok(connection))
+            }
+            Err(cause) => is_final(&cause).then_some(Err(cause)),
+        }
     }
 
     #[cfg(test)]
@@ -109,7 +113,7 @@ impl Client {
 
     /// The connection of `open_ahead` to `origin`, or a new one to `url`. The network may have come
     /// back since the first one asked for its server, so a new one starts beside an old one that
-    /// has no answer, and a failed one is as good as none.
+    /// has no answer, and a failed one is as good as none, unless each other one fails too.
     pub(super) async fn open(&self, origin: &Origin, url: &Url) -> io::Result<Connection> {
         let (client, to) = (self.clone(), url.clone());
         // A task of its own, because a handshake needs much of the stack and so do those who wait
@@ -128,14 +132,14 @@ impl Client {
         let mut early = pin!(opening.connection());
         if let Ok(early) = timeout_at(alone_until, early.as_mut()).await {
             return match early {
-                Some(connection) => Ok(connection),
+                Some(opened) => opened,
                 None => new.await,
             };
         }
         tokio::select! {
             biased;
-            Some(connection) = early => Ok(connection),
-            connection = new => connection,
+            Some(opened) = early => opened,
+            opened = new => opened,
         }
     }
 }
