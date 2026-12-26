@@ -354,6 +354,19 @@ impl<T: Thread + 'static> Session<T> {
         );
     }
 
+    /// Tells another client than Ciel how full the context of a thread it opened is, once cielR knows.
+    pub fn send_usage(&self) {
+        let used = self.thread.used();
+        if self.peer.client.get().ciel || used == 0 {
+            return;
+        }
+        let models = self.models.borrow();
+        let model = models.get(&self.thread.settings().model);
+        if let Some(size) = model.and_then(|model| model.context_window) {
+            self.send(SessionUpdate::UsageUpdate { used, size }, None);
+        }
+    }
+
     /// The `configOptions` of activation and `session/set_config_option` answers.
     pub fn config_options(&self) -> Vec<ConfigOption> {
         let settings = self.thread.settings();
