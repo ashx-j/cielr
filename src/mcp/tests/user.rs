@@ -402,6 +402,25 @@ fn an_http_server_is_listed_by_a_search_and_a_projects_one_hears_nothing_before_
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn a_link_to_another_share_adds_no_server() {
+    use crate::tools::test_support::{make_link, over_network};
+
+    let place = Place::new();
+    let file = place.project().join(".cielr/mcp.json");
+    place.project_file(json!({"notes": {"type": "http", "url": "https://x.test"}}));
+    let moved = place.0.path("mcp.json");
+    fs::rename(&file, &moved).unwrap();
+    for (target, servers) in [(moved.clone(), 1), (over_network(&moved), 0)] {
+        if !make_link(&target, &file) {
+            return;
+        }
+        assert_eq!(place.read().len(), servers, "{target:?}");
+        fs::remove_file(&file).unwrap();
+    }
+}
+
 #[test]
 fn an_approval_counts_in_a_worktree_its_repository_lists_and_in_no_other_folder() {
     let scratch = Scratch::new();

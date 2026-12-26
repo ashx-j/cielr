@@ -34,6 +34,7 @@ use crate::identity::{HOME_DIR, NAME};
 use crate::limits::{
     MCP_CONFIG_MAX_BYTES, MCP_LIST_MAX_BYTES, MCP_QUESTION_MAX_CHARS, MCP_SERVERS_MAX,
 };
+use crate::project::check_links;
 use crate::prompt::environment::checkout;
 use crate::prompt::repeats::hash;
 use crate::session::{private_dir, private_file};
@@ -111,10 +112,17 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
     let missing = |file: &Path| {
         fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
-    // In the home folder both are one file, which is the user's own.
-    if !missing(&project) && real(&own) != real(&project) {
-        let checkout = checkout(cwd).to_string_lossy().into_owned();
-        add(&project, Scope::Project { checkout });
+    match check_links(&project, cwd) {
+        // In the home folder both are one file, which is the user's own.
+        _ if own == project => {}
+        Ok(()) if !missing(&project) && real(&own) != real(&project) => {
+            let checkout = checkout(cwd).to_string_lossy().into_owned();
+            add(&project, Scope::Project { checkout });
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            warn(&format!("leaving out {}: {error}", project.display()));
+        }
+        _ => {}
     }
     if servers.len() > MCP_SERVERS_MAX {
         warn(&format!(
