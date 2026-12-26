@@ -46,7 +46,7 @@ pub fn search<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync>(
         walk: walk.empty(),
         visit,
         state: Mutex::new(State {
-            parts: parts.into_iter().zip(0..).rev().collect(),
+            parts: parts.into_iter().zip(0..count).rev().collect(),
             done: (0..count).map(|_| None).collect(),
         }),
         changed: Condvar::new(),
@@ -109,7 +109,8 @@ impl<F: Send, V: Fn(&Entry, &mut Vec<u8>) -> Option<F> + Sync> Crowd<'_, F, V> {
         }
         state.done[id] = Some(pieces);
         state.done.extend(folders.iter().map(|_| None));
-        state.parts.extend(folders.into_iter().zip(first..).rev());
+        let ids = first..state.done.len();
+        state.parts.extend(folders.into_iter().zip(ids).rev());
         drop(state);
         self.changed.notify_all();
     }
