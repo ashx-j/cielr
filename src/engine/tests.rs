@@ -428,8 +428,7 @@ fn a_text_answer() {
             seen,
             [
                 Seen::Started,
-                Seen::Text("Hel".into()),
-                Seen::Text("lo".into()),
+                Seen::Text("Hello".into()),
                 Seen::Kept(1),
                 Seen::Usage { turn_end: true },
             ]
@@ -1700,7 +1699,7 @@ fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order()
         compaction::append_records(&scratch, &id, &[("asked", theirs)]);
         let steering = Cell::new(Some(steering));
         let sink = Listen::new(|event| {
-            if let Event::Text("o") = event
+            if let Event::Text(_) = event
                 && let Some(prompt) = steering.take()
             {
                 thread.steer(prompt).map_err(|_| "no turn").unwrap();
