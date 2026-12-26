@@ -1777,7 +1777,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     true => file.is_as_left(),
                     false => reading(move || Ok(file.is_as_left())).await?,
                 };
-                if !unchanged {
+                if !unchanged && api != Api::ChatGpt {
                     items.settled = usize::MAX;
                 }
             }
