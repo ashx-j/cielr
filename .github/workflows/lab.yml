@@ -20,7 +20,7 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "b8e0797299d72eb6959d8276d1b78bc8df461ced"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "cbaba9c3d595b21ea0695b82ce5147a12595b947"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           cd /tmp/src; cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
@@ -37,7 +37,7 @@ jobs:
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
           echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "b8e0797299d72eb6959d8276d1b78bc8df461ced"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
+          git worktree add -q --detach /tmp/src "cbaba9c3d595b21ea0695b82ce5147a12595b947"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           sudo apt-get -qq update && sudo apt-get -qq install valgrind >/dev/null; npm install -g @anthropic-ai/claude-code@2.1.322
