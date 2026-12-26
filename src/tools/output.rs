@@ -194,8 +194,8 @@ impl Counts {
     }
 
     /// The end of the output from its last `TAIL_BYTES`, without its final newline, and whether
-    /// anything was cut. A cut one names the file at `path`.
-    pub fn show(&self, tail: &[u8], path: &Path) -> (String, bool) {
+    /// anything was cut. A cut one names the file at `path`, or says that there is none.
+    pub fn show(&self, tail: &[u8], path: Option<&Path>) -> (String, bool) {
         // When older output fell out of `tail`, start at the first whole line kept. When the
         // last line alone fills it, only its final newline (if any) is in the tail, and the
         // whole tail is kept: the result shows only its last `TOOL_RESULT_MAX_BYTES`.
@@ -216,7 +216,10 @@ impl Counts {
         if !cut.truncated && !lost_front {
             return (text, false);
         }
-        let shown = path.display();
+        let rest = match path {
+            Some(path) => format!("Full output: {}", path.display()),
+            None => "The rest could not be saved.".to_owned(),
+        };
         let first = total_lines + 1 - cut.output_lines as u64;
         let notice = if cut.last_line_partial {
             let line = if self.ends_with_newline {
@@ -225,21 +228,21 @@ impl Counts {
                 self.open_line
             };
             format!(
-                "[Showing last {} of line {total_lines} (line is {}). Full output: {shown}]",
+                "[Showing last {} of line {total_lines} (line is {}). {rest}]",
                 format_size(cut.text.len()),
                 format_size(line as usize)
             )
         } else if cut.by_bytes || (lost_front && !cut.truncated) {
             format!(
-                "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). Full output: {shown}]",
+                "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). {rest}]",
                 format_size(TOOL_RESULT_MAX_BYTES)
             )
         } else {
-            format!("[Showing lines {first}-{total_lines} of {total_lines}. Full output: {shown}]")
+            format!("[Showing lines {first}-{total_lines} of {total_lines}. {rest}]")
         };
         text.push_str("\n\n");
         text.push_str(&notice);
-        if self.total > COMMAND_OUTPUT_MAX_BYTES {
+        if path.is_some() && self.total > COMMAND_OUTPUT_MAX_BYTES {
             text.push_str(&format!(
                 "\n[The file holds the first {} only.]",
                 format_size(COMMAND_OUTPUT_MAX_BYTES as usize)
