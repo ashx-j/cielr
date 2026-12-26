@@ -781,6 +781,24 @@ fn images_past_the_limit_stay_left_out_after_a_resume_a_fork_and_a_compaction() 
 }
 
 #[test]
+fn an_image_that_cannot_be_stored_fails_the_turn_and_no_result_names_it() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let read = super::call("call_1", "read", json!({"path": "a.png"}));
+        let server = FakeServer::start(vec![super::answer(&[read])]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let log = log_path(&scratch, thread.id());
+        fs::write(log.with_extension("blobs"), "no folder").unwrap();
+        let sink = Recorder::new(0);
+        let failure = say(&thread, "look", &sink).await.unwrap_err();
+        assert_eq!(failure.class, ErrorClass::Internal);
+        assert!(!fs::read_to_string(log).unwrap().contains("tool_result"));
+    });
+}
+
+#[test]
 fn unseen_images_and_those_of_the_running_turns_prompt_go_out_past_the_limit() {
     let scratch = Scratch::new();
     write_png(&scratch, "a.png");

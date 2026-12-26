@@ -74,8 +74,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let order = (is_next && !output.is_error).then(hold).flatten();
             let logged = order.map(|_order| {
                 let mut log = lock(&log);
-                let written = output_record(&result_of, &output, log.writer()?)
-                    .and_then(|record| log.append(vec![record], false));
+                // A `write` and an `edit` give no image.
+                let record = output_record(&result_of, &output, &[]);
+                let written = log.append(vec![record], false);
                 written.map(|()| sign_in.and_then(|read| read()))
             });
             Ok(Ok(Ran {

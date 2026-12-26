@@ -11,6 +11,7 @@ use super::agent::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use super::common::ToolCallId;
+use super::json::ImageBytes;
 use crate::approvals::{json_string, path_text};
 use crate::engine;
 use crate::session::record;
@@ -111,7 +112,7 @@ pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput) -> ToolCallUpdate<'a> 
                         text: text.as_str().into(),
                     },
                     Content::Image { mime_type, data } => ResultBlock::Image {
-                        data: data.as_str().into(),
+                        data: ImageBytes(Cow::Borrowed(data)),
                         mime_type: Cow::Borrowed(mime_type),
                     },
                 },
@@ -216,11 +217,16 @@ pub fn quoted(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
+
+    use base64::Engine as _;
 
     use super::{done, title, tool_call};
+    use crate::acp::agent::SessionUpdate;
     use crate::acp::json;
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
+    use crate::image::BASE64;
     use crate::tools::{Content, Input, ToolOutput, find};
 
     fn title_of(name: &str, arguments: &str) -> String {
@@ -311,10 +317,12 @@ mod tests {
                         format!(r#"{{"type":"text","text":{json}}}"#)
                     }
                     _ => {
-                        let mime_type = "image/png";
-                        let data = text;
-                        output.content.push(Content::Image { mime_type, data });
-                        format!(r#"{{"type":"image","data":{json},"mimeType":"image/png"}}"#)
+                        let data = BASE64.encode(&text);
+                        output.content.push(Content::Image {
+                            mime_type: "image/png",
+                            data: Arc::new(text.into()),
+                        });
+                        format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#)
                     }
                 });
             }
@@ -322,10 +330,11 @@ mod tests {
                 .map(|block| format!(r#"{{"type":"content","content":{block}}}"#))
                 .collect();
             let expected = format!(
-                r#"{{"toolCallId":"call_1","status":"completed","content":[{}]}}"#,
+                r#"{{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{}]}}"#,
                 blocks.join(",")
             );
-            let written = json::to_vec(&done("call_1", &output), 0);
+            let update = SessionUpdate::ToolCallUpdate(done("call_1", &output));
+            let written = json::to_vec(&update, &update.long());
             assert_eq!(String::from_utf8(written).unwrap(), expected);
         }
     }

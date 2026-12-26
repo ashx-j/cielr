@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, ToolCallId, TurnId};
-use super::json::LongText;
+use super::json::{ImageBytes, Long, LongText};
 
 /// JSON cielR passes on untouched, such as a tool call's `rawInput`, which is the model's own
 /// input. Borrowed when cielR writes it.
@@ -465,29 +465,34 @@ pub enum ResultBlock<'a> {
     Text {
         text: LongText<'a>,
     },
-    /// In base64.
     Image {
-        data: LongText<'a>,
+        data: ImageBytes<'a>,
         mime_type: Cow<'a, str>,
     },
 }
 
 impl SessionUpdate<'_> {
-    /// The length of the texts and images of a tool's result.
-    pub fn long_texts(&self) -> usize {
+    /// The texts and images of a tool's result.
+    pub fn long(&self) -> Long<'_> {
+        let mut long = Long::default();
         let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
-            return 0;
+            return long;
         };
-        (content.iter().flatten())
-            .map(|content| match content {
+        for content in content.iter().flatten() {
+            match content {
                 ToolCallContent::Diff {
                     old_text, new_text, ..
-                } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
-                ToolCallContent::Content {
-                    content: ResultBlock::Text { text } | ResultBlock::Image { data: text, .. },
-                } => text.0.len(),
-            })
-            .sum()
+                } => {
+                    long.texts += old_text.as_ref().map_or(0, |text| text.0.len());
+                    long.texts += new_text.0.len();
+                }
+                ToolCallContent::Content { content } => match content {
+                    ResultBlock::Text { text } => long.texts += text.0.len(),
+                    ResultBlock::Image { data, .. } => long.images.push(&data.0),
+                },
+            }
+        }
+        long
     }
 }
 

@@ -7,10 +7,13 @@ use std::arch::x86_64::{
 };
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::ptr;
 
 use serde::{Serialize, Serializer};
 use serde_json::ser::Formatter;
 use serde_json::value::RawValue;
+
+use crate::image::{base64_len, write_base64};
 
 /// A string that may be long. Only `to_vec` and `to_raw_value` of this module write it as one: every
 /// other serializer writes a list of its bytes.
@@ -19,7 +22,7 @@ pub struct LongText<'a>(pub Cow<'a, str>);
 
 impl Serialize for LongText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Reaches `LongTexts::write_byte_array`, which nothing else cielR writes does.
+        // Reaches `LongBytes::write_byte_array`, which nothing else cielR writes does.
         serializer.serialize_bytes(self.0.as_bytes())
     }
 }
@@ -30,31 +33,73 @@ impl<'a> From<&'a str> for LongText<'a> {
     }
 }
 
-/// `long_texts` is the length of all `LongText`s in `message`, so that the JSON rarely has to move
-/// while it grows.
-pub fn to_vec(message: &impl Serialize, long_texts: usize) -> Vec<u8> {
-    let mut json = Vec::with_capacity(128 + long_texts + long_texts / 8);
-    let mut serializer = serde_json::Serializer::with_formatter(&mut json, LongTexts);
+/// The bytes of an image, which `to_vec` writes as a string of their base64. `Long::images` has to
+/// have the same slice.
+pub struct ImageBytes<'a>(pub Cow<'a, [u8]>);
+
+impl Serialize for ImageBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(test)]
+impl<'de> serde::Deserialize<'de> for ImageBytes<'_> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = crate::image::decode(String::deserialize(deserializer)?);
+        let bytes = bytes.ok_or_else(|| serde::de::Error::custom("no base64"))?;
+        Ok(ImageBytes(bytes.into()))
+    }
+}
+
+/// What of a message may be long.
+#[derive(Default)]
+pub struct Long<'a> {
+    /// The length of all its `LongText`s, so that the JSON rarely has to move while it grows.
+    pub texts: usize,
+    /// All its `ImageBytes`.
+    pub images: Vec<&'a [u8]>,
+}
+
+impl Long<'_> {
+    pub fn texts(len: usize) -> Long<'static> {
+        Long {
+            texts: len,
+            images: Vec::new(),
+        }
+    }
+}
+
+pub fn to_vec(message: &impl Serialize, long: &Long<'_>) -> Vec<u8> {
+    let images = long.images.iter().map(|image| base64_len(image.len()));
+    let images: usize = images.sum();
+    let mut json = Vec::with_capacity(128 + long.texts + long.texts / 8 + images);
+    let mut serializer = serde_json::Serializer::with_formatter(&mut json, LongBytes(&long.images));
     (message.serialize(&mut serializer)).expect("cielR's messages serialize");
     json
 }
 
 /// `to_vec` for a part of the log.
-pub fn to_raw_value(value: &impl Serialize, long_texts: usize) -> Box<RawValue> {
-    let json = String::from_utf8(to_vec(value, long_texts)).expect("JSON is UTF-8");
+pub fn to_raw_value(value: &impl Serialize, long: &Long<'_>) -> Box<RawValue> {
+    let json = String::from_utf8(to_vec(value, long)).expect("JSON is UTF-8");
     RawValue::from_string(json).expect("what a serializer writes is JSON")
 }
 
-struct LongTexts;
+/// Writes a `LongText`, and with the images of a message an `ImageBytes`. It tells them apart by
+/// where their bytes are.
+struct LongBytes<'a>(&'a [&'a [u8]]);
 
-impl Formatter for LongTexts {
+impl Formatter for LongBytes<'_> {
     fn write_byte_array<W: ?Sized + Write>(
         &mut self,
         writer: &mut W,
-        text: &[u8],
+        bytes: &[u8],
     ) -> io::Result<()> {
         writer.write_all(b"\"")?;
-        write_escaped(writer, text)?;
+        match self.0.iter().any(|image| ptr::eq(*image, bytes)) {
+            true => write_base64(writer, bytes)?,
+            false => write_escaped(writer, bytes)?,
+        }
         writer.write_all(b"\"")
     }
 }
@@ -160,7 +205,7 @@ static ESCAPES: [([u8; 8], usize); 0x5d] = {
 
 #[cfg(test)]
 mod tests {
-    use super::{LongText, to_vec};
+    use super::{Long, LongText, to_vec};
 
     #[test]
     fn a_long_text_is_written_as_serde_json_does() {
@@ -172,7 +217,8 @@ mod tests {
         }));
         for text in texts {
             assert_eq!(
-                String::from_utf8(to_vec(&LongText(text.as_str().into()), 0)).unwrap(),
+                String::from_utf8(to_vec(&LongText(text.as_str().into()), &Long::default()))
+                    .unwrap(),
                 serde_json::to_string(&text).unwrap()
             );
         }

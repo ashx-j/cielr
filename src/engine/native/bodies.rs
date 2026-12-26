@@ -6,17 +6,15 @@ use std::io;
 use std::mem;
 use std::path::Path;
 
-use base64::Engine as _;
 use memchr::memmem;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
 use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, ResultOf, raw, reading};
-use crate::acp::json::{self, LongText};
+use crate::acp::json::{self, Long, LongText};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
-use crate::image::BASE64;
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers, SEARCH};
 use crate::model::Api;
@@ -25,7 +23,7 @@ use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::prompt::SystemPrompt;
-use crate::session::history::{LogSlice, LogWriter};
+use crate::session::history::LogSlice;
 use crate::session::record::{self, IMAGE_KEY, LogItem, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
@@ -317,26 +315,12 @@ impl<'a> PartBody<'a> {
         }
     }
 
-    /// The file of an image.
-    pub(super) fn blob(&self) -> Option<&str> {
-        match self {
-            PartBody::InputImage { blob, .. } => Some(blob),
-            PartBody::InputText { .. } => None,
+    /// The image in the file `blob` of the session's image folder.
+    pub(super) fn image(blob: &'a str, mime: &'a str) -> PartBody<'a> {
+        PartBody::InputImage {
+            blob: Cow::Borrowed(blob),
+            mime: Cow::Borrowed(mime),
         }
-    }
-
-    /// Writes an image to the session's image folder and names it.
-    pub(super) fn image(
-        writer: &mut LogWriter,
-        data: &[u8],
-        mime: &str,
-    ) -> io::Result<PartBody<'static>> {
-        let extension = mime.strip_prefix("image/").unwrap_or("bin");
-        let blob = writer.write_blob(data, extension)?;
-        Ok(PartBody::InputImage {
-            blob: Cow::Owned(blob),
-            mime: Cow::Owned(mime.to_owned()),
-        })
     }
 }
 
@@ -418,7 +402,7 @@ pub(super) fn output_body(
         name,
         output,
     };
-    json::to_raw_value(&body, long_texts)
+    json::to_raw_value(&body, &Long::texts(long_texts))
 }
 
 /// A text-only result of `call`.
@@ -435,27 +419,26 @@ pub(super) fn result_record(call: &Call, text: &str) -> Record {
     })
 }
 
-/// A tool's output as its result record. Images go to the session's image folder.
-pub(super) fn output_record(
-    call: &ResultOf,
-    output: &ToolOutput,
-    writer: &mut LogWriter,
-) -> io::Result<Record> {
-    let mut parts = Vec::with_capacity(output.content.len());
-    for content in &output.content {
-        parts.push(match content {
-            tools::Content::Text(text) => PartBody::text(text),
-            tools::Content::Image { mime_type, data } => {
-                let bytes = BASE64.decode(data).map_err(io::Error::other)?;
-                PartBody::image(writer, &bytes, mime_type)?
-            }
-        });
-    }
-    Ok(Record::ToolResult(ToolResult {
+/// A tool's output as its result record. `images` names the file of each of its images.
+pub(super) fn output_record(call: &ResultOf, output: &ToolOutput, images: &[String]) -> Record {
+    let mut images = images.iter();
+    let parts = output.content.iter().map(|content| match content {
+        tools::Content::Text(text) => PartBody::text(text),
+        tools::Content::Image { mime_type, .. } => {
+            PartBody::image(images.next().expect("the image is stored"), mime_type)
+        }
+    });
+    let parts: Vec<_> = parts.collect();
+    Record::ToolResult(ToolResult {
         call_id: call.call_id.clone(),
         item: output_body(&call.call_id, call.namespace.as_deref(), &call.name, &parts),
         interrupted: false,
-    }))
+    })
+}
+
+/// The file type that an image of type `mime` gets.
+pub(super) fn extension(mime: &str) -> &str {
+    mime.strip_prefix("image/").unwrap_or("bin")
 }
 
 /// The result loading gives a call the log holds no result for (`History::load`).
@@ -696,6 +679,7 @@ mod tests {
     use crate::model::responses::{Client, Prefix, Request, Timing, http_client};
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
     use crate::session::fork::{ForkCopy, fork};
+    use crate::session::history::LogWriter;
     use crate::session::record::{Compaction, Header, LOG_VERSION, ToolCall, TurnEnd};
     use crate::session::tests::{TempHome, history_of};
 
@@ -732,7 +716,12 @@ mod tests {
         fn parts(&mut self, writer: &mut LogWriter) -> Vec<PartBody<'static>> {
             (0..self.below(3) + 1)
                 .map(|_| match self.below(5) {
-                    0 => PartBody::image(writer, self.text().as_bytes(), "image/png").unwrap(),
+                    0 => PartBody::InputImage {
+                        blob: (writer.write_blob(self.text().as_bytes(), "png"))
+                            .unwrap()
+                            .into(),
+                        mime: "image/png".into(),
+                    },
                     _ => PartBody::InputText {
                         text: self.text().into(),
                     },
