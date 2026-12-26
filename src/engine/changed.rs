@@ -24,8 +24,6 @@ use crate::tools::{self, Input, MayChange, Private, ToolContext, ToolOutput, fai
 pub(super) struct Granted {
     /// Where a `write` or `edit` lands.
     pub target: Option<Target>,
-    /// The call runs wherever its path leads, as in mode `full`.
-    pub anywhere: bool,
     /// The user or a review saw this very call, so what it writes needs no other review.
     pub approved: bool,
     /// An `allow_always` of the user covers the call.
@@ -43,7 +41,6 @@ pub(super) struct Granted {
 impl Granted {
     pub fn may_change(&self) -> MayChange {
         match &self.target {
-            _ if self.anywhere => MayChange::Anything,
             Some(target) => MayChange::Only(target.path.clone()),
             None => MayChange::Nothing,
         }
@@ -380,13 +377,6 @@ mod tests {
         );
         let other = scratch.path("other/a.txt");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "before");
-
-        let of_all = Granted {
-            anywhere: true,
-            ..of_1_file
-        };
-        assert!(run(&of_all).iter().all(|output| !output.is_error));
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "after");
     }
 
     #[test]

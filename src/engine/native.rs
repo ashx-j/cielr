@@ -97,7 +97,7 @@ use super::log::{
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
     Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
-    restore, with_wait,
+    restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -2616,14 +2616,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             review.verdict
         };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
-        let (mut permission, waited) = with_wait(async {
-            tokio::select! {
-                biased;
-                permission = self.sink.permission(&asked, review) => permission,
-                () = self.cancel.cancelled() => Permission::Cancel,
-            }
-        })
-        .await;
+        let mut permission = tokio::select! {
+            biased;
+            permission = self.sink.permission(&asked, review) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
+        };
         // Before the cancel below, which may have come together with the answer.
         let (ended, allowed_once) = (
             matches!(permission, Permission::AllowAlways),
@@ -2639,11 +2636,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             on_heap(self.answered(answer, asked.rejected, cited.take())).await;
         }
         let covered = matches!(permission, Permission::Covered);
-        // In mode `full` a call runs wherever its path leads.
-        let anywhere = !waited && is_full();
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
-            && !anywhere
             && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
@@ -2658,7 +2652,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             | Permission::AllowOnce
             | Permission::AllowAlways => Ok(Granted {
                 target,
-                anywhere,
                 approved: allowed || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
