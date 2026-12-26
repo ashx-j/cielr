@@ -587,6 +587,9 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::ToolOutput { .. }
+        | Event::UserMessage { .. }
+        | Event::UserImage(_)
+        | Event::ToolResult { .. }
         | Event::Text(_)
         | Event::TextLost { .. }
         | Event::Thinking(_)

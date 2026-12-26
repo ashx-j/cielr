@@ -64,7 +64,7 @@ use crate::session;
 use crate::session::record::{Asked, Header, HeldBlock, Subject};
 use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
+use crate::tools::{Content, Input, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -207,6 +207,16 @@ pub trait Thread {
     /// reported yet, for `session/close`, which reports them outside any turn. `close` stops the
     /// commands too.
     async fn stop_commands(&self) -> Vec<Exit>;
+
+    /// Whether `replay` works.
+    const REPLAYS: bool = false;
+
+    /// Reports the whole thread to `sink` (`session/load`), as the events its turns did, and the
+    /// user's messages as `Event::UserMessage`. No turn may run meanwhile. A tool call has no
+    /// `ToolRunning`, and an `edit` shows its replacements and not the whole file.
+    async fn replay(&self, _sink: &impl Sink) -> Result<(), Failure> {
+        Err(Failure::internal("This route has no text of its threads."))
+    }
 
     /// Ends the session (`session/close`): stops its background commands, syncs its log and
     /// releases its lock. The thread is not used afterwards.
@@ -474,6 +484,23 @@ pub enum Event<'a> {
     /// The first event of every turn, with the contract's turn id.
     TurnStarted {
         turn_id: &'a str,
+    },
+    /// Only from `Thread::replay`, since the client knows what it sent: the parts of a message as the
+    /// model read them, and what the user asked for in it.
+    UserMessage {
+        /// `None` is an image, which comes after it as a `UserImage`.
+        parts: &'a [Option<&'a str>],
+        asked: Option<&'a Asked>,
+        /// An older cielR wrote it, which did not note what the user asked for.
+        old: bool,
+    },
+    /// The next image of the last `UserMessage`.
+    UserImage(&'a Content),
+    /// Only from `Thread::replay`: the output of a call in a log of an older cielR, which does not
+    /// say how the call ended.
+    ToolResult {
+        call_id: &'a str,
+        output: &'a ToolOutput,
     },
     Text(&'a str),
     /// The connection broke in the middle of a text, and the model is asked again. The last

@@ -39,6 +39,14 @@ pub fn environment(cwd: &Path, shell: &str, now: SystemTime) -> String {
     )
 }
 
+/// The `cwd` in an environment item's text, or `None` for any other text.
+pub fn cwd_in(text: &str) -> Option<&Path> {
+    let (cwd, _) = text
+        .strip_prefix("<environment>\ncwd: ")?
+        .split_once("\nos: ")?;
+    Some(Path::new(cwd))
+}
+
 /// The HEAD of the repository `cwd` is in, read from its files without running `git`. A
 /// worktree's or submodule's `.git` file names its own git folder in a `gitdir:` line, which
 /// holds its HEAD. `None` outside a repository. The repository is looked up from `cwd` with
