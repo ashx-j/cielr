@@ -19,7 +19,7 @@ use ignore::overrides::Override;
 
 use super::Private;
 use super::open::{self, Kind, Purpose};
-use crate::limits::{WALK_MAX_DEPTH, WALK_OPEN_FOLDERS};
+use crate::limits::{WALK_OPEN_FOLDERS, WALK_PATH_MAX};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -105,7 +105,7 @@ impl Walk {
             private,
             globs,
             skip_git: true,
-            max_depth: WALK_MAX_DEPTH,
+            max_depth: usize::MAX,
             root: root.to_owned(),
             real_root: real_root.to_owned(),
             rules: Vec::new(),
@@ -268,7 +268,7 @@ impl Iterator for Walk {
             if self.skips(&path, &name, kind) {
                 continue;
             }
-            if kind.is_dir() && self.open.len() < self.max_depth {
+            if kind.is_dir() && self.open.len() < self.max_depth && !is_too_long(&path) {
                 self.enter = Some((name.clone(), path.clone()));
             }
             return Some(Entry { path, name, kind });
@@ -306,6 +306,12 @@ impl Rules {
             }),
         }
     }
+}
+
+fn is_too_long(path: &Path) -> bool {
+    let units = || path.to_string_lossy().encode_utf16().count();
+    // A path has no more units than bytes.
+    path.as_os_str().len() > WALK_PATH_MAX && !(cfg!(windows) && units() <= WALK_PATH_MAX)
 }
 
 fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
@@ -378,6 +384,25 @@ mod tests {
         let names = ["a.txt", "b.txt", "m.txt"];
         let all = (0..depth).flat_map(|level| names.map(|name| (level, name.into())));
         assert!(texts.into_iter().eq(all));
+    }
+
+    /// Each folder is made in the one around it, since no call takes the whole path.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_ends_at_the_longest_path() {
+        let scratch = Scratch::new();
+        let root = real(&scratch.0).unwrap();
+        let mut folder = open::Folder::at(&root, Purpose::Reach).unwrap();
+        let name = "a".repeat(200);
+        for _ in 0..30 {
+            folder = folder.make_folder(name.as_ref()).unwrap();
+        }
+        let private = Private::only(root.join("private"));
+        let walk = Walk::all(&root, &root, private, Override::empty());
+        let lengths: Vec<usize> = walk.map(|entry| entry.path.as_os_str().len()).collect();
+        let (last, entered) = lengths.split_last().unwrap();
+        assert!(*last > WALK_PATH_MAX, "{lengths:?}");
+        assert!(entered.iter().all(|length| *length <= WALK_PATH_MAX));
     }
 
     /// The walk goes on in the folder it opened, so what is private there counts, and not what is

@@ -352,16 +352,20 @@ impl Checks {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<T> {
         let turn = self.turn.acquire().await.map_err(io::Error::other)?;
-        self.took().1 = Some(Instant::now());
-        let check = Check {
-            checks: self,
-            _turn: turn,
-        };
+        let check = self.begin(turn);
         let done = spawn_blocking(move || {
             let _check = check;
             work()
         });
         Ok(done.await?)
+    }
+
+    fn begin(&'static self, turn: SemaphorePermit<'static>) -> Check {
+        self.took().1 = Some(Instant::now());
+        Check {
+            checks: self,
+            _turn: turn,
+        }
     }
 
     /// `timeout` for a connection that is made. The time in which a check runs, its own or another
@@ -371,21 +375,16 @@ impl Checks {
         limit: Duration,
         mut connected: impl Future<Output = T> + Unpin,
     ) -> Result<T, Elapsed> {
-        let (start, before) = (tokio::time::Instant::now(), self.all_took());
+        let (start, before) = (tokio::time::Instant::now(), all(&self.took()));
         let mut checked = Duration::ZERO;
         loop {
-            match timeout_at(start + limit + checked, &mut connected).await {
-                Err(_) if self.all_took() - before > checked => {
-                    checked = self.all_took() - before;
-                }
-                done => return done,
+            let done = timeout_at(start + limit + checked, &mut connected).await;
+            let now = all(&self.took()).saturating_sub(before);
+            if done.is_ok() || now <= checked {
+                return done;
             }
+            checked = now;
         }
-    }
-
-    fn all_took(&self) -> Duration {
-        let (before, since) = *self.took();
-        before + since.map_or(Duration::ZERO, |since| since.elapsed())
     }
 
     fn took(&self) -> MutexGuard<'_, (Duration, Option<Instant>)> {
@@ -395,9 +394,14 @@ impl Checks {
 
 impl Drop for Check {
     fn drop(&mut self) {
-        let all = self.checks.all_took();
-        *self.checks.took() = (all, None);
+        let mut took = self.checks.took();
+        *took = (all(&took), None);
     }
+}
+
+/// How long all checks took. The lock is held meanwhile, or a check that ends would turn it back.
+fn all((before, since): &(Duration, Option<Instant>)) -> Duration {
+    *before + since.map_or(Duration::ZERO, |since| since.elapsed())
 }
 
 /// Lets rustls process what was read of a handshake, the server's certificate among it.
@@ -456,7 +460,7 @@ mod tests {
 
     use tokio::net::TcpStream;
 
-    use super::{Checks, Link, Tls, tls_session};
+    use super::{Checks, Link, Tls, all, tls_session};
     use crate::model::testkit::run;
     use crate::tls;
 
@@ -479,6 +483,26 @@ mod tests {
             let silent = CHECKS.timeout(LIMIT, std::future::pending::<()>()).await;
             assert!(silent.is_err());
             assert!(started.elapsed() >= LIMIT + CHECK);
+        });
+    }
+
+    /// A connection that begins right when a check ends would else count less than none.
+    #[test]
+    fn the_time_of_the_checks_never_goes_back() {
+        static CHECKS: Checks = Checks::new();
+        let end = Instant::now() + Duration::from_millis(300);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while Instant::now() < end {
+                    drop(CHECKS.begin(CHECKS.turn.try_acquire().unwrap()));
+                }
+            });
+            let mut before = Duration::ZERO;
+            while Instant::now() < end {
+                let now = all(&CHECKS.took());
+                assert!(now >= before, "{before:?}, then {now:?}");
+                before = now;
+            }
         });
     }
 

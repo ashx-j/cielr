@@ -152,7 +152,7 @@ mod os {
     use std::path::{Component, Path, PathBuf};
 
     use libc::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY};
-    use libc::{O_EXCL, O_WRONLY, c_int};
+    use libc::{O_EXCL, O_NONBLOCK, O_WRONLY, c_int};
 
     use super::{Kind, Purpose};
 
@@ -164,9 +164,9 @@ mod os {
         if path.components().any(|part| part == Component::ParentDir) {
             return None;
         }
-        // Before it is open, since a pipe waits for its other end.
+        // Before it is open, since opening a device can do something.
         path.metadata().ok().filter(|found| found.is_file())?;
-        let file = without_links(path, O_RDONLY)?.ok()?;
+        let file = without_links(path, O_RDONLY | O_NONBLOCK)?.ok()?;
         Some((path.to_owned(), file))
     }
 
@@ -276,12 +276,22 @@ mod os {
 
         /// Opens the file `name` in this folder, which may be no link.
         pub fn read(&self, name: &OsStr) -> io::Result<File> {
-            self.open(name, O_RDONLY)
+            self.open_file(name, O_RDONLY)
         }
 
         /// Opens the file `name` in this folder, which may be no link, to write it.
         pub fn write(&self, name: &OsStr) -> io::Result<File> {
-            self.open(name, O_WRONLY)
+            self.open_file(name, O_WRONLY)
+        }
+
+        /// A pipe in the file's place would wait for its other end. This way it opens at once or
+        /// fails, and so do its reads and writes. A file has to be waited for only while another
+        /// program holds a lease on it.
+        fn open_file(&self, name: &OsStr, flags: c_int) -> io::Result<File> {
+            match self.open(name, flags | O_NONBLOCK) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.open(name, flags),
+                opened => opened,
+            }
         }
 
         /// Opens the file `name` in this folder, which may be no link, to write it. Makes it if it is
@@ -1048,6 +1058,24 @@ mod tests {
             assert_eq!(gone.kind(), ErrorKind::NotFound, "{name}");
         }
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    /// A pipe that took a file's place after the check. Nobody has its other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_no_thread() {
+        let scratch = Scratch::new();
+        let pipe = scratch.0.canonicalize().unwrap().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (done, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(read(&pipe).and_then(read_all)).unwrap();
+            done.send(super::change(&pipe).map(|_| Vec::new())).unwrap();
+        });
+        let next = || opened.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next().unwrap(), b"");
+        assert!(next().is_err());
     }
 
     /// As in a container that knows no `openat2`.
