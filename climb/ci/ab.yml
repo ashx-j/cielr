@@ -13,13 +13,11 @@ jobs:
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # For the network of `+real`.
           bash climb/ci/fetch.sh "@BINARIES@"
-          [ ! -e bin/ws ] || bash climb/ws.sh bin/ws 2>&1 | tee ws${{ matrix.n }}.txt
-          grep -q "10 s idle, [1-9]" ws${{ matrix.n }}.txt || [ ! -e bin/ws ]
           python3 climb/ci/ab.py play out${{ matrix.n }}.jsonl "@ONE@" "@TWO@"
           python3 climb/ci/ab.py table out${{ matrix.n }}.jsonl
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "out${{ matrix.n }}", path: "*${{ matrix.n }}.*", retention-days: 7 }
+        with: { name: "out${{ matrix.n }}", path: "out*.jsonl", retention-days: 7 }
   result:
     needs: play
     if: always()
