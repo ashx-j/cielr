@@ -539,12 +539,11 @@ impl Connected {
             .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
     }
 
-    /// The server may close a kept connection right before the request goes out. When no byte of it
-    /// left, that is as good as no connection.
+    /// The server may close a kept connection right before the request goes out.
     fn failed(&self, cause: io::Error) -> Error {
         let url = self.request.url.to_string();
         match self.kept_at == Some(self.connection.link.sent()) {
-            true => Error::Connect(url, cause),
+            true => Error::Stale(url, cause),
             false => Error::Send(url, cause),
         }
     }
@@ -556,8 +555,10 @@ pub enum Error {
     /// The address or a header cannot be used, so trying again is no use. The first string is why,
     /// and only a host that no request can name brings its address.
     Unusable(String, Option<String>),
-    /// No connection, or a kept one that ended before the request, so the server got nothing.
+    /// No connection, so the server got nothing.
     Connect(String, io::Error),
+    /// A kept connection ended before any byte of the request left, so the server got nothing.
+    Stale(String, io::Error),
     /// The connection broke, or no HTTP came back, before the answer's body.
     Send(String, io::Error),
     /// The answer's body broke off.
@@ -569,7 +570,7 @@ impl Error {
     pub fn what(&self) -> &'static str {
         match self {
             Error::Unusable(..) => "builder error",
-            Error::Connect(..) | Error::Send(..) => "error sending request",
+            Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
         }
     }
@@ -579,7 +580,7 @@ impl Error {
         match self {
             Error::Unusable(..) => true,
             Error::Connect(_, cause) => connect::is_final(cause),
-            Error::Send(..) | Error::Body(_) => false,
+            Error::Stale(..) | Error::Send(..) | Error::Body(_) => false,
         }
     }
 
@@ -587,9 +588,10 @@ impl Error {
     pub fn cause(&self) -> String {
         match self {
             Error::Unusable(why, _) => why.clone(),
-            Error::Connect(_, cause) | Error::Send(_, cause) | Error::Body(cause) => {
-                cause.to_string()
-            }
+            Error::Connect(_, cause)
+            | Error::Stale(_, cause)
+            | Error::Send(_, cause)
+            | Error::Body(cause) => cause.to_string(),
         }
     }
 }
@@ -598,7 +600,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.what())?;
         match self {
-            Error::Connect(url, _) | Error::Send(url, _) | Error::Unusable(_, Some(url)) => {
+            Error::Connect(url, _)
+            | Error::Stale(url, _)
+            | Error::Send(url, _)
+            | Error::Unusable(_, Some(url)) => {
                 write!(f, " for url ({url})")
             }
             Error::Unusable(_, None) | Error::Body(_) => Ok(()),

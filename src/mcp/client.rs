@@ -911,7 +911,7 @@ impl Http {
                     "could not take the request: {why}"
                 )));
             }
-            Ok(Err(error @ http::Error::Connect(..))) => {
+            Ok(Err(error @ (http::Error::Connect(..) | http::Error::Stale(..)))) => {
                 asked.store(false, Ordering::Relaxed);
                 return Err(Failure::NotSent(error.cause()));
             }

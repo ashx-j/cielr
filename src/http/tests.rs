@@ -1285,7 +1285,7 @@ fn tls_ends_in_order_on_both_sides() {
 
 /// The server may close a kept connection between the look at it and the request.
 #[test]
-fn a_kept_connection_that_ends_before_the_request_counts_as_none() {
+fn a_kept_connection_that_ends_before_the_request_is_stale() {
     fn answer_once(mut stream: impl Read + Write) {
         read_head(&mut stream);
         stream.write_all(OK).unwrap();
@@ -1321,7 +1321,7 @@ fn a_kept_connection_that_ends_before_the_request_counts_as_none() {
             close.send(()).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
             let failed = connected.send(b"").await.map(drop).unwrap_err();
-            assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
+            assert!(matches!(failed, Error::Stale(..)), "{failed:?}");
         });
         server.join().unwrap();
     }
