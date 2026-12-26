@@ -576,6 +576,23 @@ fn a_bad_line_before_the_last_fails_session_missing_naming_the_file() {
 }
 
 #[test]
+fn a_record_this_version_does_not_know_names_the_reason() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, b"{\"seq\":2,\"hologram\":{}}\n");
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
+            panic!("an unknown record loaded");
+        };
+        assert!(
+            message.ends_with("was written by a newer cielR"),
+            "{message}"
+        );
+    });
+}
+
+#[test]
 fn provider_items_keep_their_bytes() {
     within(LIMIT, || {
         let home = TempHome::new();

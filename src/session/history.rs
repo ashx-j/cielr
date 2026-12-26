@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, start_kind,
+    ToolResult, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -389,7 +389,11 @@ impl<B: Body> History<B> {
                     }
                 }
                 None => {
-                    unreadable_record.get_or_insert(reader.bad_line());
+                    let error = match is_known_kind(line) {
+                        true => reader.bad_line(),
+                        false => bad(&reader.path, "was written by a newer cielR"),
+                    };
+                    unreadable_record.get_or_insert(error);
                 }
             }
         }

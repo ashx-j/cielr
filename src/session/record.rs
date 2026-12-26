@@ -996,6 +996,15 @@ pub(super) fn start_kind(line: &[u8]) -> Option<&[u8]> {
     (kind[end] == b'"').then(|| &kind[..end])
 }
 
+/// Whether this version has the kind of `line`, a line that `Peek` reads but `Entry` does not.
+pub(super) fn is_known_kind(line: &[u8]) -> bool {
+    // serde has no list of the kinds, but it reads the kind before the body.
+    match serde_json::from_slice::<Entry<&RawValue>>(line) {
+        Ok(_) => true,
+        Err(error) => !error.to_string().starts_with("unknown variant"),
+    }
+}
+
 impl Peek {
     /// What the line at the start of `log` is, and its length, if there is a faster way than
     /// `serde_json` to read it.
