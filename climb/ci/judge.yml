@@ -19,6 +19,8 @@ jobs:
           sudo apt-get install -yq bubblewrap >/dev/null
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           rustup toolchain install
+          # The judge's reference commit pins this one, and its sandbox cannot install it.
+          rustup toolchain install 1.99.1 --profile minimal -c rustfmt,clippy -t x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
       - name: Let the user's own systemd hand out cgroups
         run: |
           sudo mkdir -p /etc/systemd/system/user@.service.d
@@ -30,7 +32,7 @@ jobs:
           set +e
           git fetch -q origin "@BINARIES@"
           # In a scope of its own, because the judge starts its measurements in the slice it runs in.
-          systemd-run --user --scope --quiet scripts/judge.sh --reviewed "@BINARIES@" 2>&1 | tee "$RUNNER_TEMP/judge.txt"; code=${PIPESTATUS[0]}
+          systemd-run --user --scope --quiet scripts/judge.sh @ONE@ --reviewed "@BINARIES@" 2>&1 | tee "$RUNNER_TEMP/judge.txt"; code=${PIPESTATUS[0]}
           mkdir out; cp "$RUNNER_TEMP/judge.txt" out; cp -r ~/.cache/cielr-judge/records ~/.cache/cielr-judge/logs out/ || true
           echo "exit $code"
         shell: bash
