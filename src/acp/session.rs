@@ -51,6 +51,7 @@ use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
 use crate::session::record::{Subject, arrived};
+use crate::tasks::{blocking, spawn_local};
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
@@ -454,10 +455,7 @@ impl<T: Thread + 'static> Session<T> {
         let id = self.next_prompt.get();
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
-        let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
-                .await
-                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        let built = blocking(move || prompt::build(id, content, sent, latest, &catalog)).await;
         if self.cancels.get() != cancels {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
@@ -594,9 +592,8 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    /// Boxed here, since tokio passes a future of this size over the stack several times.
     fn start_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
-        tokio::task::spawn_local(Box::pin(self.run_turn(view, work)));
+        spawn_local(self.run_turn(view, work));
     }
 
     async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {

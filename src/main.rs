@@ -28,6 +28,7 @@ mod session;
 #[cfg(unix)]
 mod signals;
 mod status;
+mod tasks;
 mod tls;
 mod tools;
 mod unread;

@@ -39,6 +39,7 @@ use crate::limits::{
 };
 use crate::proc;
 use crate::session::record::{BackgroundExit, BackgroundStart, ExitReason};
+use crate::tasks;
 
 /// Bytes read from a command at once. Each running command keeps a buffer of this size.
 const READ_BYTES: usize = 16 * 1024;
@@ -126,7 +127,7 @@ impl Written {
     /// The last `max` bytes, read on the blocking pool.
     async fn last(self, path: PathBuf, max: usize) -> Vec<u8> {
         let read = move || last_bytes(&path, self.saved, &Vec::from(self.unsaved), max);
-        tokio::task::spawn_blocking(read).await.unwrap_or_default()
+        tasks::spawn_blocking(read).await.unwrap_or_default()
     }
 }
 
@@ -185,7 +186,7 @@ impl Commands {
             ended: None,
         });
         let (commands, id) = (self.clone(), task_id.clone());
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             let _command_file = command_file;
             let (exit_code, reason) = follow(child, file, &written, timeout, &stop).await;
             let written = lock(&written).clone();
