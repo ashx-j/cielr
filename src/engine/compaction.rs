@@ -610,7 +610,7 @@ fn previous_summary(history: &History) -> io::Result<Option<PreviousSummary>> {
 }
 
 /// The summary and the kept messages in a history's summary item.
-fn summary_in(body: &RawValue) -> Option<(Option<String>, Option<String>)> {
+pub fn summary_in(body: &RawValue) -> Option<(Option<String>, Option<String>)> {
     let item: TextItem = serde_json::from_str(body.get()).ok()?;
     let mut texts = item.content?.into_iter().filter_map(|part| part.text);
     let text = texts.next()?;
@@ -818,6 +818,8 @@ mod tests {
                 "o".repeat(size)
             )),
             interrupted: false,
+            failed: None,
+            raw_output: None,
         })
     }
 

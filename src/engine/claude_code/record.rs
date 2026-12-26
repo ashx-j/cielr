@@ -561,6 +561,9 @@ pub fn tool_result(call_id: &str, is_error: bool) -> Record {
             outcome: outcome.into(),
         }),
         interrupted: false,
+        // `item` says it.
+        failed: None,
+        raw_output: None,
     })
 }
 

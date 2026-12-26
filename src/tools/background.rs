@@ -1,8 +1,8 @@
 //! Background commands: `bash` with `background: true`, `bash_output` and `bash_stop`.
 //!
 //! A thread's [`Commands`] are part of its [`ToolContext`], so a call on any engine reaches them
-//! through [`super::run_within`]. A task of its own follows each command (`follow`). It sleeps while the
-//! command prints nothing and writes what it prints to the output file. Memory holds the output
+//! through [`super::run_within`]. A task of its own follows each command (`follow`). It sleeps while
+//! the command prints nothing and writes what it prints to the output file. Memory holds the output
 //! only past the file's limit, and then its last `output::TAIL_BYTES`.
 //!
 //! A command ends when its shell does, at its timeout, or when it is stopped. Whatever is left

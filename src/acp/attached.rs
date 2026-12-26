@@ -64,3 +64,9 @@ fn unclosed(text: &str) -> String {
     }
     unclosed
 }
+
+/// The name in a block that `block` made, or `None` for any other text.
+pub fn name_in(text: &str) -> Option<&str> {
+    let (name, _) = text.strip_prefix(OPEN)?.split_once("\">\n")?;
+    text.ends_with("</attached_resource>").then_some(name)
+}

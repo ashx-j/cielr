@@ -129,13 +129,19 @@ pub struct McpCapabilities {
     pub sse: bool,
 }
 
-/// `session/resume`, `session/fork` and `session/close`, which cielR always offers.
+/// The session methods cielR offers next to `session/new` and `session/prompt`.
 #[derive(Serialize, Default)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct SessionCapabilities {
     pub resume: Empty,
     pub fork: Empty,
     pub close: Empty,
+    /// Not for Ciel, which keeps its own list of threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Empty>,
+    /// As `list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<Empty>,
 }
 
 /// `agentInfo` of the `initialize` answer, from `identity.rs`.
@@ -156,7 +162,30 @@ pub struct NewSessionResponse<'a> {
     pub config_options: Vec<ConfigOption>,
 }
 
-/// The answer to `session/resume` and `session/set_config_option`.
+/// The answer to `session/list`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsResponse {
+    pub sessions: Vec<SessionInfo>,
+    /// Left out on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub session_id: SessionId<'static>,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+/// The answer to `session/resume`, `session/load` and `session/set_config_option`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -340,6 +369,11 @@ pub struct TurnMark<'a> {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionUpdate<'a> {
+    /// Only in the answer to `session/load`. The parts of 1 message have the same id.
+    UserMessageChunk {
+        message_id: Cow<'a, str>,
+        content: ResultBlock<'a>,
+    },
     AgentMessageChunk {
         content: ContentBlock<'a>,
     },
@@ -486,7 +520,7 @@ pub enum ToolCallContent<'a> {
     },
 }
 
-/// A `ContentBlock` of a tool's result.
+/// A `ContentBlock` of a tool's result, or of a message in a replay.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(
@@ -505,11 +539,16 @@ pub enum ResultBlock<'a> {
 }
 
 impl SessionUpdate<'_> {
-    /// The texts and images of a tool's result.
+    /// The texts and images of a tool's result, or of a message in a replay.
     pub fn long(&self) -> Long<'_> {
         let mut long = Long::default();
-        let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
-            return long;
+        let content = match self {
+            Self::ToolCallUpdate(ToolCallUpdate { content, .. }) => content,
+            Self::UserMessageChunk { content, .. } => {
+                content.add_to(&mut long);
+                return long;
+            }
+            _ => return long,
         };
         for content in content.iter().flatten() {
             match content {
@@ -519,13 +558,19 @@ impl SessionUpdate<'_> {
                     long.texts += old_text.as_ref().map_or(0, |text| text.0.len());
                     long.texts += new_text.0.len();
                 }
-                ToolCallContent::Content { content } => match content {
-                    ResultBlock::Text { text } => long.texts += text.0.len(),
-                    ResultBlock::Image { data, .. } => long.images.push(&data.0),
-                },
+                ToolCallContent::Content { content } => content.add_to(&mut long),
             }
         }
         long
+    }
+}
+
+impl ResultBlock<'_> {
+    fn add_to<'b>(&'b self, long: &mut Long<'b>) {
+        match self {
+            Self::Text { text } => long.texts += text.0.len(),
+            Self::Image { data, .. } => long.images.push(&data.0),
+        }
     }
 }
 

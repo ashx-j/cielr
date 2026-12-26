@@ -50,11 +50,21 @@ pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
             scan.skip(b",\"item\":")?;
             let item = scan.item()?;
             let interrupted = scan.skip(b",\"interrupted\":true").is_some();
+            let failed = match scan.skip(b",\"failed\":") {
+                Some(()) if scan.skip(b"true").is_some() => Some(true),
+                Some(()) => scan.skip(b"false").map(|()| Some(false))?,
+                None => None,
+            };
+            if scan.skip(b",\"rawOutput\":").is_some() {
+                scan.item()?;
+            }
             scan.skip(b"}")?;
             Record::ToolResult(ToolResult {
                 call_id,
                 item,
                 interrupted,
+                failed,
+                raw_output: None,
             })
         }
         _ => return None,

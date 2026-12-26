@@ -10,8 +10,10 @@
 //! exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -23,12 +25,12 @@ use tokio::sync::Notify;
 use super::SIGN_IN_FLAG;
 use super::agent::{
     AgentCapabilities, AuthMethod, ConfigOptionsResponse, ErrorClass, Implementation,
-    InitializeResponse, McpCapabilities, NewSessionResponse, PromptCapabilities,
-    SessionCapabilities, WireMark,
+    InitializeResponse, ListSessionsResponse, McpCapabilities, NewSessionResponse,
+    PromptCapabilities, SessionCapabilities, SessionInfo, WireMark,
 };
 use super::client::{
     Client, ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer,
-    McpServer, NamedValue, StdioMcpServer, take_images, uncut,
+    ListSessionsRequest, McpServer, NamedValue, StdioMcpServer, take_images, uncut,
 };
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
@@ -42,13 +44,16 @@ use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_i
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
 use crate::mcp::toolbox::{HttpServer, Servers};
+use crate::model::responses::iso_8601;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
-use crate::session::prune;
+use crate::session::list::Cursor;
+use crate::session::{self, Paths, history, prune};
 #[cfg(unix)]
 use crate::signals::Signals;
 use crate::status::{Route, Sources};
 use crate::tasks::{self, blocking, spawn_local};
+use crate::tools::CancelSignal;
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
@@ -60,6 +65,13 @@ pub struct Agent<E: Engine> {
     homes: Homes,
     route: Route,
     sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
+    /// The threads that a load, a resume or a delete opens or deletes now. Another one of the same
+    /// thread waits.
+    reserved: RefCell<HashSet<String>>,
+    /// Signalled when one of them is free again.
+    freed: Notify,
+    /// Each load from its request on. An ended one stays until the next.
+    loads: RefCell<Vec<Rc<Load>>>,
     /// How many `session/close` requests run, whose sessions are no longer in `sessions`.
     closes: Cell<usize>,
     /// Signalled when one of them was answered.
@@ -86,6 +98,9 @@ impl<E: Engine + 'static> Agent<E> {
             homes,
             route,
             sessions: RefCell::new(HashMap::new()),
+            reserved: RefCell::default(),
+            freed: Notify::new(),
+            loads: RefCell::default(),
             closes: Cell::new(0),
             closed: Notify::new(),
             unprompted: RefCell::new(None),
@@ -121,6 +136,10 @@ impl<E: Engine + 'static> Agent<E> {
         }
         // The requests of the last batch start only when the runtime turns to their tasks.
         tokio::task::yield_now().await;
+        self.loads
+            .take()
+            .iter()
+            .for_each(|load| load.ended.cancel());
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
             session.stop().await;
@@ -160,10 +179,7 @@ impl<E: Engine + 'static> Agent<E> {
                         }
                         self.request(id, request);
                     }
-                    Ok(None) => self.peer.fail(
-                        Some(id),
-                        RpcError::MethodNotFound(format!("cielR has no method {method}.")),
-                    ),
+                    Ok(None) => self.peer.fail(Some(id), no_method(method)),
                     // The error names a column, which has to be the one in the client's line.
                     Err(_) if !images.is_empty() => {
                         uncut(&mut line, images);
@@ -206,7 +222,9 @@ impl<E: Engine + 'static> Agent<E> {
                 self.initialized.set(true);
                 let client = initialize.client();
                 self.peer.client.set(client);
-                self.peer.answer(id, initialize_answer(client, self.route));
+                let loads = E::Thread::REPLAYS && !client.ciel;
+                self.peer
+                    .answer(id, initialize_answer(client, loads, self.route));
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
                 drop(tasks::spawn_blocking(move || {
@@ -225,12 +243,43 @@ impl<E: Engine + 'static> Agent<E> {
                 spawn_local(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
+                self.end_loads(&close.session_id);
                 self.closes.set(self.closes.get() + 1);
                 spawn_local(async move {
                     agent.close(id, close.session_id).await;
                     agent.closes.set(agent.closes.get() - 1);
                     agent.closed.notify_one();
                 });
+            }
+            ClientRequest::ListSessions(_)
+            | ClientRequest::DeleteSession(_)
+            | ClientRequest::LoadSession(_)
+                if from_ciel =>
+            {
+                let error = "cielR offers Ciel no session/list, session/delete or session/load.";
+                (self.peer).fail(Some(id), RpcError::MethodNotFound(error.to_owned()));
+            }
+            ClientRequest::ListSessions(list) => {
+                spawn_local(async move { agent.list(id, list).await });
+            }
+            ClientRequest::DeleteSession(delete) => {
+                spawn_local(async move { agent.delete(id, delete.session_id).await });
+            }
+            ClientRequest::LoadSession(_) if !E::Thread::REPLAYS => {
+                let error = "Claude Code keeps the texts of this route's threads, so cielR cannot \
+                             send them again. Use session/resume.";
+                (self.peer).fail(Some(id), RpcError::MethodNotFound(error.to_owned()));
+            }
+            ClientRequest::LoadSession(load) => {
+                let servers = mcp_servers(load.mcp_servers, from_ciel);
+                let running = Rc::new(Load {
+                    id: load.session_id,
+                    ended: CancelSignal::default(),
+                });
+                let mut loads = self.loads.borrow_mut();
+                loads.retain(|load| Rc::strong_count(load) > 1);
+                loads.push(running.clone());
+                spawn_local(async move { agent.load(id, &running, load.cwd, servers).await });
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
@@ -283,6 +332,9 @@ impl<E: Engine + 'static> Agent<E> {
     fn notification(&self, notification: ClientNotification) {
         let (ClientNotification::Cancel(target) | ClientNotification::Prewarm(target)) =
             &notification;
+        if matches!(notification, ClientNotification::Cancel(_)) {
+            self.end_loads(&target.session_id);
+        }
         let Some(session) = self
             .sessions
             .borrow()
@@ -294,6 +346,13 @@ impl<E: Engine + 'static> Agent<E> {
         match notification {
             ClientNotification::Cancel(_) => session.cancel(),
             ClientNotification::Prewarm(_) => session.thread.prewarm(),
+        }
+    }
+
+    /// Ends the loads of thread `id`, also those that have not opened it yet.
+    fn end_loads(&self, id: &SessionId) {
+        for load in self.loads.borrow().iter().filter(|load| load.id.0 == id.0) {
+            load.ended.cancel();
         }
     }
 
@@ -439,41 +498,195 @@ impl<E: Engine + 'static> Agent<E> {
     }
 
     async fn resume(self: Rc<Self>, request: RequestId, id: SessionId<'static>, servers: Servers) {
-        if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
-            session.forget_allows();
-            session.thread.resumed();
-            session.thread.set_mcp_servers(servers);
-            let config_options = session.config_options();
-            self.peer
-                .answer(request, ConfigOptionsResponse { config_options });
-            return session.send_commands();
+        let activated = async {
+            let _reserved = self.reserve(&id.0).await;
+            let (session, was_open) = self.activate(&id.0).await?;
+            session.activated(was_open, servers);
+            Ok(session)
+        };
+        match activated.await {
+            Ok(session) => self.answer_activation(request, &session),
+            Err(failure) => self.fail_source(request, &id.0, &failure),
+        }
+    }
+
+    /// `session/resume` with the whole thread before the answer. One that it refuses changes nothing.
+    async fn load(
+        self: Rc<Self>,
+        request: RequestId,
+        Load { id, ended }: &Load,
+        cwd: PathBuf,
+        servers: Servers,
+    ) {
+        let load = async {
+            let reserved = self.reserve(&id.0).await;
+            let own = self.folder(&id.0).await?;
+            let folders = (own.clone(), cwd.clone());
+            if !blocking(move || is_same_folder(&folders.0, &folders.1)).await {
+                return Err(Unloaded::OtherFolder(own));
+            }
+            let (session, was_open) = self.activate(&id.0).await?;
+            let quiet = session.quiet()?;
+            session.activated(was_open, servers);
+            drop(reserved);
+            session.replay(quiet).await?;
+            Ok(session)
+        };
+        let loaded = tokio::select! {
+            biased;
+            () = ended.cancelled() => Err(Unloaded::Failed(Failure {
+                class: ErrorClass::Internal,
+                message: "The load was cancelled.".into(),
+                retryable: true,
+                reset_at: None,
+            })),
+            loaded = load => loaded,
+        };
+        match loaded {
+            Ok(session) => self.answer_activation(request, &session),
+            Err(Unloaded::Failed(failure)) => self.fail_source(request, &id.0, &failure),
+            Err(Unloaded::OtherFolder(own)) => {
+                let error = format!(
+                    "The thread works in {}, not in {}.",
+                    own.display(),
+                    cwd.display()
+                );
+                (self.peer).fail(Some(request), RpcError::InvalidParams(error));
+            }
+        }
+    }
+
+    /// The folder thread `id` works in.
+    async fn folder(&self, id: &str) -> Result<PathBuf, Failure> {
+        let open = self.sessions.borrow().get(id).cloned();
+        if let Some(session) = open {
+            return Ok(session.thread.cwd().to_owned());
+        }
+        let (home, id) = (self.home.clone(), id.to_owned());
+        let header = blocking(move || history::read_header(&home, &id)).await?;
+        Ok(header.cwd.into())
+    }
+
+    /// Keeps every other load, resume and delete of thread `id` waiting until the answer is dropped.
+    async fn reserve(&self, id: &str) -> Reserved<'_, E> {
+        while !self.reserved.borrow_mut().insert(id.to_owned()) {
+            self.freed.notified().await;
+        }
+        Reserved {
+            agent: self,
+            id: id.to_owned(),
+        }
+    }
+
+    fn answer_activation(&self, request: RequestId, session: &Session<E::Thread>) {
+        let config_options = session.config_options();
+        (self.peer).answer(request, ConfigOptionsResponse { config_options });
+        session.send_commands();
+    }
+
+    /// The session of thread `id`, which this opens unless it `was_open`. The caller reserved `id`.
+    async fn activate(
+        self: &Rc<Self>,
+        id: &str,
+    ) -> Result<(Rc<Session<E::Thread>>, bool), Failure> {
+        let open = self.sessions.borrow().get(id).cloned();
+        if let Some(session) = open {
+            return Ok((session, true));
         }
         // The cwd is the thread's own, from its log, so the catalog is read once it is known.
         let (models, models_due) = {
             let (home, route) = (self.home.clone(), self.route);
             blocking(move || Models::read(&home, route)).await
         };
-        match self.engine.resume(&id.0, fallback_settings(&models)).await {
-            Ok(thread) => {
-                thread.set_mcp_servers(servers);
-                let cwd = thread.cwd().to_owned();
-                let homes = self.homes.clone();
-                let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
-                let session = self.open(
-                    thread,
-                    RouteRead {
-                        models,
-                        models_due,
-                        catalog: Arc::new(catalog),
-                        registration: None,
-                    },
-                );
-                let config_options = session.config_options();
-                self.peer
-                    .answer(request, ConfigOptionsResponse { config_options });
-                session.send_commands();
+        let thread = (self.engine).resume(id, fallback_settings(&models)).await?;
+        let (cwd, homes) = (thread.cwd().to_owned(), self.homes.clone());
+        let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
+        let route = RouteRead {
+            models,
+            models_due,
+            catalog: Arc::new(catalog),
+            registration: None,
+        };
+        Ok((self.open(thread, route), false))
+    }
+
+    /// `session/delete`, with the rules of `cielr sessions delete`. The request names no folder, and a
+    /// thread of another route, which the list never showed, stays, as does one cielR cannot read.
+    async fn delete(&self, request: RequestId, id: SessionId<'static>) {
+        let fail = |failure: Failure| {
+            (self.peer).fail(
+                Some(request.clone()),
+                RpcError::Failed(error_data(&failure)),
+            );
+        };
+        let _reserved = self.reserve(&id.0).await;
+        if self.sessions.borrow().contains_key(id.0.as_ref()) {
+            return fail(Failure {
+                class: ErrorClass::SessionBusy,
+                message: "The thread is open here. Close it before you delete it.".into(),
+                retryable: false,
+                reset_at: None,
+            });
+        }
+        let (home, route) = (self.home.clone(), self.route.id());
+        let deleted = blocking(move || {
+            let log = Paths::new(&home, &id.0).map(|paths| paths.log());
+            let is_missing = |log: PathBuf| {
+                fs::symlink_metadata(log)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            };
+            let other = match history::read_header(&home, &id.0) {
+                Ok(header) => header.route,
+                // An earlier delete that failed may have left its other files.
+                Err(_) if log.map_or(true, is_missing) => route.to_owned(),
+                Err(error) => {
+                    let text = format!("cielR deletes no thread that it cannot read: {error}");
+                    return Err(Failure::internal(text));
+                }
+            };
+            if other != route {
+                let text = format!("The thread is one of route {other}, not of route {route}.");
+                return Err(Failure::internal(text));
             }
-            Err(failure) => self.fail_source(request, &id.0, &failure),
+            match prune::delete(&home, &id.0) {
+                Ok(()) | Err(session::Error::Missing(_)) => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        });
+        match deleted.await {
+            Ok(()) => self.peer.answer(request, Empty {}),
+            Err(failure) => fail(failure),
+        }
+    }
+
+    async fn list(&self, request: RequestId, list: ListSessionsRequest) {
+        let after = match list.cursor.as_deref().map(Cursor::parse) {
+            Some(None) => {
+                let error = RpcError::InvalidParams("The cursor is not one of cielR's.".into());
+                return self.peer.fail(Some(request), error);
+            }
+            after => after.flatten(),
+        };
+        let (home, route) = (self.home.clone(), self.route.id());
+        let page = move || session::list::list(&home, route, list.cwd.as_deref(), after.as_ref());
+        match blocking(page).await {
+            Ok(page) => {
+                let sessions = page.rows.into_iter().map(|row| SessionInfo {
+                    session_id: SessionId(row.id.into()),
+                    cwd: row.cwd,
+                    title: row.title,
+                    updated_at: iso_8601((row.changed / 1000) as i64),
+                });
+                let answer = ListSessionsResponse {
+                    sessions: sessions.collect(),
+                    next_cursor: page.next,
+                };
+                self.peer.answer(request, answer);
+            }
+            Err(error) => {
+                let failure = Failure::internal(format!("cielR cannot list its threads: {error}"));
+                (self.peer).fail(Some(request), RpcError::Failed(error_data(&failure)));
+            }
         }
     }
 
@@ -527,6 +740,45 @@ impl<E: Engine + 'static> Agent<E> {
     }
 }
 
+/// Frees the thread again when it drops.
+struct Reserved<'a, E: Engine> {
+    agent: &'a Agent<E>,
+    id: String,
+}
+
+impl<E: Engine> Drop for Reserved<'_, E> {
+    fn drop(&mut self) {
+        self.agent.reserved.borrow_mut().remove(&self.id);
+        self.agent.freed.notify_waiters();
+    }
+}
+
+/// A `session/load` that runs.
+struct Load {
+    id: SessionId<'static>,
+    /// The client cancelled it or closes the thread.
+    ended: CancelSignal,
+}
+
+/// Why a load failed.
+enum Unloaded {
+    Failed(Failure),
+    /// The thread works in this folder, and the client named another one.
+    OtherFolder(PathBuf),
+}
+
+impl From<Failure> for Unloaded {
+    fn from(failure: Failure) -> Unloaded {
+        Unloaded::Failed(failure)
+    }
+}
+
+/// Whether both paths name the same folder. Blocks.
+fn is_same_folder(own: &Path, given: &Path) -> bool {
+    let whole = |path| fs::canonicalize(path).ok();
+    own == given || whole(own).is_some_and(|own| whole(given) == Some(own))
+}
+
 /// What an activation reads before it opens a thread.
 struct RouteRead {
     models: Models,
@@ -556,8 +808,12 @@ async fn terminated() {
     std::future::pending().await
 }
 
+fn no_method(name: &str) -> RpcError {
+    RpcError::MethodNotFound(format!("cielR has no method {name}."))
+}
+
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.
-fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
+fn initialize_answer(client: Client, load_session: bool, route: Route) -> InitializeResponse {
     let ciel = client.ciel;
     let sign_in = client.terminal_sign_in.then(|| AuthMethod::Terminal {
         id: route.id().to_owned(),
@@ -567,7 +823,7 @@ fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
     InitializeResponse {
         protocol_version: 1,
         agent_capabilities: AgentCapabilities {
-            load_session: false,
+            load_session,
             prompt_capabilities: PromptCapabilities {
                 image: true,
                 audio: false,
@@ -577,7 +833,11 @@ fn initialize_answer(client: Client, route: Route) -> InitializeResponse {
                 http: true,
                 sse: false,
             },
-            session_capabilities: SessionCapabilities::default(),
+            session_capabilities: SessionCapabilities {
+                list: (!ciel).then_some(Empty {}),
+                delete: (!ciel).then_some(Empty {}),
+                ..SessionCapabilities::default()
+            },
         },
         auth_methods: sign_in.into_iter().collect(),
         agent_info: Implementation {

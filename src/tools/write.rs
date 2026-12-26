@@ -120,11 +120,11 @@ pub fn run(args: Args, may: &MayChange, ctx: &ToolContext) -> Result<ToolOutput,
         args.content.len(),
         args.path
     ));
-    output.diff = Some(FileDiff {
+    output.diffs = vec![FileDiff {
         path,
         old_text,
         new_text: args.content,
-    });
+    }];
     Ok(output)
 }
 
@@ -233,8 +233,8 @@ mod tests {
             assert!(!out.is_error, "{}", text(&out));
             assert_eq!(text(&out), "Successfully wrote 4 bytes to new/dir/a.txt");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
-            let diff = out.diff.unwrap();
-            assert_eq!((diff.path, diff.old_text), (path.clone(), None));
+            let [diff] = &out.diffs[..] else { panic!() };
+            assert_eq!((&diff.path, &diff.old_text), (&path, &None));
 
             let out = call(
                 "write",
@@ -244,7 +244,7 @@ mod tests {
             .await;
             assert_eq!(text(&out), "Successfully wrote 3 bytes to new/dir/a.txt");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
-            let diff = out.diff.unwrap();
+            let [diff] = &out.diffs[..] else { panic!() };
             assert_eq!(diff.old_text.as_deref(), Some("one\n"));
             assert_eq!(diff.new_text, "two");
         });

@@ -45,6 +45,13 @@ pub enum ClientRequest {
     ForkSession(ForkSessionRequest),
     #[cfg_attr(test, serde(rename = "session/close"))]
     CloseSession(SessionRef),
+    /// This and the next 2 are not for Ciel.
+    #[cfg_attr(test, serde(rename = "session/list"))]
+    ListSessions(ListSessionsRequest),
+    #[cfg_attr(test, serde(rename = "session/delete"))]
+    DeleteSession(SessionRef),
+    #[cfg_attr(test, serde(rename = "session/load"))]
+    LoadSession(ResumeSessionRequest),
     #[cfg_attr(test, serde(rename = "session/prompt"))]
     Prompt(PromptRequest),
     #[cfg_attr(test, serde(rename = "session/set_config_option"))]
@@ -69,6 +76,9 @@ impl ClientRequest {
             "session/resume" => Self::ResumeSession(read(params)?),
             "session/fork" => Self::ForkSession(read(params)?),
             "session/close" => Self::CloseSession(read(params)?),
+            "session/list" => Self::ListSessions(read(params)?),
+            "session/delete" => Self::DeleteSession(read(params)?),
+            "session/load" => Self::LoadSession(read(params)?),
             "session/prompt" => Self::Prompt(read(params)?),
             "session/set_config_option" => Self::SetConfigOption(read(params)?),
             "_cielr/background_stop" => Self::BackgroundStop(read(params)?),
@@ -220,6 +230,17 @@ pub struct ResumeSessionRequest {
     pub cwd: PathBuf,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
+}
+
+/// `session/list`. Both fields may be `null`.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsRequest {
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub cwd: Option<PathBuf>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub cursor: Option<String>,
 }
 
 /// `session/fork`. `session_id` is the source thread's.
@@ -525,7 +546,8 @@ pub struct SetConfigOptionRequest {
     pub value: String,
 }
 
-/// Params that name a session only: `session/close`, `session/cancel`, `_cielr/prewarm`.
+/// Params that name a session only: `session/close`, `session/delete`, `session/cancel`,
+/// `_cielr/prewarm`.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]

@@ -1270,7 +1270,7 @@ mod tests {
                     let start = format!("Could not write {name}: ");
                     Err(text.strip_prefix(&start).unwrap_or(&text).to_owned())
                 }
-                false => Ok(output.diff.unwrap().old_text),
+                false => Ok(output.diffs[0].old_text.clone()),
             };
             let path = scratches[1].0.join(&name);
             let theirs = fs::create_dir_all(path.parent().unwrap()).and_then(|()| {

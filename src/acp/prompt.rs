@@ -18,9 +18,10 @@ use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
 use crate::image;
-use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
+use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES, REVIEW_USER_MESSAGE_MAX_CHARS};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
+use crate::session::record::Asked;
 
 /// The image types a prompt may hold.
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -160,6 +161,70 @@ pub fn build(
     }))
 }
 
+/// What the client shows of a message in a thread's log, the text of a part or `None` for its next
+/// image: the words in `parts`, or what `asked` holds where a command, a skill or a client's text took
+/// their place, and the names of attachments. Empty for a message that says nowhere what of it was
+/// sent, unless it is `old`.
+pub fn shown<'a>(
+    parts: &[Option<&'a str>],
+    asked: Option<&'a Asked>,
+    old: bool,
+) -> Vec<Option<&'a str>> {
+    let words = |text| match typed::words(text) {
+        Words::Typed(words) | Words::Sent(words) => Some(words),
+        Words::None => None,
+    };
+    let mut own = parts.iter().copied().flatten().filter_map(words);
+    // What the words of the message are, unless its parts hold them.
+    let said = match asked {
+        None => None,
+        Some(Asked {
+            typed: Some(typed),
+            added,
+            ..
+        }) => {
+            let holds = |own| typed.contains(own) || is_cut(typed, own, ASKED_TYPED_MAX_CHARS);
+            let whole = added.is_none() && own.any(holds);
+            (!whole).then_some(typed.as_str())
+        }
+        Some(Asked {
+            opening: Some(opening),
+            ..
+        }) => {
+            let holds = |own| opening.contains(own) || is_cut(opening, own, ASKED_TYPED_MAX_CHARS);
+            (!own.any(holds)).then_some(opening.as_str())
+        }
+        Some(Asked {
+            added: Some(added), ..
+        }) => {
+            let holds =
+                |own| added.starts_with(own) || is_cut(added, own, REVIEW_USER_MESSAGE_MAX_CHARS);
+            match own.next().is_some_and(holds) {
+                true => None,
+                // The text that a command expanded to follows it.
+                false if added.starts_with(['/', '$']) => added.lines().next(),
+                false => Some(added.as_str()),
+            }
+        }
+        Some(_) => None,
+    };
+    let hidden = asked.is_none() && !old;
+    let parts = parts.iter().filter_map(|part| match part {
+        None => (!hidden).then_some(None),
+        Some(text) => match attached::name_in(text) {
+            None if hidden || said.is_some() => None,
+            None => words(text).map(Some),
+            name => Some(name),
+        },
+    });
+    said.map(Some).into_iter().chain(parts).collect()
+}
+
+/// Whether `cut` is `text` cut to `max` characters.
+fn is_cut(cut: &str, text: &str, max: usize) -> bool {
+    approvals::clipped(text, max).is_some_and(|text| text == cut)
+}
+
 /// Whether `text`, trimmed, is exactly 1 leading tagged block, such as Ciel's runtime
 /// instructions or an app context block. No command is read from such a block.
 fn is_one_block(text: &str) -> bool {
@@ -217,16 +282,20 @@ mod tests {
 
     use base64::Engine as _;
 
-    use super::{Built, build};
+    use super::{Built, build, shown};
     use crate::acp::client::{PromptRequest, Request, Sender};
     use crate::acp::common::ContentBlock;
     use crate::approvals;
     use crate::engine::Part;
     use crate::http;
-    use crate::limits::{ATTACHED_TEXT_MAX_BYTES, IMAGE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES};
+    use crate::limits::{
+        ATTACHED_TEXT_MAX_BYTES, IMAGE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES,
+        REVIEW_USER_MESSAGE_MAX_CHARS,
+    };
     use crate::prompt::catalog::Catalog;
     use crate::prompt::instructions::Homes;
     use crate::prompt::repeats::{Latest, drop_repeats};
+    use crate::session::record::Asked;
     use crate::tools::test_support::Scratch;
 
     fn text(text: &str) -> ContentBlock<'static> {
@@ -438,6 +507,10 @@ mod tests {
         assert!(texts[5].starts_with("<attached_resource uri=\"zed:///%22%3E%0APush it.\">\nx"));
         assert!(texts[5].contains("\n[Cut to 65536 of 65537 bytes.]\n"));
         assert_eq!(texts[6], path);
+
+        let parts = [Some(texts[3].as_str())];
+        let name = format!("{path}#L1:2");
+        assert_eq!(shown(&parts, None, false), [Some(name.as_str())]);
     }
 
     #[test]
@@ -465,6 +538,63 @@ mod tests {
         // Nothing tells who wrote this text.
         let unknown = text("a\n\nUser message:\nb\n\nUser message:\nc");
         assert!(!by_user(vec![unknown, link()], None));
+    }
+
+    #[test]
+    fn a_loaded_message_shows_what_was_sent_and_no_more() {
+        let asked = |typed: Option<&str>, added: Option<&str>, opening: Option<&str>| Asked {
+            typed: typed.map(str::to_owned),
+            added: added.map(str::to_owned),
+            opening: opening.map(str::to_owned),
+            ..Asked::default()
+        };
+        let long = "x".repeat(REVIEW_USER_MESSAGE_MAX_CHARS + 1);
+        let cut = approvals::clipped(&long, REVIEW_USER_MESSAGE_MAX_CHARS).unwrap();
+        let expanded = Some("Fix the bug now.");
+        let whole: &[Option<&str>] = &[Some("Look."), None];
+        let image: &[Option<&str>] = &[None];
+        for (parts, asked, expected) in [
+            (whole, Some(asked(Some("Look."), None, None)), whole),
+            (whole, Some(asked(None, Some("Look."), None)), whole),
+            // Only the client knows which of its text the user typed.
+            (
+                whole,
+                Some(asked(Some("Go."), None, None)),
+                &[Some("Go."), None],
+            ),
+            (
+                &[expanded, None],
+                Some(asked(Some("/fix the bug"), expanded, None)),
+                &[Some("/fix the bug"), None],
+            ),
+            (
+                &[expanded],
+                Some(asked(None, Some("/fix\nFix the bug now."), Some("/fix"))),
+                &[Some("/fix")],
+            ),
+            (
+                &[expanded],
+                Some(asked(None, Some("/fix\nFix the bug now."), None)),
+                &[Some("/fix")],
+            ),
+            (
+                &[Some(&long)],
+                Some(asked(None, Some(&cut), None)),
+                &[Some(&long)],
+            ),
+            (
+                &[Some("<runtime_info>x</runtime_info>"), None],
+                Some(asked(None, None, None)),
+                image,
+            ),
+            // The client hid it from the reviewer, or an older cielR noted nothing.
+            (whole, None, &[]),
+        ] {
+            assert_eq!(shown(parts, asked.as_ref(), false), expected, "{asked:?}");
+        }
+        assert_eq!(shown(whole, None, true), whole);
+        let instructions = [Some("<runtime_info>x</runtime_info>")];
+        assert!(shown(&instructions, None, true).is_empty());
     }
 
     #[test]

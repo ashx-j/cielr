@@ -682,6 +682,8 @@ fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Recor
                 call_id: result.call_id.clone(),
                 item: short.unwrap_or(item),
                 interrupted: result.interrupted,
+                failed: result.failed,
+                raw_output: None,
             }))
         }
         _ => Some(log.record(entry)?),
