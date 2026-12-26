@@ -443,6 +443,10 @@ pub const SCHEMA_MAX_BYTES: usize = 256 * 1024;
 /// since a small schema can lead to itself along millions of paths.
 pub const SCHEMA_MAX_STEPS: usize = 1_000;
 
+/// How many credentials of an MCP server a tool's result is searched for one after the other, before
+/// an automaton that finds them all at once and stays in memory is worth it.
+pub const MCP_SECRETS_ONE_BY_ONE: usize = 8;
+
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.
 pub const MCP_LIST_MAX_PAGES: usize = 100;

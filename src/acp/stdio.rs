@@ -50,10 +50,16 @@ impl Input {
     /// Reads stdin in lines of at most `max` bytes. Call it in the runtime.
     pub fn start(max: usize) -> Input {
         #[cfg(target_os = "linux")]
-        if let Some(input) = Input::polled(standard(libc::STDIN_FILENO), max) {
-            return input;
+        {
+            let stdin = standard(libc::STDIN_FILENO);
+            if let Some(input) = Input::polled(stdin, max) {
+                return input;
+            }
+            if let Ok(stdin) = stdin.try_clone_to_owned() {
+                return Input::Thread(read_lines(File::from(stdin), max));
+            }
         }
-        Input::Thread(read_lines(max))
+        Input::Thread(read_lines(io::stdin(), max))
     }
 
     /// `None` when the runtime cannot wait for `fd`.
@@ -96,16 +102,15 @@ fn standard(fd: RawFd) -> BorrowedFd<'static> {
     unsafe { BorrowedFd::borrow_raw(fd) }
 }
 
-/// Starts the thread that reads stdin. Each message holds the lines one read completed. The
+/// Starts the thread that reads `stdin`. Each message holds the lines one read completed. The
 /// receiver ends when stdin closes or fails.
-fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
+fn read_lines(stdin: impl Read + Send + 'static, max: usize) -> UnboundedReceiver<Vec<Line>> {
     let (sender, receiver) = unbounded_channel();
     thread::Builder::new()
         .name("stdin".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let stdin = io::stdin();
-            let mut reader = Lines::new(stdin.lock(), max);
+            let mut reader = Lines::new(stdin, max);
             while let Ok(Some(lines)) = reader.read() {
                 if !lines.is_empty() && sender.send(lines).is_err() {
                     return;

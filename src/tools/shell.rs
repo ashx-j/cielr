@@ -2,9 +2,8 @@
 //! Windows itself puts on `PATH`, which starts WSL: a Linux with other paths and other programs.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
-
-use tokio::process::Command;
 
 #[cfg(windows)]
 use crate::identity::BASH_PATH_ENV;
@@ -207,15 +206,11 @@ mod tests {
                 // bash prints the text it read, which `command` has it keep in `$MAPFILE`.
                 let probe = format!("printf %s \"$MAPFILE\"; exit\n{text}");
                 let (mut print, _file) = command(&probe, &output_path).await.unwrap();
-                let out = print
-                    .env("LANG", "de_DE.ISO-8859-1")
-                    .output()
-                    .await
-                    .unwrap();
+                let out = print.env("LANG", "de_DE.ISO-8859-1").output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&out.stdout), probe);
 
                 let (mut run, _file) = command(text, &output_path).await.unwrap();
-                let run = run.output().await.unwrap();
+                let run = run.output().unwrap();
                 assert!(run.status.success(), "{text}: {run:?}");
             }
             assert!(command("echo a\0b", &output_path).await.is_err());
@@ -235,7 +230,7 @@ mod tests {
             let scratch = Scratch::new();
             let print = "printf %s \"$PYTHONUTF8|$PYTHONIOENCODING\"";
             let (mut print, _file) = command(print, &scratch.path("call_1.log")).await.unwrap();
-            let out = print.output().await.unwrap();
+            let out = print.output().unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
         });
     }

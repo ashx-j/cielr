@@ -495,24 +495,24 @@ pub(super) fn tools_offered(tools: &[StoredNamespace]) -> Option<Record> {
     })
 }
 
-/// The MCP tools the prefix of `history` offers.
-pub(super) fn prefix_offers(history: &History) -> Offers {
+/// The MCP tools a thread's `prefix` offers.
+pub(super) fn prefix_offers(prefix: Option<&RawValue>) -> Offers {
     let mut offers = Offers::default();
-    let prefix = history.prefix().map(|body| body.get()).unwrap_or_default();
+    let prefix = prefix.map(RawValue::get).unwrap_or_default();
     if let Ok(body) = serde_json::from_str::<PrefixBody>(prefix) {
         put(&mut offers, body.tools);
     }
     offers
 }
 
-/// Every MCP tool `history` offers, each with its latest definition.
-pub(super) fn logged_offers(history: &History) -> io::Result<Offers> {
+/// Every MCP tool `history`, whose prefix is `prefix`, offers, each with its latest definition.
+pub(super) fn logged_offers(history: &History, prefix: Option<&RawValue>) -> io::Result<Offers> {
     #[derive(Deserialize)]
     struct Additional<'a> {
         #[serde(borrow)]
         tools: Vec<StoredNamespace<'a>>,
     }
-    let mut offers = prefix_offers(history);
+    let mut offers = prefix_offers(prefix);
     for entry in history.entries() {
         let Record::ToolsOffered(offered) = &entry.record else {
             continue;

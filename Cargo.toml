@@ -28,7 +28,7 @@ rustls-platform-verifier = "=0.7.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 socket2 = { version = "=0.6.5", features = ["all"] }
-tokio = { version = "=1.54.1", features = ["rt", "macros", "net", "process", "signal", "sync", "time", "io-util", "fs"] }
+tokio = { version = "=1.54.1", features = ["rt", "macros", "net", "sync", "time", "io-util", "fs"] }
 url = "=2.5.9"
 
 [target.'cfg(unix)'.dependencies]
@@ -36,6 +36,10 @@ libc = "=0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl-probe = "=0.2.2"
+
+# The tests start cielR with tokio's `process`. On Linux cielR itself does without it, see `src/signals.rs`.
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustls-native-certs = "=0.8.5"
@@ -45,6 +49,7 @@ webpki-roots = "=1.0.12"
 webpki-roots = "=1.0.12"
 
 [target.'cfg(windows)'.dependencies]
+tokio = { version = "=1.54.1", features = ["process", "signal"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
