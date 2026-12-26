@@ -5,16 +5,18 @@
 
 use std::cell::RefMut;
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::value::RawValue;
 
 use super::Failure;
-use super::log::{Log, blocking, lock};
+use super::log::{Log, blocking, lock, read_failure};
 use crate::approvals::Target;
 use crate::approvals::files::{self, Content, FileHash, NamedChange};
-use crate::session::record::{Body, ChangeState, Changed, Lines, Record};
+use crate::session::history::History;
+use crate::session::record::{Body, ChangeState, Changed, Record};
 use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
@@ -47,7 +49,7 @@ pub(super) struct Writes {
 
 /// The numbers of the last writes of a file, or 0.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct LastWrites {
+pub(super) struct LastWrites {
     any: usize,
     /// The last one that no `allow_always` covered.
     uncovered: usize,
@@ -55,7 +57,7 @@ struct LastWrites {
 
 impl Writes {
     /// Counts a write of `path` and returns what `undo` needs.
-    fn add(&mut self, path: &Path, covered: bool) -> LastWrites {
+    pub fn add(&mut self, path: &Path, covered: bool) -> LastWrites {
         self.last += 1;
         let file = self.files.entry(path.to_owned()).or_default();
         let before = *file;
@@ -67,7 +69,7 @@ impl Writes {
     }
 
     /// Takes back the last write of `path`, which left the file as it was.
-    fn undo(&mut self, path: &Path, before: LastWrites) {
+    pub fn undo(&mut self, path: &Path, before: LastWrites) {
         self.files.insert(path.to_owned(), before);
     }
 
@@ -76,17 +78,17 @@ impl Writes {
     }
 }
 
-pub(super) trait Changes<B: Body = Box<RawValue>> {
+pub(super) trait Changes<B: Body + Send + Sync + 'static = Box<RawValue>> {
     fn log(&self) -> &Arc<Mutex<Log<B>>>;
     fn context(&self) -> &ToolContext;
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
 
-    /// Runs `run`, a call with `input`. The log says beforehand that a file will hold changes no
-    /// review saw, and afterwards that an approved `write` replaced them.
+    /// Runs `run`, a call that `is_write` or not. The log says beforehand that a file will hold
+    /// changes no review saw, and afterwards that an approved `write` replaced them.
     async fn run_changing(
         &self,
-        input: &Input,
+        is_write: bool,
         granted: Granted,
         run: impl Future<Output = ToolOutput>,
     ) -> ToolOutput {
@@ -103,7 +105,7 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
         if approved {
             let output = run.await;
             // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
-            if matches!(input, Input::Write(_)) && !output.is_error {
+            if is_write && !output.is_error {
                 // Without the line a later review shows the file once more.
                 let _ = self.log_seen(&path).await;
             }
@@ -128,41 +130,29 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
         let Input::Bash(args) = input else {
             return Vec::new();
         };
-        let named = self.read_changed(&args.command, files::named).await;
-        let mut named = named.unwrap_or_default();
+        let changed: Vec<PathBuf> = {
+            let log = lock(self.log());
+            (files::latest(log.history.entries()).into_iter())
+                .filter(|changed| matches!(changed.state, ChangeState::Unseen { .. }))
+                .map(|changed| changed.path.clone())
+                .collect()
+        };
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let (command, cwd) = (args.command.clone(), self.context().cwd.clone());
+        let named = blocking(move || {
+            // The paths of the records have their symlinks followed.
+            let workspace = tools::real(&cwd).unwrap_or(cwd);
+            Ok(files::named(&changed, &command, &workspace))
+        });
+        let mut named = named.await.unwrap_or_default();
         let writes = self.writes();
         for change in &mut named {
             let LastWrites { any, uncovered } = writes.of(&change.path);
             (change.writes, change.uncovered) = (any, uncovered);
         }
         named
-    }
-
-    /// Runs `read` on the blocking pool, with the changed files, `command`, the workspace and the
-    /// private paths. `None` when the agent changed no file.
-    async fn read_changed<R: Send + 'static>(
-        &self,
-        command: &str,
-        read: fn(&[Changed], &str, &Path, &Private) -> R,
-    ) -> Option<R> {
-        let changed: Vec<Changed> = {
-            let log = lock(self.log());
-            let latest = files::latest(log.history.entries());
-            latest.into_iter().cloned().collect()
-        };
-        if changed.is_empty() {
-            return None;
-        }
-        let (command, context) = (command.to_owned(), self.context().clone());
-        let work = move || {
-            // The paths of the records have their symlinks followed.
-            let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
-            read(&changed, &command, &workspace, &Private::of(&context))
-        };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => Some(result),
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
     }
 
     /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user,
@@ -183,22 +173,21 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
     /// when an `allow_always` of the user covers it. Returns what `log_failed` needs when the call
     /// then fails.
     async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (hash, before, state) = match self.change_state(path) {
-            Some(ChangeState::Unseen { before }) => (self.hash(path).await, before, None),
-            state => {
-                let (now, hash) = self.content(path).await?;
-                (hash, now, Some(state.unwrap_or(ChangeState::Unchanged)))
-            }
-        };
-        if state.is_some() || !self.changed_last(path) {
-            self.log_change(path, ChangeState::Unseen { before })
-                .await?;
-        }
-        let writes = self.writes().add(path, covered);
+        let history = lock(self.log()).history.clone();
+        let (named, context) = (path.to_owned(), self.context().clone());
+        let noted = blocking(move || {
+            Ok(Unseen::read(&history, named, &Private::of(&context)).map_err(read_failure))
+        });
+        let Unseen {
+            state,
+            hash,
+            record,
+        } = noted.await??;
+        self.append(record.into_iter().collect()).await?;
         Ok(Earlier {
             state,
             hash,
-            writes,
+            writes: self.writes().add(path, covered),
         })
     }
 
@@ -216,11 +205,6 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
         }
     }
 
-    async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<FileHash>), Failure> {
-        let (path, context) = (path.to_owned(), self.context().clone());
-        blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
-    }
-
     /// The hash of the file at `path`. `None` when it cannot be read.
     async fn hash(&self, path: &Path) -> Option<FileHash> {
         let (path, context) = (path.to_owned(), self.context().clone());
@@ -236,39 +220,93 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
 
     /// Logs that all of the file at `path` was approved, when the log says otherwise.
     async fn log_seen(&self, path: &Path) -> Result<(), Failure> {
-        match self.change_state(path) {
-            None => Ok(()),
-            Some(_) => self.log_change(path, ChangeState::Seen).await,
+        let changed = change_state(&lock(self.log()).history, path).is_some();
+        match changed {
+            true => self.log_change(path, ChangeState::Seen).await,
+            false => Ok(()),
         }
     }
+}
 
-    fn change_state(&self, path: &Path) -> Option<ChangeState> {
-        let log = lock(self.log());
-        let mut entries = log.history.entries().iter().rev();
-        entries.find_map(|entry| match &entry.record {
-            Record::Changed(changed) if changed.path == path => Some(changed.state.clone()),
-            _ => None,
-        })
-    }
+/// The latest state of the file at `path`.
+pub(super) fn change_state<'h, B: Body>(
+    history: &'h History<B>,
+    path: &Path,
+) -> Option<&'h ChangeState<B>> {
+    let mut entries = history.entries().iter().rev();
+    entries.find_map(|entry| match &entry.record {
+        Record::Changed(changed) if changed.path == path => Some(&changed.state),
+        _ => None,
+    })
+}
 
-    /// Whether the log's latest `changed` record is about `path`.
-    fn changed_last(&self, path: &Path) -> bool {
-        let log = lock(self.log());
-        let mut entries = log.history.entries().iter().rev();
+/// What the log has to say before a call changes a file without a review.
+pub(super) struct Unseen {
+    /// `Earlier::state`.
+    pub state: Option<ChangeState>,
+    pub hash: Option<FileHash>,
+    /// `None` when the log says it already.
+    pub record: Option<Record>,
+}
+
+impl Unseen {
+    /// Reads the file at `path`, and from the log the lines it had before its first unseen change.
+    /// Blocks.
+    pub fn read<B: Body>(
+        history: &History<B>,
+        path: PathBuf,
+        private: &Private,
+    ) -> io::Result<Unseen> {
+        let mut entries = history.entries().iter().rev();
         let last = entries.find_map(|entry| match &entry.record {
-            Record::Changed(changed) => Some(changed.path == path),
+            Record::Changed(changed) => Some(&changed.path),
             _ => None,
         });
-        last == Some(true)
+        let is_last = last == Some(&path);
+        let (hash, before, state) = match change_state(history, &path) {
+            Some(ChangeState::Unseen { .. }) if is_last => {
+                return Ok(Unseen {
+                    state: None,
+                    hash: files::content_hash(&path, private),
+                    record: None,
+                });
+            }
+            Some(ChangeState::Unseen { before }) => {
+                let before = before.as_ref().map(|lines| history.read(lines));
+                (
+                    files::content_hash(&path, private),
+                    before.transpose()?,
+                    None,
+                )
+            }
+            state => {
+                let seen = matches!(state, Some(ChangeState::Seen));
+                let (now, hash) = files::content(&path, private);
+                let state = match seen {
+                    true => ChangeState::Seen,
+                    false => ChangeState::Unchanged,
+                };
+                (hash, now.map(|lines| lines.to_json()), Some(state))
+            }
+        };
+        let state_now = ChangeState::Unseen { before };
+        Ok(Unseen {
+            state,
+            hash,
+            record: Some(Record::Changed(Changed {
+                path,
+                state: state_now,
+            })),
+        })
     }
 }
 
 /// A file right before a call that changes it without a review.
 pub(super) struct Earlier {
     /// The state to go back to. `None` when the file had unseen changes already.
-    state: Option<ChangeState>,
-    hash: Option<FileHash>,
-    writes: LastWrites,
+    pub state: Option<ChangeState>,
+    pub hash: Option<FileHash>,
+    pub writes: LastWrites,
 }
 
 #[cfg(test)]

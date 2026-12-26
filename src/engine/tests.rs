@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -34,6 +34,8 @@ use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
 use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
+
+use self::compaction::log_path;
 
 mod background;
 mod compaction;
@@ -623,23 +625,20 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
             // Not by the clock, which a busy machine may pass before the turn runs again.
             let held = hold_files(LIMIT);
             drop(locked);
-            let before = match stops {
-                true => Duration::from_millis(50),
-                false => fast().first_event + Duration::from_secs(1),
-            };
-            // A turn that failed still waits here, since its end needs the pool too.
-            assert!(timeout(before, &mut hanging).await.is_err());
             if stops {
+                assert!(
+                    timeout(Duration::from_millis(50), &mut hanging)
+                        .await
+                        .is_err()
+                );
                 thread.interrupt();
-            }
-            drop(held);
-            let result = hanging.await.0;
-            if stops {
-                assert_eq!(result, Ok(Stop::Cancelled));
+                drop(held);
+                assert_eq!(hanging.await.0, Ok(Stop::Cancelled));
             } else {
-                let failure = result.unwrap_err();
+                let failure = hanging.await.0.unwrap_err();
                 assert_eq!(failure.message, "The provider did not answer in time.");
                 assert!(failure.retryable);
+                drop(held);
             }
         }
         assert_eq!(server.seen().len(), 1);
@@ -660,27 +659,25 @@ fn a_compaction_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
         let sink = Listen::new(|_| {});
         for stops in [false, true] {
             let mut hanging = pin!(thread.compact(None, &sink));
+            // As for a turn, in `a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop`.
+            let locked = hold_files(LIMIT);
             tokio::select! {
                 biased;
                 _ = &mut hanging => panic!("the compaction waits for the lock"),
                 () = async {} => {}
             }
             let held = hold_files(LIMIT);
-            let before = match stops {
-                true => Duration::from_millis(50),
-                false => fast().first_event + Duration::from_secs(1),
-            };
-            // Its end needs the disk too.
-            assert!(timeout(before, &mut hanging).await.is_err());
+            drop(locked);
             if stops {
+                let before = Duration::from_millis(50);
+                assert!(timeout(before, &mut hanging).await.is_err());
                 thread.interrupt();
-                let stopped = timeout(Duration::from_secs(3), &mut hanging).await;
-                assert_eq!(stopped.unwrap().result, Ok(Stop::Cancelled));
+                assert_eq!(hanging.await.result, Ok(Stop::Cancelled));
             } else {
-                drop(held);
                 let failure = hanging.await.result.unwrap_err();
                 assert_eq!(failure.message, "The provider did not answer in time.");
             }
+            drop(held);
         }
         assert_eq!(server.seen().len(), 1);
         assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
@@ -696,20 +693,23 @@ fn a_stop_ends_a_first_prompt_that_waits_for_a_disk() {
         // At the read under the session lock, and at the instruction files after it.
         for has_lock in [false, true] {
             let thread = new_thread(&engine, &scratch, None).await;
-            let held = (!has_lock).then(|| hold_files(LIMIT));
+            // The first poll asks for the lock. When that comes only after the poll, the turn cannot
+            // get past the instruction files before the disk hangs again.
+            let first = hold_files(LIMIT);
             let mut hanging = pin!(turn(&thread, "first"));
             tokio::select! {
                 biased;
                 _ = &mut hanging => panic!("the turn waits for the lock"),
                 () = async {} => {}
             }
-            let held = held.unwrap_or_else(|| hold_files(LIMIT));
+            let next = hold_files(LIMIT);
+            let first = (!has_lock).then_some(first);
             let before = Duration::from_millis(50);
             assert!(timeout(before, &mut hanging).await.is_err());
             thread.interrupt();
             let stopped = timeout(Duration::from_secs(3), hanging).await;
             assert_eq!(stopped.unwrap().0, Ok(Stop::Cancelled), "{has_lock}");
-            drop(held);
+            drop((first, next));
             if has_lock {
                 assert_eq!(turn(&thread, "again").await.0, Ok(Stop::EndTurn));
             }
@@ -882,7 +882,8 @@ const KILL_DIR: &str = "CIELR_TEST_KILL_DIR";
 const KILL_SESSION: &str = "CIELR_TEST_KILL_SESSION";
 
 /// Run by `cielr_killed_right_after_a_write_ran` in a process of its own: a turn whose `write`
-/// runs, and the process exits the moment the tool ends, before the result line is written.
+/// runs, and the process exits the moment the tool ends. The result of the `read` before it is not
+/// in the log by then, so the result line of the `write` isn't either.
 #[test]
 #[ignore = "run only as the child of cielr_killed_right_after_a_write_ran"]
 fn killed_after_a_write_child() {
@@ -891,12 +892,13 @@ fn killed_after_a_write_child() {
     };
     let scratch = Scratch(PathBuf::from(dir));
     run(LIMIT, async {
+        let read = call("call_1", "read", json!({"path": "b.txt"}));
         let write = call(
-            "call_1",
+            "call_2",
             "write",
             json!({"path": "a.txt", "content": "written"}),
         );
-        let server = FakeServer::start(vec![answer(&[write])]).await;
+        let server = FakeServer::start(vec![answer(&[read, write])]).await;
         let engine = engine(&scratch, &server);
         let thread = NewThread {
             id,
@@ -909,7 +911,10 @@ fn killed_after_a_write_child() {
             .turn(
                 prompt(1, "write it"),
                 &Listen::new(|event| {
-                    if let Event::ToolDone { .. } = event {
+                    if let Event::ToolDone {
+                        call_id: "call_2", ..
+                    } = event
+                    {
                         std::process::exit(0);
                     }
                 }),
@@ -953,7 +958,7 @@ fn cielr_killed_right_after_a_write_ran() {
             fs::read_to_string(scratch.file("a.txt")).unwrap(),
             "changed since"
         );
-        let result = output_of(&input(&server, 0), "call_1");
+        let result = output_of(&input(&server, 0), "call_2");
         assert_eq!(result["output"], INTERRUPTED);
         assert_eq!(result["namespace"], "cielr");
     });
@@ -1372,7 +1377,7 @@ impl<H, F: Fn() -> H> Sink for ReviewAfter<F> {
             effort: None,
         };
         let Verdict::Block { reason, .. } = review(&model).await else {
-            panic!("a review without the log is a block");
+            panic!("the review allowed the call");
         };
         self.reason.replace(reason.clone());
         Permission::Reject(reason)
@@ -1397,7 +1402,7 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
             .await;
             let engine = engine(&scratch, &server);
             let thread = new_thread(&engine, &scratch, None).await;
-            let sink = ReviewAfter::new(|| thread.break_log());
+            let sink = ReviewAfter::new(|| thread.break_log_after(0));
             let ended = thread.turn(prompt(1, "touch it"), &sink).await;
             assert!(ended.result.is_err());
             assert_eq!(
@@ -1457,6 +1462,66 @@ fn a_review_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
             assert_eq!(*sink.reason.borrow(), reason);
             assert_eq!(server.seen().len(), requests);
             assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+#[test]
+fn a_review_that_cannot_read_the_lines_of_a_changed_file_blocks() {
+    for while_reviewed in [false, true] {
+        let scratch = Scratch::new();
+        fs::write(scratch.file("a.txt"), "before\n").unwrap();
+        run(LIMIT, async {
+            let write = json!({"path": "a.txt", "content": "after\n"});
+            let mut replies = vec![
+                answer(&[call("call_1", "write", write)]),
+                text_answer("Wrote ", "it."),
+                answer(&[call("call_2", "bash", json!({"command": "touch ran"}))]),
+            ];
+            if while_reviewed {
+                let item = done(&message(r#"{"decision":"allow"}"#));
+                replies.push(Reply::Sse(vec![
+                    Chunk::Delay(Duration::from_millis(100)),
+                    Chunk::Bytes(sse_body(&[CREATED, &item, COMPLETED])),
+                ]));
+            }
+            replies.push(text_answer("Not ", "run."));
+            let requests = replies.len();
+            let server = FakeServer::start(replies).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            assert_eq!(turn(&thread, "write it").await.0, Ok(Stop::EndTurn));
+
+            let log = log_path(&scratch, thread.id());
+            let change_hashes = || {
+                let mut bytes = fs::read(&log).unwrap();
+                let key = br#""before":""#;
+                let hashes = bytes.windows(key.len()).position(|part| part == key);
+                bytes[hashes.unwrap() + key.len()] ^= 1;
+                fs::write(&log, bytes).unwrap();
+            };
+            let sink = ReviewAfter::new(|| {
+                if !while_reviewed {
+                    change_hashes();
+                }
+            });
+            let change_later = async {
+                while while_reviewed && server.seen().len() < 4 {
+                    tokio::task::yield_now().await;
+                }
+                if while_reviewed {
+                    change_hashes();
+                }
+            };
+            let turn = thread.turn(prompt(2, "touch it"), &sink);
+            let (ended, ()) = tokio::join!(turn, change_later);
+            assert_eq!(ended.result, Ok(Stop::EndTurn));
+            assert_eq!(
+                sink.reason.into_inner(),
+                "cielR could not read the session log."
+            );
+            assert!(!scratch.file("ran").exists());
+            assert_eq!(server.seen().len(), requests);
         });
     }
 }
@@ -1656,36 +1721,120 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
 
 #[test]
 fn a_result_that_cannot_be_logged_stops_the_round() {
+    let write = |path: &str| call("call_1", "write", json!({"path": path, "content": "x"}));
+    let run_one = call("call_1", "bash", json!({"command": "touch one"}));
+    // The records that a call that changes a file has in front of its result.
+    for (first, records, runs) in [
+        (run_one, 0, true),
+        (write("one"), 1, true),
+        (write("one"), 0, false),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let second = call("call_2", "bash", json!({"command": "touch two"}));
+            let server = FakeServer::start(vec![answer(&[first, second])]).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let seen = RefCell::new(Vec::new());
+            let ended = thread
+                .turn(
+                    prompt(1, "go"),
+                    &Listen::new(|event| {
+                        if let Event::ToolRunning { call_id: "call_1" } = event {
+                            thread.break_log_after(records);
+                        }
+                        record(&seen, &event);
+                    }),
+                )
+                .await;
+            let failure = ended.result.expect_err("the turn fails");
+            assert_eq!(failure.class, ErrorClass::Internal);
+            let seen = seen.into_inner();
+            assert!(seen.contains(&Seen::Done("call_1".into())));
+            assert!(!seen.contains(&Seen::Running("call_2".into())));
+            assert!(seen.contains(&Seen::Done("call_2".into())));
+            assert_eq!(scratch.file("one").exists(), runs);
+            assert!(!scratch.file("two").exists());
+        });
+    }
+}
+
+#[test]
+fn a_call_that_changes_a_file_is_logged_before_and_after_it() {
     let scratch = Scratch::new();
+    fs::write(scratch.file("a"), "x\ny\n").unwrap();
+    fs::write(scratch.file("c"), "y").unwrap();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![answer(&[
-            call("call_1", "write", json!({"path": "a.txt", "content": "x"})),
-            call("call_2", "bash", json!({"command": "touch two"})),
-        ])])
+        let edit = |id: &str, path: &str, old: &str| {
+            let edits = json!([{"oldText": old, "newText": "new"}]);
+            call(id, "edit", json!({"path": path, "edits": edits}))
+        };
+        let write = |id: &str, path: &str| call(id, "write", json!({"path": path, "content": "z"}));
+        let read = |id: &str| call(id, "read", json!({"path": "a"}));
+        let server = FakeServer::start(vec![
+            answer(&[
+                edit("call_1", "a", "x"),
+                edit("call_2", "a", "y"),
+                write("call_3", "b"),
+                write("call_4", "a"),
+                edit("call_5", "c", "gone"),
+                read("call_6"),
+                edit("call_7", "a", "gone"),
+                read("call_8"),
+                write("call_9", "d"),
+            ]),
+            text_answer("o", "k"),
+        ])
         .await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        let seen = RefCell::new(Vec::new());
-        let ended = thread
-            .turn(
-                prompt(1, "write and run"),
-                &Listen::new(|event| {
-                    if let Event::ToolDone {
-                        call_id: "call_1", ..
-                    } = event
-                    {
-                        thread.break_log();
-                    }
-                    record(&seen, &event);
-                }),
-            )
-            .await;
-        let failure = ended.result.expect_err("the turn fails");
-        assert_eq!(failure.class, ErrorClass::Internal);
-        let seen = seen.into_inner();
-        assert!(!seen.contains(&Seen::Running("call_2".into())));
-        assert!(seen.contains(&Seen::Done("call_2".into())));
-        assert!(!scratch.file("two").exists());
+        assert_eq!(turn(&thread, "go").await.0, Ok(Stop::EndTurn));
+
+        let log = fs::read_to_string(log_path(&scratch, thread.id())).unwrap();
+        let (mut noted, mut before) = (Vec::new(), Vec::new());
+        for line in log.lines() {
+            let line: Value = serde_json::from_str(line).unwrap();
+            if let Some(id) = line["tool_result"]["callId"].as_str() {
+                noted.push(id.to_owned());
+            }
+            if let Some(path) = line["changed"]["path"].as_str() {
+                let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+                let state = &line["changed"]["state"];
+                let unseen = state["unseen"].is_object();
+                let state = if unseen {
+                    "unseen"
+                } else {
+                    state.as_str().unwrap()
+                };
+                noted.push(format!("{name} {state}"));
+                if name == "a" {
+                    before.push(line["changed"]["state"]["unseen"]["before"].clone());
+                }
+            }
+        }
+        assert_eq!(
+            noted,
+            [
+                "a unseen",
+                "call_1",
+                "call_2",
+                "b unseen",
+                "call_3",
+                "a unseen",
+                "call_4",
+                "c unseen",
+                "c unchanged",
+                "call_5",
+                "a unseen",
+                "call_6",
+                "call_7",
+                "d unseen",
+                "call_8",
+                "call_9",
+            ]
+        );
+        assert!(before[0].is_string());
+        assert_eq!(before, vec![before[0].clone(); 3]);
     });
 }
 
@@ -1715,7 +1864,7 @@ fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged
                     tokio::task::yield_now().await;
                 }
                 if broken {
-                    thread.break_log();
+                    thread.break_log_after(0);
                 }
             };
             let (ended, ()) = join2(thread.turn(prompt(1, "go"), &sink), break_log).await;

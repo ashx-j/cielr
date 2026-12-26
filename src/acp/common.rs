@@ -7,6 +7,8 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use super::json;
+
 /// A session id: a UUID that stays the same across release and `session/resume`. Every
 /// session request and update names one.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
@@ -43,6 +45,7 @@ pub enum ContentBlock<'a> {
     },
     /// Base64 image data, in a prompt or a `read` of an image.
     Image {
+        #[serde(serialize_with = "json::long_text")]
         data: Cow<'a, str>,
         mime_type: Cow<'a, str>,
     },

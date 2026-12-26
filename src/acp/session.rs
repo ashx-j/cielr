@@ -50,7 +50,7 @@ use crate::limits::TITLE_FILES;
 use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
-use crate::session::record::arrived;
+use crate::session::record::{Subject, arrived};
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
@@ -1092,6 +1092,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
         self.session.permission(self.view, call, review).await
+    }
+
+    fn has_allowed(&self, subject: &Subject) -> bool {
+        self.session.answers.borrow().has(subject)
     }
 
     async fn delivered(&self) {

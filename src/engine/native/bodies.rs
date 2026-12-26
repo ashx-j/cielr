@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
-use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, raw, reading};
+use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, ResultOf, raw, reading};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::image::BASE64;
@@ -415,7 +415,7 @@ pub(super) fn result_record(call: &Call, text: &str) -> Record {
 
 /// A tool's output as its result record. Images go to the session's image folder.
 pub(super) fn output_record(
-    call: &Call,
+    call: &ResultOf,
     output: &ToolOutput,
     writer: &mut LogWriter,
 ) -> io::Result<Record> {
