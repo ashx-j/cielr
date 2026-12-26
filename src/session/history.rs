@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, is_known_kind, start_kind,
+    ToolResult, ended_at, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -492,6 +492,8 @@ impl<B: Body> History<B> {
                 item: (self.interrupted)(&call),
                 call_id: call.call_id,
                 interrupted: true,
+                failed: None,
+                raw_output: None,
             }))
         });
         results.collect()
@@ -1372,6 +1374,49 @@ impl LogReader {
     fn bad_line(&self) -> Error {
         let number = self.next.lines;
         bad(&self.path, &format!("line {number} is not a valid record"))
+    }
+}
+
+/// Reads a whole log from its first record on, for `session/load`, also what lies before a compaction.
+pub struct Records(LogReader);
+
+impl Records {
+    pub fn open(paths: &Paths) -> Result<Records, Error> {
+        LogReader::open(paths).map(|(reader, _)| Records(reader))
+    }
+
+    /// How many turns the log has from a cielR that did not note in it what the user asked for and when
+    /// a turn ended. `usize::MAX` when such a one wrote the whole log.
+    pub fn old_turns(paths: &Paths) -> Result<usize, Error> {
+        let (mut reader, _) = LogReader::open(paths)?;
+        let mut turns = 0;
+        while reader.read_line()? {
+            match start_kind(reader.line()) {
+                Some(b"asked") => return Ok(turns),
+                Some(b"turn_end") if ended_at(reader.line()).is_some() => return Ok(turns),
+                Some(b"turn_end") => turns += 1,
+                _ => {}
+            }
+        }
+        Ok(usize::MAX)
+    }
+
+    /// What `keep` keeps of the next records, up to the first past `bytes` of the log. None at its
+    /// end. Leaves out a record this version cannot read.
+    pub fn read(
+        &mut self,
+        bytes: usize,
+        keep: impl Fn(Record<&RawValue>) -> Option<Record>,
+    ) -> Result<Vec<Record>, Error> {
+        let (mut records, mut read) = (Vec::new(), 0);
+        while read < bytes && self.0.next()?.is_some() {
+            let entry = serde_json::from_slice::<Entry<&RawValue>>(self.0.line()).ok();
+            if let Some(record) = entry.and_then(|entry| keep(entry.record)) {
+                records.push(record);
+                read += self.0.line().len();
+            }
+        }
+        Ok(records)
     }
 }
 

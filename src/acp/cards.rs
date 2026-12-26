@@ -177,7 +177,7 @@ pub fn background_exited(exit: &Exit, fenced: bool) -> ToolCallUpdate<'_> {
             (ExitReason::Stopped, true)
         }
         record::ExitReason::TimedOut => (ExitReason::TimedOut, false),
-        // A command of this process is never lost or a fork's.
+        // Only a replayed command is lost or the source thread's.
         record::ExitReason::Exited | record::ExitReason::Lost | record::ExitReason::Forked => {
             (ExitReason::Exited, exit.exit_code == Some(0))
         }
@@ -204,39 +204,54 @@ pub fn background_exited(exit: &Exit, fenced: bool) -> ToolCallUpdate<'_> {
     }
 }
 
+pub fn block(content: &Content) -> ResultBlock<'_> {
+    match content {
+        Content::Text(text) => ResultBlock::Text {
+            text: text.as_str().into(),
+        },
+        Content::Image { mime_type, data } => ResultBlock::Image {
+            data: ImageBytes(Cow::Borrowed(data)),
+            mime_type: Cow::Borrowed(mime_type),
+        },
+    }
+}
+
 /// The `tool_call_update` that ends a call: the file change of a `write` or `edit`, else the
 /// result's content, and a `bash` call's exit code. `fenced` as in `output_text`.
 pub fn done<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolCallUpdate<'a> {
-    let content = match &output.diff {
-        Some(diff) => vec![ToolCallContent::diff(
-            &diff.path,
-            diff.old_text.as_deref(),
-            &diff.new_text,
-        )],
-        None => output
-            .content
-            .iter()
-            .map(|content| ToolCallContent::Content {
-                content: match content {
-                    Content::Text(text) => ResultBlock::Text {
-                        text: LongText(output_text(text, fenced)),
-                    },
-                    Content::Image { mime_type, data } => ResultBlock::Image {
-                        data: ImageBytes(Cow::Borrowed(data)),
-                        mime_type: Cow::Borrowed(mime_type),
-                    },
-                },
-            })
-            .collect(),
-    };
+    let diffs = output.diffs.iter();
+    let diffs = diffs
+        .map(|diff| ToolCallContent::diff(&diff.path, diff.old_text.as_deref(), &diff.new_text))
+        .collect::<Vec<_>>();
+    let mut update = result(call_id, output, fenced);
+    update.status = Some(match output.is_error {
+        true => ToolCallStatus::Failed,
+        false => ToolCallStatus::Completed,
+    });
+    if !diffs.is_empty() {
+        update.content = Some(diffs);
+    }
+    update.raw_output = output.raw_output.as_ref().map(command_output);
+    update
+}
+
+/// The `tool_call_update` with a call's output, for one of which no one knows how it ended. `fenced`
+/// as in `output_text`.
+pub fn result<'a>(call_id: &'a str, output: &'a ToolOutput, fenced: bool) -> ToolCallUpdate<'a> {
+    let content = output.content.iter();
+    let content = content.map(|content| ToolCallContent::Content {
+        content: match content {
+            Content::Text(text) => ResultBlock::Text {
+                text: LongText(output_text(text, fenced)),
+            },
+            image => block(image),
+        },
+    });
     ToolCallUpdate {
         tool_call_id: ToolCallId(Cow::Borrowed(call_id)),
-        status: Some(match output.is_error {
-            true => ToolCallStatus::Failed,
-            false => ToolCallStatus::Completed,
-        }),
-        content: Some(content),
-        raw_output: output.raw_output.as_ref().map(command_output),
+        status: None,
+        content: Some(content.collect()),
+        raw_output: None,
     }
 }
 

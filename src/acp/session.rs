@@ -22,20 +22,23 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+use tokio::sync::{MutexGuard, Notify};
 
 use super::agent::{
     self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
-    ConfigOption, ConfigValue, ErrorData, NoticeSeverity, PermissionOption, PermissionOptionKind,
-    PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse, ProposedPlan,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
+    ConfigOption, ConfigValue, ErrorClass, ErrorData, NoticeSeverity, PermissionOption,
+    PermissionOptionKind, PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse,
+    ProposedPlan, RequestPermissionRequest, ResultBlock, SessionNotification, SessionUpdate,
+    StopReason, TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
 use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
+use super::json::LongText;
 use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::{Peer, Received};
@@ -48,6 +51,7 @@ use crate::engine::{
 };
 use crate::identity::DISPLAY_NAME;
 use crate::limits::TITLE_FILES;
+use crate::mcp::toolbox::Servers;
 use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
@@ -329,9 +333,14 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    /// Drops every `allow_always`, for a `session/resume` of the open session.
-    pub fn forget_allows(&self) {
-        self.answers.take();
+    /// Takes what a resume or a load sent. When the session `was_open` before, every `allow_always`
+    /// ends.
+    pub fn activated(&self, was_open: bool, servers: Servers) {
+        if was_open {
+            self.answers.take();
+            self.thread.resumed();
+        }
+        self.thread.set_mcp_servers(servers);
     }
 
     /// Sends `available_commands_update`, once per activation.
@@ -560,6 +569,29 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
+    /// What `replay` needs: while it is held no turn starts, and a prompt waits. Fails while a turn or
+    /// another replay runs.
+    pub fn quiet(&self) -> Result<Quiet<'_>, Failure> {
+        match self.delivery.try_lock() {
+            Ok(delivery) if self.live.borrow().is_empty() => Ok(Quiet(delivery)),
+            _ => Err(Failure {
+                class: ErrorClass::SessionBusy,
+                message: "The thread is open here, and a turn or another load of it runs. Load it \
+                          afterwards."
+                    .into(),
+                retryable: true,
+                reset_at: None,
+            }),
+        }
+    }
+
+    /// Sends the whole thread for `session/load`, without turn ids.
+    pub async fn replay(&self, _quiet: Quiet<'_>) -> Result<(), Failure> {
+        let view = View::new(false);
+        let sink = TurnSink::new(self, &view, false);
+        self.thread.replay(&sink).await
+    }
+
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
     /// for a wake.
     fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
@@ -621,11 +653,7 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
-        let sink = TurnSink {
-            session: &self,
-            view: &view,
-            compact: matches!(work, Work::Compact(_)),
-        };
+        let sink = TurnSink::new(&self, &view, matches!(work, Work::Compact(_)));
         let ended = match work {
             Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
             Work::Wake => self.thread.wake(&sink).await,
@@ -999,12 +1027,55 @@ pub fn error_data(failure: &Failure) -> Box<ErrorData> {
     })
 }
 
-/// The `Sink` of one turn.
+/// Holds off every turn of a session.
+pub struct Quiet<'s>(#[expect(dead_code)] MutexGuard<'s, ()>);
+
+/// The `Sink` of one turn, or of a replay.
 struct TurnSink<'s, T> {
     session: &'s Session<T>,
     view: &'s View,
     /// The turn is a `/compact`.
     compact: bool,
+    /// The user's message a replay sends, from its next image on.
+    message: RefCell<Message>,
+}
+
+#[derive(Default)]
+struct Message {
+    id: String,
+    /// As `prompt::shown`.
+    parts: VecDeque<Option<String>>,
+}
+
+impl<'s, T: Thread + 'static> TurnSink<'s, T> {
+    fn new(session: &'s Session<T>, view: &'s View, compact: bool) -> TurnSink<'s, T> {
+        TurnSink {
+            session,
+            view,
+            compact,
+            message: RefCell::default(),
+        }
+    }
+
+    fn send_part(&self, content: ResultBlock<'_>) {
+        let chunk = SessionUpdate::UserMessageChunk {
+            message_id: Cow::Borrowed(&self.message.borrow().id),
+            content,
+        };
+        self.session.update(self.view, chunk);
+    }
+
+    /// Sends the texts of the message up to its next image.
+    fn send_texts(&self) {
+        while let Some(text) = {
+            let mut message = self.message.borrow_mut();
+            message.parts.pop_front_if(|part| part.is_some()).flatten()
+        } {
+            self.send_part(ResultBlock::Text {
+                text: LongText(text.into()),
+            });
+        }
+    }
 }
 
 impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
@@ -1027,6 +1098,22 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 // A cancel that came before the turn had started.
                 if view.cancelled.get().is_some() {
                     session.thread.interrupt();
+                }
+            }
+            Event::UserMessage { parts, asked, old } => {
+                let parts = prompt::shown(parts, asked, old).into_iter();
+                *self.message.borrow_mut() = Message {
+                    id: new_id(),
+                    parts: parts.map(|part| part.map(str::to_owned)).collect(),
+                };
+                self.send_texts();
+            }
+            Event::UserImage(image) => {
+                let next = self.message.borrow_mut().parts.pop_front();
+                // None left when the message is not shown.
+                if next.is_some() {
+                    self.send_part(cards::block(image));
+                    self.send_texts();
                 }
             }
             Event::Text(delta) => {
@@ -1069,6 +1156,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     session.fences_output(),
                 ));
                 session.update(view, done);
+            }
+            Event::ToolResult { call_id, output } => {
+                let result = cards::result(call_id, output, session.fences_output());
+                session.update(view, SessionUpdate::ToolCallUpdate(result));
             }
             Event::BackgroundStarted { call_id, task_id } => {
                 let started = cards::background_started(call_id, task_id);
