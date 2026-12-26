@@ -299,6 +299,9 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
+/// Prototype: how many requests `climb/ws-live.py` may send in all.
+pub const LIVE_REQUESTS_MAX: u32 = 160;
+
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
 
