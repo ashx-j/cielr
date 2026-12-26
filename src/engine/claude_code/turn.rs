@@ -1526,7 +1526,12 @@ impl<S: Sink> Turn<'_, S> {
                 });
             }
             let Callee::Own(tool) = callee else {
-                return (self.run_mcp(call, granted.grant.as_deref(), offering, cancel)).await;
+                let owner = match callee {
+                    Callee::Mcp(found) => found.owner,
+                    _ => Owner::UserMcp,
+                };
+                let grant = granted.grant.as_deref();
+                return self.run_mcp(call, owner, grant, offering, cancel).await;
             };
             if tool.talks_to_user() {
                 let mode = self.thread.state.borrow().want.mode;
@@ -1574,12 +1579,13 @@ impl<S: Sink> Turn<'_, S> {
         output
     }
 
-    /// Runs a call of an MCP tool, with `grant` as in `toolbox::Call`. The tools a server lists
+    /// Runs a call of an MCP tool, with `owner` and `grant` as in `toolbox::Call`. The tools a server lists
     /// after its `tool_search`, or a `find_tools` found, reach Claude Code before the call's result
     /// does, so the next model request names them.
     async fn run_mcp(
         &self,
         call: &ToolCall<'_>,
+        owner: Owner,
         grant: Option<&str>,
         mut offering: Offering,
         cancel: &CancelSignal,
@@ -1590,6 +1596,7 @@ impl<S: Sink> Turn<'_, S> {
             namespace: call.namespace.unwrap_or_default(),
             name: call.name,
             arguments: &arguments,
+            owner,
             grant,
         };
         let output_dir = &thread.context.output_dir;

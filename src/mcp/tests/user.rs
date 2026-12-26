@@ -81,6 +81,7 @@ async fn call(toolbox: &Toolbox, namespace: &str, name: &str) -> ToolOutput {
         namespace,
         name,
         arguments: r#"{"query": "echo"}"#,
+        owner: Owner::UserMcp,
         grant: None,
     };
     let cancel = CancelSignal::default();
@@ -215,6 +216,7 @@ fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_start
                 namespace: "files",
                 name: "echo",
                 arguments: "{}",
+                owner: Owner::UserMcp,
                 grant: Some(grant),
             };
             let cancel = CancelSignal::default();
@@ -255,6 +257,7 @@ async fn covered(toolbox: &Toolbox, name: &str, grant: &str) -> String {
         namespace: "files",
         name,
         arguments: "{}",
+        owner: Owner::UserMcp,
         grant: Some(grant),
     };
     let cancel = CancelSignal::default();
@@ -457,6 +460,7 @@ fn a_server_that_dies_floods_or_hangs_costs_only_its_own_call() {
             namespace: "bad",
             name: "hang",
             arguments: "{}",
+            owner: Owner::UserMcp,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&hang, Path::new(""), &cancel), async {

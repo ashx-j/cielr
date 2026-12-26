@@ -47,6 +47,7 @@ async fn call(toolbox: &Toolbox, name: &str, arguments: &str, dir: &Path) -> Too
         namespace: CIEL,
         name,
         arguments,
+        owner: Owner::Ciel,
         grant: None,
     };
     toolbox.call(&call, dir, &CancelSignal::default()).await
@@ -190,6 +191,7 @@ fn a_call_stopped_after_it_was_sent_ends_at_once_with_an_unknown_outcome() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            owner: Owner::Ciel,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -216,6 +218,7 @@ fn a_call_stopped_before_it_was_sent_is_aborted() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            owner: Owner::Ciel,
             grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -345,6 +348,7 @@ fn a_replaced_servers_session_ends_after_its_last_call() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            owner: Owner::Ciel,
             grant: None,
         };
         let (_, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
@@ -414,6 +418,19 @@ fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
             ..named("ciel", &other)
         }]);
         assert_eq!(owner(CIEL), Some(Owner::UserMcp), "another client sent it");
+        // Nobody was asked about a call that was decided on while Ciel's server was there.
+        let calls = |server: &FakeMcp| {
+            let methods = server.methods();
+            methods
+                .iter()
+                .filter(|method| *method == "tools/call")
+                .count()
+        };
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert_eq!(calls(&other), 0);
+
+        toolbox.set_servers(Vec::new());
+        assert_eq!(owner(CIEL), Some(Owner::UserMcp), "no server is there");
     });
 }
 

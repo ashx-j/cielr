@@ -144,6 +144,9 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The model's arguments, as text. Empty text counts as no arguments.
     pub arguments: &'a str,
+    /// Whose tool it was when the call was decided on (`Toolbox::find`). A call of a tool of Ciel's,
+    /// which nobody is asked about, reaches no other server.
+    pub owner: Owner,
     /// Of a call that runs only because the user allowed its tool for the session: the
     /// `Toolbox::grant` they allowed. The call fails when that is no longer the tool's.
     pub grant: Option<&'a str>,
@@ -160,6 +163,12 @@ struct Server {
     stale: Cell<bool>,
     /// The lists `find_new` may still try since its `tool_search` ran. 0 once one worked.
     tries: Cell<u32>,
+}
+
+impl Server {
+    fn is_ciels(&self) -> bool {
+        self.from_ciel && self.namespace == CIEL
+    }
 }
 
 /// See the module's comment.
@@ -335,12 +344,11 @@ impl Toolbox {
         let user = self.user.borrow();
         let mut projects = user.iter().filter(|server| server.is_projects());
         let servers = self.servers.borrow();
-        let mut named_ciel = servers.iter().filter(|server| server.namespace == CIEL);
         Some(Found {
             owner: match namespace {
-                CIEL if named_ciel.all(|server| server.from_ciel) => Owner::Ciel,
                 SEARCH => Owner::Cielr,
                 _ if projects.any(|server| server.namespace == namespace) => Owner::ProjectMcp,
+                _ if pick(&servers, namespace, name).is_some_and(Server::is_ciels) => Owner::Ciel,
                 _ => Owner::UserMcp,
             },
             read_only: tool.annotations.read_only_hint,
@@ -425,7 +433,8 @@ impl Toolbox {
             if let Some(server) = user.iter().find(|s| s.namespace == call.namespace) {
                 return Ok(server.call(call, arguments, &sent).await);
             }
-            let Some(server) = pick(&servers, call) else {
+            let server = pick(&servers, call.namespace, call.name);
+            let Some(server) = server.filter(|s| call.owner != Owner::Ciel || s.is_ciels()) else {
                 return Err(failure(format!(
                     "No MCP server with the tool {} is connected.",
                     call.name
@@ -559,9 +568,9 @@ fn owner<'s>(servers: &'s [Server], namespace: &str, name: &str) -> Option<&'s S
 
 /// The server a call goes to: the tool's owner. A tool no server listed, such as one Ciel
 /// forgot when it restarted, goes to the namespace's first server.
-fn pick<'s>(servers: &'s [Server], call: &Call<'_>) -> Option<&'s Server> {
-    let first = || servers.iter().find(|s| s.namespace == call.namespace);
-    owner(servers, call.namespace, call.name).or_else(first)
+fn pick<'s>(servers: &'s [Server], namespace: &str, name: &str) -> Option<&'s Server> {
+    let first = || servers.iter().find(|s| s.namespace == namespace);
+    owner(servers, namespace, name).or_else(first)
 }
 
 /// Whether every provider takes `name` as a tool's name. One that is not taken would fail each

@@ -2039,7 +2039,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     }
                     match callee {
                         Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
-                        _ => self.run_mcp(call, granted.grant.as_deref()).await,
+                        Callee::Mcp(found) => {
+                            (self.run_mcp(call, found.owner, granted.grant.as_deref())).await
+                        }
+                        Callee::Unknown => unreachable!("such a call ended above"),
                     }
                 }
             },
@@ -2095,12 +2098,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    async fn run_mcp(&self, call: &Call, grant: Option<&str>) -> ToolOutput {
+    async fn run_mcp(&self, call: &Call, owner: Owner, grant: Option<&str>) -> ToolOutput {
         let request = toolbox::Call {
             call_id: &call.call_id,
             namespace: call.namespace.as_deref().unwrap_or_default(),
             name: &call.name,
             arguments: &call.input.json(),
+            owner,
             grant,
         };
         let output_dir = &self.thread.context.output_dir;
