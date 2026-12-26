@@ -3,6 +3,7 @@
 //! title.
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 
@@ -90,6 +91,11 @@ fn old_text(path: &Path) -> Result<Option<String>, ()> {
         }
         file => file.map_err(|_| ())?,
     };
+    shown_text(file, path, &private).map(Some)
+}
+
+/// The text of `file`, which was opened at `path`.
+fn shown_text(file: File, path: &Path, private: &Private) -> Result<String, ()> {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) || private.denies_open(&file, path) {
         return Err(());
     }
@@ -100,7 +106,7 @@ fn old_text(path: &Path) -> Result<Option<String>, ()> {
     if read.map_err(|_| ())? as u64 > ASKED_OLD_TEXT_MAX_BYTES {
         return Err(());
     }
-    String::from_utf8(text).map(Some).map_err(|_| ())
+    String::from_utf8(text).map_err(|_| ())
 }
 
 /// The `tool_call_update` that starts a call running.
@@ -297,6 +303,8 @@ mod tests {
 
     use serde_json::Value;
 
+    #[cfg(target_os = "linux")]
+    use super::{Private, shown_text};
     use super::{output_text, title, tool_call};
     use crate::approvals::{Place, Target};
     use crate::engine::ToolCall;
@@ -359,6 +367,19 @@ mod tests {
     #[test]
     fn no_more_than_the_limit_of_an_old_text_is_read_whatever_size_the_file_says() {
         assert!(super::old_text(Path::new("/proc/kallsyms")).is_err());
+    }
+
+    /// As when a command puts a link in the place of the file between the check and the open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_text_is_of_no_private_file_though_the_path_leads_to_another_one() {
+        let scratch = Scratch::new();
+        let path = scratch.path("plain");
+        fs::write(&path, "plain").unwrap();
+        let private = Private::of_prompt(&[]);
+        let shown = |file: &Path| shown_text(fs::File::open(file).unwrap(), &path, &private);
+        assert_eq!(shown(&path), Ok("plain".to_owned()));
+        assert!(shown(Path::new("/proc/self/environ")).is_err());
     }
 
     #[test]
