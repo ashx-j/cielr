@@ -151,6 +151,7 @@ fn fast() -> Timing {
         between_events: Duration::from_secs(2),
         backoff: Duration::from_millis(20),
         max_retries: 1,
+        ..Timing::default()
     }
 }
 
@@ -837,7 +838,8 @@ fn a_broken_answer_is_asked_for_3_times_more_on_the_plan_and_once_on_a_key() {
             4,
             false,
         ),
-        (plan, vec![hung(), hung(), end()], 3, true),
+        (plan, vec![hung(), end()], 2, true),
+        (plan, vec![hung(), hung(), end()], 2, false),
         (key, vec![shown(), shown(), end()], 2, false),
         // The client and the turn share the count.
         (key, vec![silently(), shown(), end()], 2, false),
@@ -851,6 +853,7 @@ fn a_broken_answer_is_asked_for_3_times_more_on_the_plan_and_once_on_a_key() {
             let accounts = Rc::new(RefCell::new(accounts));
             let timing = Timing {
                 between_events: Duration::from_millis(1500),
+                long: Duration::from_secs(1),
                 max_retries: 3,
                 ..fast()
             };

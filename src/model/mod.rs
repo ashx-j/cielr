@@ -197,6 +197,8 @@ pub struct ModelError {
     /// The provider never had the whole request of any attempt, so it did no work. Holds why the
     /// last one did not get out.
     pub unsent: Option<Unsent>,
+    /// The last attempt ran for over `MODEL_LONG_ATTEMPT`.
+    pub long: bool,
 }
 
 /// Why a request did not get out whole.
@@ -220,6 +222,7 @@ impl ModelError {
             param: None,
             before_stream: false,
             unsent: None,
+            long: false,
         }
     }
 }

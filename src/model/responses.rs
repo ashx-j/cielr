@@ -43,8 +43,8 @@ use crate::http::{
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
-    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_LONG_ATTEMPT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE,
+    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1414,6 +1414,7 @@ pub(super) fn classify(
             param: field("param").map(str::to_owned),
             before_stream: false,
             unsent: None,
+            long: false,
         },
         next,
     }
@@ -1551,6 +1552,8 @@ pub struct Timing {
     /// long at random.
     pub backoff: Duration,
     pub max_retries: u32,
+    /// An attempt that broke after more than this is `ModelError::long`.
+    pub long: Duration,
 }
 
 impl Default for Timing {
@@ -1562,6 +1565,7 @@ impl Default for Timing {
             between_events: MODEL_BETWEEN_EVENTS,
             backoff: MODEL_BACKOFF,
             max_retries: MODEL_RETRIES,
+            long: MODEL_LONG_ATTEMPT,
         }
     }
 }
@@ -1716,7 +1720,8 @@ impl<C: Credentials> Client<C> {
 
     /// Whether an answer may be asked for again after `resent` times in a row, and counts it.
     fn takes_resend(&self, error: &ModelError, resent: &Cell<u32>) -> bool {
-        let most = self.api.resends().min(self.timing.max_retries);
+        let most = if error.long { 1 } else { self.api.resends() };
+        let most = most.min(self.timing.max_retries);
         let takes = error.retryable && resent.get() < most;
         resent.update(|count| count + u32::from(takes));
         takes
@@ -1802,7 +1807,8 @@ impl<C: Credentials> Client<C> {
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
         loop {
-            let first_event = Instant::now() + self.timing.first_event;
+            let started = Instant::now();
+            let first_event = started + self.timing.first_event;
             let with = With {
                 token: &token,
                 first_event,
@@ -1813,6 +1819,7 @@ impl<C: Credentials> Client<C> {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
+            failure.error.long = started.elapsed() > self.timing.long;
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
             sent |= failure.error.unsent.is_none();
@@ -2143,6 +2150,7 @@ mod tests {
             between_events: Duration::from_secs(2),
             backoff: Duration::from_millis(20),
             max_retries: 3,
+            ..Timing::default()
         }
     }
 
@@ -2937,6 +2945,38 @@ mod tests {
                 };
                 assert!(sent.is_err());
                 assert_eq!(requests.get(), expected, "{api:?}, whole: {whole}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_attempt_that_broke_after_a_long_time_is_resent_once() {
+        run(LIMIT, async {
+            let begun = || Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED]));
+            let silent = || Reply::Sse(vec![begun(), Part::Hang]);
+            let cut = || Reply::Sse(vec![begun(), Part::Cut]);
+            let late = || {
+                let wait = Part::Delay(Duration::from_millis(1200));
+                Reply::Sse(vec![begun(), wait, Part::Cut])
+            };
+            for (replies, requests) in [
+                (vec![silent(), hello()], 2),
+                (vec![silent(), silent(), hello()], 2),
+                (vec![late(), late(), hello()], 2),
+                (vec![cut(), late(), hello()], 2),
+                (vec![cut(), cut(), cut(), hello()], 4),
+            ] {
+                let answers = replies.len() == requests;
+                let server = FakeServer::start(replies).await;
+                let timing = Timing {
+                    between_events: Duration::from_millis(1500),
+                    long: Duration::from_secs(1),
+                    ..fast()
+                };
+                let client = client(server.url(), timing);
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert_eq!(result.is_ok(), answers, "{result:?}");
+                assert_eq!(server.seen().len(), requests);
             }
         });
     }

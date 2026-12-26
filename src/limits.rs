@@ -337,6 +337,10 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
+/// An attempt of a model request that broke after it ran this long, with the provider at work on it,
+/// is resent at most once, also on the plan. The next one most likely takes as long and breaks too.
+pub const MODEL_LONG_ATTEMPT: Duration = Duration::from_secs(60);
+
 /// Text or thinking events that came together go to the client in 1 piece, and in more than 1 past
 /// this. It keeps the first of them from waiting for the last.
 pub const MODEL_PIECE_BYTES: usize = 256;
