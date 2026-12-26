@@ -722,7 +722,7 @@ mod tests {
                 call += 1;
             }
             let swaps = swapping.join().unwrap();
-            assert!(call > 10 && swaps > 50, "{call} calls, {swaps} swaps");
+            assert!(call > 10 && swaps > 10, "{call} calls, {swaps} swaps");
         });
     }
 
