@@ -4,10 +4,10 @@
 //! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, when a write to stdout fails, or at a SIGTERM, every turn is cancelled, which
-//! kills the commands its tools run, every session is closed, which kills its background commands, a
-//! token refresh still running is awaited so a rotated token is saved, and the process exits. Without
-//! such a refresh it is gone within 1 s.
+//! When stdin closes, when a write to stdout fails, or at a signal to end, every turn is cancelled,
+//! which kills the commands its tools run, every session is closed, which kills its background
+//! commands, a token refresh still running is awaited so a rotated token is saved, and the process
+//! exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -45,6 +45,7 @@ use crate::session::prune;
 #[cfg(unix)]
 use crate::signals::Signals;
 use crate::status::Route;
+use crate::tasks::{self, blocking, spawn_local};
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
@@ -92,7 +93,7 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    /// Serves stdin until it closes, stdout breaks or a SIGTERM comes, then ends every session.
+    /// Serves stdin until it closes, stdout breaks or a signal to end comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = Input::start(ACP_LINE_MAX_BYTES);
         let terminated = terminated();
@@ -198,22 +199,24 @@ impl<E: Engine + 'static> Agent<E> {
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
-                tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
+                drop(tasks::spawn_blocking(move || {
+                    prune::prune_if_due(&home, SystemTime::now())
+                }));
             }
             ClientRequest::NewSession(new) => {
                 let servers = http_servers(new.mcp_servers);
-                spawn(async move { agent.new_session(id, new.cwd, servers).await });
+                spawn_local(async move { agent.new_session(id, new.cwd, servers).await });
             }
             ClientRequest::ResumeSession(resume) => {
                 let servers = http_servers(resume.mcp_servers);
-                spawn(async move { agent.resume(id, resume.session_id, servers).await });
+                spawn_local(async move { agent.resume(id, resume.session_id, servers).await });
             }
             ClientRequest::ForkSession(fork) => {
-                spawn(async move { agent.fork(id, fork).await });
+                spawn_local(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
                 self.closes.set(self.closes.get() + 1);
-                spawn(async move {
+                spawn_local(async move {
                     agent.close(id, close.session_id).await;
                     agent.closes.set(agent.closes.get() - 1);
                     agent.closed.notify_one();
@@ -223,7 +226,7 @@ impl<E: Engine + 'static> Agent<E> {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
                     self.no_longer_unprompted(session.id());
                     let (content, sent) = prompt.into_parts();
-                    spawn(session.prompt(id, content, sent));
+                    spawn_local(session.prompt(id, content, sent));
                 }
             }
             ClientRequest::SetConfigOption(set) => {
@@ -238,13 +241,13 @@ impl<E: Engine + 'static> Agent<E> {
                     // A log that cannot be written leaves the change to the next turn and to close.
                     if set.config_id == "mode" {
                         // After a crash the agent must not have more rights than the client was told.
-                        spawn(async move {
+                        spawn_local(async move {
                             let _ = session.thread.log_settings().await;
                             answer(&session);
                         });
                     } else {
                         answer(&session);
-                        spawn(async move {
+                        spawn_local(async move {
                             let _ = session.thread.log_settings().await;
                         });
                     }
@@ -252,7 +255,7 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::BackgroundStop(stop) => {
                 if let Some(session) = self.session(&id, &stop.session_id) {
-                    spawn(async move {
+                    spawn_local(async move {
                         match session.stop_command(&stop.task_id).await {
                             Ok(()) => agent.peer.answer(id, Empty {}),
                             Err(error) => agent.peer.fail(Some(id), error),
@@ -477,21 +480,25 @@ impl<E: Engine + 'static> Agent<E> {
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
-        spawn(session.clone().wake_turns());
+        spawn_local(session.clone().wake_turns());
         session
     }
 }
 
-/// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
+/// Completes at a SIGTERM, a Ctrl-C or the end of cielR's terminal, which by themselves would end
+/// cielR and leave what its commands started.
 #[cfg(unix)]
 async fn terminated() {
-    match Signals::handle(&[libc::SIGTERM]) {
+    let mut signals = vec![libc::SIGINT, libc::SIGHUP];
+    signals.retain(|signal| !Signals::ignored(*signal));
+    signals.push(libc::SIGTERM);
+    match Signals::handle(&signals) {
         Ok(mut signals) => signals.next().await,
         Err(_) => std::future::pending().await,
     }
 }
 
-/// Windows has no SIGTERM, and there a command's job ends with cielR.
+/// Windows has no such signals, and there a command's job ends with cielR.
 #[cfg(windows)]
 async fn terminated() {
     std::future::pending().await
@@ -565,17 +572,6 @@ fn http_servers(servers: Vec<McpServer>) -> Vec<HttpServer> {
 
 fn empty_params() -> &'static RawValue {
     serde_json::from_str("{}").expect("{} is JSON")
-}
-
-fn spawn(task: impl Future<Output = ()> + 'static) {
-    tokio::task::spawn_local(task);
-}
-
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(value) => value,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }
 
 /// Runs the futures at once on this task and waits for all of them.

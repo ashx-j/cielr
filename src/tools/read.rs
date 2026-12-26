@@ -6,18 +6,14 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::sync::Arc;
 
-use base64::Engine;
 use memchr::{memchr, memchr_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::format_size;
-use super::{
-    CancelSignal, Content, Private, ToolContext, ToolOutput, count, refuse_special, resolve,
-    text_output,
-};
-use crate::image::BASE64;
+use super::{CancelSignal, Content, Private, ToolContext, ToolOutput, count, resolve, text_output};
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -31,10 +27,9 @@ pub struct Args {
 
 pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let path = &resolve(&ctx.cwd, &args.path);
-    Private::of_reader(ctx).check(path, &args.path)?;
-    refuse_special(path, &args.path)?;
     let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
-    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(fail)?);
+    let (_, file) = Private::of_reader(ctx).open(path, &args.path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.map_err(fail)?);
     let mime_type = start_type(&mut reader).map_err(fail)?;
     if let Some(mime_type) = mime_type {
         return read_image(reader.into_inner(), mime_type, &args.path);
@@ -124,7 +119,7 @@ fn read_image(
             Content::Text(format!("Read image file [{mime_type}]")),
             Content::Image {
                 mime_type,
-                data: BASE64.encode(&bytes),
+                data: Arc::new(bytes),
             },
         ],
         ..ToolOutput::default()
@@ -302,6 +297,7 @@ impl<'a> Lines<'a> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::json;
@@ -459,7 +455,7 @@ mod tests {
                 out.content[1],
                 Content::Image {
                     mime_type: "image/png",
-                    data: "iVBORw0KGgpJRU5E".into()
+                    data: Arc::new(b"\x89PNG\r\n\x1a\nIEND".to_vec())
                 }
             );
         });

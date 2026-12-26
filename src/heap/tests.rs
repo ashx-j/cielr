@@ -577,7 +577,7 @@ fn alone(test: &str, case: &str) -> ExitStatus {
 
 #[cfg_attr(miri, ignore = "it starts a process")]
 #[test]
-fn a_wrong_free_ends_the_process() {
+fn a_wrong_free_or_count_ends_the_process() {
     use std::os::unix::process::ExitStatusExt;
     let Ok(case) = env::var(CASE) else {
         for case in [
@@ -585,8 +585,13 @@ fn a_wrong_free_ends_the_process() {
             "pages twice",
             "pages as a block",
             "last pages",
+            "a count",
         ] {
-            let status = alone("a_wrong_free_ends_the_process", case);
+            // The release build checks no count, and the recorder of the function list runs its tests.
+            if case == "a count" && !cfg!(debug_assertions) {
+                continue;
+            }
+            let status = alone("a_wrong_free_or_count_ends_the_process", case);
             assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}");
         }
         return;
@@ -610,6 +615,11 @@ fn a_wrong_free_ends_the_process() {
             let last = chunk.cast::<u8>().add(CHUNK - PAGE);
             heap.dealloc(last, layout(2 * PAGE));
         },
+        "a count" => {
+            free(20_000, &[20_000]);
+            heap.lock(0).kept = 1;
+            free(20_000, &[]);
+        }
         _ => {}
     }
 }

@@ -14,17 +14,18 @@
 //!
 //! Behavior is lunR's `packages/coding-agent/src/core/tools/` at `4b03013b`, with the changes in
 //! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
-//! Every file tool checks its path against [`private`], and the walks of `grep`, `find` and
-//! `ls` leave private paths out.
-#![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
+//! Every file tool checks its path against [`private`] and opens what it checked (`open`), and the
+//! walks of `grep`, `find` and `ls` leave private paths out.
 
 pub mod background;
 mod bash;
 mod edit;
 mod find;
 mod grep;
+mod ignore_file;
 mod input;
 mod ls;
+mod open;
 mod output;
 mod private;
 mod read;
@@ -43,6 +44,9 @@ use std::sync::Arc;
 use serde_json::Number;
 use tokio::sync::watch;
 
+use crate::engine::on_heap;
+use crate::tasks;
+
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 
@@ -60,10 +64,11 @@ pub use private::{Private, UNREACHABLE, file_key, leads_out, real, same_path};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
     Text(String),
-    /// An image, base64 encoded. At most `limits::IMAGE_MAX_BYTES` before encoding.
+    /// An image, at most `limits::IMAGE_MAX_BYTES`. Shared, since it goes to the client and to the
+    /// disk at the same time.
     Image {
         mime_type: &'static str,
-        data: String,
+        data: Arc<Vec<u8>>,
     },
 }
 
@@ -140,9 +145,10 @@ impl CancelSignal {
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
 /// started. A background command keeps running. The tools that talk to the user run through
-/// [`user::run`] instead.
+/// [`user::run`] instead. `may` is `change`'s.
 pub async fn run(
     input: Input,
+    may: MayChange,
     call_id: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
@@ -162,10 +168,11 @@ pub async fn run(
             Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
             Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
             Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
-            Input::BashOutput(args) => ctx.commands.output(args).await,
-            Input::BashStop(args) => ctx.commands.stop(args).await,
+            // Not a part of the code that every other call runs.
+            Input::BashOutput(args) => on_heap(ctx.commands.output(args)).await,
+            Input::BashStop(args) => on_heap(ctx.commands.stop(args)).await,
             input @ (Input::Write(_) | Input::Edit(_)) => {
-                blocking(move || Ok(change(input, &ctx, &cancel))).await
+                blocking(move || Ok(change(input, &may, &ctx, &cancel))).await
             }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
@@ -180,17 +187,52 @@ pub async fn run(
     result.unwrap_or_else(failure)
 }
 
-/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks.
-pub fn change(input: Input, ctx: &ToolContext, cancel: &CancelSignal) -> ToolOutput {
+/// Runs a `write` or an `edit` as [`run`] does, on the caller's thread, which it blocks. It fails
+/// when the path leads to a file that it may not change.
+pub fn change(
+    input: Input,
+    may: &MayChange,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
     let result = match input {
-        Input::Write(args) => write::run(args, ctx),
-        Input::Edit(args) => edit::run(args, ctx),
+        Input::Write(args) => write::run(args, may, ctx),
+        Input::Edit(args) => edit::run(args, may, ctx),
         _ => unreachable!("only a `write` or an `edit` changes a file"),
     };
     result.unwrap_or_else(failure)
+}
+
+/// The result of a write whose path led elsewhere once it was approved.
+pub const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
+/// Which file a `write` or `edit` may change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MayChange {
+    /// The one at this resolved path, which was approved.
+    Only(PathBuf),
+    /// Any one, since mode `full` asks about none.
+    Anything,
+    /// None, as for a call that names no file.
+    Nothing,
+}
+
+impl MayChange {
+    /// Fails when it leaves out the file at the resolved path `real`.
+    fn permit(&self, real: &Path) -> Result<(), String> {
+        match self {
+            MayChange::Only(target) if file_key(real) == file_key(target) => Ok(()),
+            MayChange::Only(_) => Err(MOVED.to_owned()),
+            MayChange::Anything => Ok(()),
+            MayChange::Nothing => {
+                Err("No file was approved for this call, so it did not run.".into())
+            }
+        }
+    }
 }
 
 /// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
@@ -308,34 +350,11 @@ fn with_notices(mut text: String, notices: &[String]) -> String {
     text
 }
 
-/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
-/// device such as `/dev/zero` could block a pool thread forever, and Windows
-/// throws away what is written to `nul`. A missing path passes, for the caller to report or
-/// create.
-fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {
-    let regular = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.is_file(),
-        Err(_) => !is_windows_device(path),
-    };
-    match regular {
-        true => Ok(()),
-        false => Err(format!("Not a regular file: {shown}")),
-    }
-}
-
-/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
-/// folder, which `absolute` turns into `\\.\nul`.
-fn is_windows_device(path: &Path) -> bool {
-    cfg!(windows)
-        && std::path::absolute(path)
-            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
-}
-
 /// Runs file work on tokio's blocking pool, off the reactor.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    tasks::spawn_blocking(work)
         .await
         .map_err(|e| format!("Tool task failed: {e}"))?
 }
@@ -466,6 +485,7 @@ pub(crate) mod test_support {
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         super::run(
             super::Input::parse(super::find(name), &arguments.to_string()),
+            super::MayChange::Anything,
             "call_1",
             ctx,
             &CancelSignal::default(),
@@ -483,6 +503,27 @@ pub(crate) mod test_support {
 
     pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Makes a pipe at `path`.
+    #[cfg(unix)]
+    pub fn make_pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` ends with a NUL and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// What `work` returns, on a thread of its own, since nothing can stop one that waits for a pipe.
+    #[cfg(unix)]
+    pub fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the work took too long")
     }
 
     /// The process id the OS knows a shell's `$$` or `$!` by, as shell text.
@@ -569,6 +610,35 @@ pub(crate) mod test_support {
                 .rsplit(") ")
                 .next()
                 .is_some_and(|rest| rest.starts_with('Z')),
+        }
+    }
+
+    /// Waits until `pid` is gone, for a process whose group was killed: only the group's leader is
+    /// waited for, and the others still need a processor to end.
+    pub async fn gone(pid: u32) {
+        let ends = async {
+            while !dead(pid) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ends).await;
+        assert!(ended.is_ok(), "process {pid} still runs");
+    }
+
+    /// Numbers that are the same in every run.
+    pub struct Numbers(pub u64);
+
+    impl Numbers {
+        pub fn below(&mut self, end: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) as usize % end
+        }
+
+        pub fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
         }
     }
 }

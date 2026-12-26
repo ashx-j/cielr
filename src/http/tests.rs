@@ -191,7 +191,10 @@ fn a_host_that_nobody_filled_in_fails_before_any_connection() {
     let request = Request::new("GET", url("http://{host}/a"));
     let error = run(LIMIT, async { plain().send(request, b"").await.map(drop) }).unwrap_err();
     assert!(matches!(error, Error::Unusable(..)), "{error:?}");
-    assert_eq!(error.to_string(), "builder error for url (http://{host}/a)");
+    assert_eq!(
+        error.to_string(),
+        "cannot send the request for url (http://{host}/a): Parsed Url is not a valid Uri"
+    );
     assert_eq!(error.cause(), "Parsed Url is not a valid Uri");
 }
 
@@ -390,7 +393,7 @@ fn a_tls_connection_opened_ahead_serves_the_first_request() {
         stream.flush().unwrap();
     });
     run(LIMIT, async {
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let url = url(format!("https://localhost:{port}/first"));
         let _ahead = client.open_ahead(url.clone(), || true);
         while !client.0.opening()[0].is_finished() {
@@ -414,7 +417,7 @@ fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
         assert!(silent.read_to_end(&mut Vec::new()).unwrap() > 0);
     });
     run(LIMIT, async {
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let url = url(format!("https://localhost:{port}/"));
         let _ahead = client.open_ahead(url.clone(), || true);
         let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
@@ -498,7 +501,10 @@ fn a_request_goes_out_once() {
         assert_eq!(sent.cause(), "connection closed before message completed");
         assert_eq!(
             sent.to_string(),
-            format!("error sending request for url (http://127.0.0.1:{port}/)")
+            format!(
+                "error sending request for url (http://127.0.0.1:{port}/): {}",
+                sent.cause()
+            )
         );
     });
     server.join().unwrap();
@@ -804,7 +810,7 @@ fn an_early_good_answer_that_breaks_off_says_why() {
         stream.sock.write_all(&[b'x'; 100]).unwrap();
         let _ = std::io::copy(&mut stream.sock, &mut std::io::sink());
     });
-    let client = Client::with(Some(trusting()), Proxies::default());
+    let client = Client::with(Some(trusting().into()), Proxies::default());
     let why = failed(client, url(format!("https://localhost:{port}/")));
     assert!(why.contains("corrupt message"), "{why}");
     server.join().unwrap();
@@ -824,7 +830,7 @@ fn a_server_that_says_much_between_2_requests_loses_the_connection() {
         });
         run(LIMIT, async {
             let url = url(format!("https://localhost:{port}/"));
-            let client = Client::with(Some(trusting()), Proxies::default());
+            let client = Client::with(Some(trusting().into()), Proxies::default());
             let mut link = client.link(&url).await.unwrap();
             poll_fn(|cx| link.poll_flush(cx)).await.unwrap();
             let mut connection = Connection::new(link);
@@ -1080,7 +1086,7 @@ fn requests_go_through_tls() {
     let body = numbers(3_000_000);
     let expected = body.clone();
     let (port, server) = serve(move |listener| answer_twice(secured(accept(&listener)), &expected));
-    let client = Client::with(Some(trusting()), Proxies::default());
+    let client = Client::with(Some(trusting().into()), Proxies::default());
     let url = url(format!("https://localhost:{port}/"));
     run(LIMIT, ask_twice(&client, url, &body));
     server.join().unwrap();
@@ -1142,7 +1148,7 @@ fn each_piece_of_a_body_gets_the_memory_of_the_one_before() {
         prefix: b"{\"input\":[1",
         items: &items,
     };
-    let client = Client::with(Some(trusting()), Proxies::default());
+    let client = Client::with(Some(trusting().into()), Proxies::default());
     let url = format!("https://localhost:{port}/");
     let provider = Provider::new(client, url, FakeCredentials::new("t"), Timing::default());
     run(LIMIT, async {
@@ -1204,7 +1210,7 @@ fn the_head_and_the_end_of_a_body_share_its_tls_records() {
         (head, records)
     });
     run(LIMIT, async {
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let request = Request::new("POST", url(format!("https://localhost:{port}/")));
         let connected = client.connect(request).await.unwrap();
         let body = Parts(vec![numbers(2 * upload::PIECE + 100)]);
@@ -1234,7 +1240,7 @@ fn a_new_connection_resumes_the_tls_session_of_the_one_before() {
         });
         let mut config = trusting_with(&[version]);
         config.resumption = tls::no_sessions_yet();
-        let client = Client::with(Some(config), Proxies::default());
+        let client = Client::with(Some(config.into()), Proxies::default());
         let url = url(format!("https://localhost:{port}/"));
         run(LIMIT, async {
             for client in [&client, &client, &client.apart()] {
@@ -1262,7 +1268,7 @@ fn a_connection_that_gets_free_goes_to_the_request_that_waits_and_its_own_is_kep
         assert_eq!(secured(slow).read(&mut [0]).unwrap_or(0), 0);
     });
     run(LIMIT, async {
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let url = url(format!("https://localhost:{port}/"));
         let first = client
             .connect(Request::new("GET", url.clone()))
@@ -1293,7 +1299,7 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
             let mut stream = secured(accept(&listener));
             assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
         });
-        let client = Client::with(Some(config), Proxies::default());
+        let client = Client::with(Some(config.into()), Proxies::default());
         let request = Request::new("GET", url(format!("https://{host}:{port}/")));
         run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err()
     };
@@ -1304,12 +1310,226 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
         "{}",
         other_name.cause()
     );
-    let nobody = ask(tls::client_config().unwrap(), "localhost");
+    let nobody = ask(tls::client_config().unwrap().0, "localhost");
     assert!(
         nobody.cause().contains("invalid peer certificate"),
         "{}",
         nobody.cause()
     );
+}
+
+/// `der` as a file of roots holds it.
+#[cfg(target_os = "linux")]
+fn pem(der: &[u8]) -> String {
+    use base64::Engine;
+
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
+}
+
+/// Does not trust the test certificate.
+#[cfg(target_os = "linux")]
+const OTHER_ROOT: &str = include_str!("../roots/isrg-root-x2.pem");
+
+/// A client that has read `bundle` in `home`. `ask` gets an answer from a server with the test
+/// certificate, and `connections` tells how many that server took.
+#[cfg(target_os = "linux")]
+struct Refused {
+    client: Client,
+    port: u16,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl Refused {
+    fn start(home: &std::path::Path, bundle: &str) -> Refused {
+        std::fs::write(home.join("bundle.pem"), bundle).unwrap();
+        let connections = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let taken = connections.clone();
+        let (port, _server) = serve(move |listener| {
+            loop {
+                let stream = accept(&listener);
+                taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut stream = secured(stream);
+                if let Ok(1..) = stream.read(&mut [0; 1024]) {
+                    stream.write_all(CLOSE).unwrap();
+                }
+            }
+        });
+        let client = Client::direct(true).unwrap();
+        Refused {
+            client,
+            port,
+            connections,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn ask(&self, host: &str) -> Result<(), String> {
+        let request = Request::new("GET", url(format!("https://{host}:{}/", self.port)));
+        let answer = self.client.send(request, b"").await;
+        answer.map(drop).map_err(|error| error.cause().to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_the_bundle_refuses_gets_1_more_connection_once() {
+    let name = "http::tests::a_server_the_bundle_refuses_gets_1_more_connection_once";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    let server = Refused::start(&home, OTHER_ROOT);
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    run(LIMIT, async {
+        assert_eq!(server.ask("localhost").await, Ok(()));
+        assert_eq!(server.connections(), 2);
+        assert_eq!(server.ask("localhost").await, Ok(()));
+        assert_eq!(server.connections(), 3);
+        let refused = server.ask("127.0.0.1").await.unwrap_err();
+        assert!(refused.contains("certificate not valid"), "{refused}");
+        assert_eq!(server.connections(), 4);
+    });
+}
+
+/// The bundle has a root with the name of the server's and another key, so the refusal is not that
+/// nobody knows the issuer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_of_another_kind_gets_1_more_connection_too() {
+    let name = "http::tests::a_refusal_of_another_kind_gets_1_more_connection_too";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate()).unwrap();
+    let key = &roots.roots[0].subject_public_key_info;
+    let mut twin = certificate().to_vec();
+    let place = twin
+        .windows(key.len())
+        .position(|bytes| bytes == &**key)
+        .unwrap();
+    twin[place + key.len() - 1] ^= 1;
+    let server = Refused::start(&home, &pem(&twin));
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    let mut only_the_bundle = server.client.0.tls.clone().unwrap();
+    only_the_bundle.rest = None;
+    let only_the_bundle = Refused {
+        client: Client::with(Some(only_the_bundle), Proxies::default()),
+        connections: server.connections.clone(),
+        port: server.port,
+    };
+    run(LIMIT, async {
+        let refused = only_the_bundle.ask("localhost").await.unwrap_err();
+        assert!(refused.contains("BadSignature"), "{refused}");
+        assert_eq!(server.connections(), 1);
+        assert_eq!(server.ask("localhost").await, Ok(()));
+        assert_eq!(server.connections(), 3);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_the_bundle_refuses_behind_a_proxy_gets_a_second_tunnel() {
+    let name = "http::tests::a_server_the_bundle_refuses_behind_a_proxy_gets_a_second_tunnel";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    std::fs::write(home.join("bundle.pem"), OTHER_ROOT).unwrap();
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    let (port, server) = serve(|listener| {
+        for trusted in [false, true] {
+            let mut stream = accept(&listener);
+            assert_asks_for_a_tunnel(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
+            let mut stream = secured(stream);
+            let request = stream.read(&mut [0; 1024]);
+            assert_eq!(matches!(request, Ok(1..)), trusted, "{request:?}");
+            if trusted {
+                stream.write_all(CLOSE).unwrap();
+            }
+        }
+        listener.set_nonblocking(true).unwrap();
+        listener
+    });
+    let proxies = Proxies::all_through(proxy(Scheme::Http, port));
+    let client = Client::with(Some(Tls::of_the_system().unwrap()), proxies);
+    run(LIMIT, async {
+        let request = Request::new("GET", url("https://model.test/"));
+        let mut answer = client.send(request, b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    let more = server.join().unwrap().accept();
+    assert!(more.is_err(), "a third connection: {more:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_read_of_the_roots_is_not_kept() {
+    let name = "http::tests::a_failed_read_of_the_roots_is_not_kept";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    let server = Refused::start(&home, OTHER_ROOT);
+    let bundle = home.join("bundle.pem");
+    std::fs::remove_file(&bundle).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    run(LIMIT, async {
+        let refused = server.ask("localhost").await.unwrap_err();
+        assert!(refused.contains("UnknownIssuer"), "{refused}");
+        assert_eq!(server.connections(), 2);
+        std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+        assert_eq!(server.ask("localhost").await, Ok(()));
+        assert_eq!(server.connections(), 4);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_of_the_roots_that_hangs_stops_nothing_else() {
+    let name = "http::tests::a_read_of_the_roots_that_hangs_stops_nothing_else";
+    let Some(home) = crate::model::testkit::with_own_roots(name) else {
+        return;
+    };
+    let server = Refused::start(&home, OTHER_ROOT);
+    std::fs::write(home.join("certs/server"), pem(&certificate())).unwrap();
+    let bundle = home.join("bundle.pem");
+    std::fs::remove_file(&bundle).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&bundle).status();
+    assert!(made.unwrap().success());
+    // 1 thread for the read that hangs and 1 for the name lookups.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .unwrap();
+    // Checked after the runtime is gone, which would wait for the thread that hangs.
+    let (given_up, before, was_read, asked, after) = runtime.block_on(async {
+        let mut given_up = 0;
+        for _ in 0..3 {
+            let asked = timeout(Duration::from_millis(300), server.ask("localhost"));
+            given_up += usize::from(asked.await.is_err());
+        }
+        let before = server.connections();
+        std::fs::write(&bundle, OTHER_ROOT).unwrap();
+        let rest = server.client.0.tls.as_ref().unwrap().rest.clone().unwrap();
+        let read = async {
+            while rest.is_due() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let was_read = timeout(LIMIT, read).await.is_ok();
+        let asked = timeout(LIMIT, server.ask("localhost")).await;
+        (given_up, before, was_read, asked, server.connections())
+    });
+    runtime.shutdown_background();
+    assert_eq!((given_up, before), (3, 3));
+    // Nobody waited for the end of the read, and it counts.
+    assert!(was_read);
+    assert_eq!((asked, after), (Ok(Ok(())), 4));
 }
 
 /// Without the message that ends TLS in order, anyone on the way may have cut the body.
@@ -1323,13 +1543,15 @@ fn a_body_cut_off_below_tls_fails() {
         stream.sock.shutdown(Shutdown::Write).unwrap();
         let _ = stream.sock.read_to_end(&mut Vec::new());
     });
-    let client = Client::with(Some(trusting()), Proxies::default());
+    let client = Client::with(Some(trusting().into()), Proxies::default());
     let request = Request::new("GET", url(format!("https://localhost:{port}/")));
     let cut = run(LIMIT, async {
         let mut answer = client.send(request, b"").await.unwrap();
         body_of(&mut answer).await
     });
     assert!(matches!(cut, Err(Error::Body(_))), "{cut:?}");
+    let why = "peer closed connection without sending TLS close_notify";
+    assert_eq!(cut.unwrap_err().cause(), why);
 }
 
 #[test]
@@ -1344,7 +1566,7 @@ fn tls_ends_in_order_on_both_sides() {
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     });
     run(LIMIT, async {
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let request = Request::new("GET", url(format!("https://localhost:{port}/")));
         let mut answer = client.send(request, b"").await.unwrap();
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
@@ -1382,7 +1604,7 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
             let sent = (&socket).read(&mut [0; 9000]).unwrap_or(0);
             assert!(sent < 100, "the request went out");
         });
-        let client = Client::with(Some(trusting()), Proxies::default());
+        let client = Client::with(Some(trusting().into()), Proxies::default());
         let scheme = if over_tls { "https" } else { "http" };
         let url = url(format!("{scheme}://localhost:{port}/"));
         run(LIMIT, async {
@@ -1399,27 +1621,36 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
     }
 }
 
-fn through(scheme: Scheme, port: u16) -> Client {
-    let proxy = Proxy {
+fn proxy(scheme: Scheme, port: u16) -> Proxy {
+    Proxy {
         scheme,
         host: "localhost".into(),
         port,
         credentials: Some("Basic eA==".into()),
-    };
-    Client::with(Some(trusting()), Proxies::all_through(proxy))
+    }
+}
+
+fn through(scheme: Scheme, port: u16) -> Client {
+    let proxies = Proxies::all_through(proxy(scheme, port));
+    Client::with(Some(trusting().into()), proxies)
 }
 
 const TUNNEL: &str = "CONNECT model.test:443 HTTP/1.1\r\nHost: model.test:443\r\n";
 
+/// Reads the request for a tunnel, with the sign-in of `proxy`.
+fn assert_asks_for_a_tunnel(stream: &mut impl Read) {
+    let asked = read_head(stream);
+    assert!(asked.starts_with(TUNNEL), "{asked}");
+    assert!(
+        asked.ends_with("\r\nproxy-authorization: Basic eA==\r\n\r\n"),
+        "{asked}"
+    );
+}
+
 #[test]
 fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
     fn tunnel(mut stream: impl Read + Write, expected: &[u8]) {
-        let asked = read_head(&mut stream);
-        assert!(asked.starts_with(TUNNEL), "{asked}");
-        assert!(
-            asked.ends_with("\r\nproxy-authorization: Basic eA==\r\n\r\n"),
-            "{asked}"
-        );
+        assert_asks_for_a_tunnel(&mut stream);
         stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
         stream.flush().unwrap();
         answer_twice(secured(stream), expected);
@@ -1477,7 +1708,7 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
 #[test]
 fn a_proxy_without_a_host_is_not_passed_by() {
     let proxies = Proxies::of_variables(&[("HTTPS_PROXY", "http://:3128")]);
-    let client = Client::with(Some(trusting()), proxies);
+    let client = Client::with(Some(trusting().into()), proxies);
     let (port, server) = serve(|listener| {
         listener.set_nonblocking(true).unwrap();
         std::thread::sleep(Duration::from_millis(200));

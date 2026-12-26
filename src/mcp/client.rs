@@ -228,7 +228,7 @@ impl Default for Timing {
 
 /// The HTTP clients of the process's MCP connections, each made at its first use. Neither uses
 /// a proxy or follows a redirect. The one for `http` URLs, which Ciel's server has, loads no
-/// root certificates, which cost about 70 KiB and 3 ms.
+/// root certificates, so a thread of Claude Code has none.
 #[derive(Clone, Default)]
 pub struct HttpClients {
     plain: Rc<OnceCell<http::Client>>,
@@ -393,17 +393,18 @@ impl Client {
                     self.name
                 )));
             }
+            let credentials = self.secrets.credentials();
             for tool in page.tools {
                 match serde_json::from_str::<Tool>(tool.get()) {
-                    Ok(tool) if self.secrets.hide_credentials(tool.name.clone()) != tool.name => {
+                    Ok(tool) if credentials.hide(tool.name.clone()) != tool.name => {
                         super::warn(&format!(
                             "leaving out a tool of MCP server {} whose name holds a credential of its entry",
                             self.name
                         ))
                     }
                     Ok(tool) => tools.push(Tool {
-                        description: (tool.description).map(|d| self.secrets.hide_credentials(d)),
-                        input_schema: self.secrets.hide_credentials_in_schema(tool.input_schema),
+                        description: (tool.description).map(|d| credentials.hide(d)),
+                        input_schema: credentials.hide_in_schema(tool.input_schema),
                         ..tool
                     }),
                     Err(error) => super::warn(&format!(
@@ -442,16 +443,15 @@ impl Client {
         let result: CallResult = self
             .request(Kind::Call(sent), "tools/call", &params, self.timing.call)
             .await?;
-        let secrets = &self.secrets;
+        let credentials = self.secrets.credentials();
         let content = result.content.into_iter().map(|content| match content {
-            Content::Text(text) => Content::Text(secrets.hide_credentials(text)),
-            Content::Other(raw) => Content::Other(secrets.hide_credentials_in(raw)),
+            Content::Text(text) => Content::Text(credentials.hide(text)),
+            Content::Other(raw) => Content::Other(credentials.hide_in(raw)),
             image => image,
         });
         Ok(CallResult {
             content: content.collect(),
-            structured_content: (result.structured_content)
-                .map(|json| secrets.hide_credentials_in(json)),
+            structured_content: (result.structured_content).map(|json| credentials.hide_in(json)),
             is_error: result.is_error,
         })
     }
@@ -906,9 +906,10 @@ impl Http {
         let sent = || asked.load(Ordering::Relaxed);
         let response = match timeout_at(deadline, exchange).await {
             Ok(Ok(response)) => response,
-            Ok(Err(http::Error::Unusable(why, _))) => {
+            Ok(Err(error @ http::Error::Unusable(..))) => {
                 return Err(Failure::Refused(format!(
-                    "could not take the request: {why}"
+                    "could not take the request: {}",
+                    error.cause()
                 )));
             }
             Ok(Err(error @ (http::Error::Connect(..) | http::Error::Stale(..)))) => {

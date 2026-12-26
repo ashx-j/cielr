@@ -14,7 +14,7 @@
 //!
 //! Each request the server reads, on any connection, takes the next `Reply` of the script,
 //! except a `HEAD`, which is answered 200 with no body. Connections are kept alive, so a
-//! client can reuse one. When the script runs out, the server answers 599. A test that has to
+//! client can reuse one. When the script runs out, the server answers 418. A test that has to
 //! decide each answer from its request uses `FakeServer::answering`.
 
 use std::cell::{Cell, RefCell};
@@ -185,8 +185,36 @@ type Answer = Box<dyn FnMut(&Seen) -> Reply + Send>;
 /// Answers with `replies` in order, then says that they ran out.
 fn scripted(replies: Vec<Reply>) -> Answer {
     let mut replies = VecDeque::from(replies);
-    let ran_out = || Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+    let ran_out = || Reply::status(418, &[], r#"{"detail":"the script ran out"}"#);
     Box::new(move |_| replies.pop_front().unwrap_or_else(ran_out))
+}
+
+/// Runs the test `name` again in a process of its own, which gets a folder from here and trusts the
+/// roots in its file `bundle.pem` and its folder `certs`. The process that started it gets `None`.
+/// The new process ends after a minute, also when a thread of it hangs.
+#[cfg(target_os = "linux")]
+pub fn with_own_roots(name: &str) -> Option<std::path::PathBuf> {
+    const FOLDER: &str = "CIELR_TEST_ROOTS";
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            eprintln!("the test ran past its time limit");
+            std::process::exit(1);
+        });
+        return Some(folder.into());
+    }
+    let scratch = crate::tools::test_support::Scratch::new();
+    std::fs::create_dir(scratch.0.join("certs")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", name])
+        .env(FOLDER, &scratch.0)
+        .env("SSL_CERT_FILE", scratch.0.join("bundle.pem"))
+        .env("SSL_CERT_DIR", scratch.0.join("certs"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{child:?}");
+    None
 }
 
 /// The scripted server. It runs on the test's runtime until the runtime ends.

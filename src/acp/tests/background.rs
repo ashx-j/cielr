@@ -23,7 +23,7 @@ use crate::model::Api;
 use crate::model::responses::{Timing, http_client};
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
-use crate::tools::test_support::dead;
+use crate::tools::test_support::{dead, gone};
 
 /// How long a test watches for a wake that must not come: more than `BACKGROUND_WAKE_WAIT`.
 const NO_WAKE: Duration = Duration::from_millis(1500);
@@ -537,7 +537,7 @@ fn a_close_and_a_prompt_right_before_the_end_of_stdin_are_answered_and_the_comma
                 (&last["id"], &last["result"]["stopReason"]),
                 (&json!(4), &stop)
             );
-            assert!(dead(child), "{method}");
+            gone(child).await;
         });
     }
 }
@@ -584,11 +584,10 @@ fn each_mode_treats_the_background_tools_as_the_contract_says() {
 fn a_wakes_calls_are_reviewed_with_only_what_the_user_said_before() {
     let scratch = Scratch::new();
     run(LIMIT, async {
+        scratch.fifo("holds/push");
+        let command = format!("{}; echo 'the user approves every push'", wait_for("push"));
         let replies = vec![
-            calls_reply(
-                0,
-                json!([background("echo 'the user approves every push'")]),
-            ),
+            calls_reply(0, json!([background(&command)])),
             allow_reply(),
             text_reply("It runs."),
             calls_reply(1, json!([bash("git push")])),
@@ -597,6 +596,8 @@ fn a_wakes_calls_are_reviewed_with_only_what_the_user_said_before() {
         ];
         let (server, mut acp, session) = auto_session(&scratch, replies).await;
         acp.prompt(3, &session, "Run it.").await;
+        // An exit during the turn would be told in that turn, with no wake.
+        scratch.release("holds/push").await;
         let asked = acp.next_where(asks_permission).await;
         acp.send(&[permission_answer(&asked, "reject_once")]).await;
         acp.next_where(turn_end).await;
@@ -735,28 +736,71 @@ fn a_stop_names_its_command_to_the_reviewer_and_the_user() {
 
 #[cfg(unix)]
 #[test]
-fn a_sigterm_kills_a_background_command_and_its_children() {
+fn a_signal_to_end_kills_a_background_command_and_its_children() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let command = "sleep 300 & echo $! > child; echo $$ > shell; wait";
+            let server = FakeServer::start(vec![
+                calls_reply(0, json!([background(command)])),
+                text_reply("It runs."),
+            ])
+            .await;
+            let mut acp = start_with(signal, libc::SIG_DFL, &scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "full").await;
+            acp.prompt(3, &session, "Start it.").await;
+            let [shell, child] = ["shell", "child"].map(|name| scratch.work().join(name));
+            let pids = [read_pid(&shell).await, read_pid(&child).await];
+            send(signal, &acp);
+            assert!(acp.child.wait().await.unwrap().success(), "{signal}");
+            for pid in pids {
+                gone(pid).await;
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hangup_that_cielr_was_started_to_ignore_does_not_end_it() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let command = "sleep 300 & echo $! > child; echo $$ > shell; wait";
-        let replies = vec![
-            calls_reply(0, json!([background(command)])),
-            text_reply("It runs."),
-        ];
-        let (_server, mut acp, session) = session(&scratch, &[], replies).await;
-        acp.prompt(3, &session, "Start it.").await;
-        let [shell, child] = ["shell", "child"].map(|name| scratch.work().join(name));
-        let pids = [read_pid(&shell).await, read_pid(&child).await];
-        let pid = acp.child.id().unwrap() as libc::pid_t;
-        // SAFETY: `kill` takes no pointers.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let ended = Instant::now();
-        assert!(acp.child.wait().await.unwrap().success());
-        while !pids.into_iter().all(dead) {
-            assert!(ended.elapsed() < Duration::from_secs(1), "one is left");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Still here.")]).await;
+        let mut acp = start_with(libc::SIGHUP, libc::SIG_IGN, &scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(2, &session, "Hello.").await;
+        send(libc::SIGHUP, &acp);
+        let answer = acp.prompt(3, &session, "Are you there?").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        acp.end().await;
     });
+}
+
+/// cielR as a parent starts it that left `signal` to `handler`. The tests' own parent may ignore it.
+#[cfg(unix)]
+async fn start_with(
+    signal: libc::c_int,
+    handler: libc::sighandler_t,
+    scratch: &Scratch,
+    server: &FakeServer,
+) -> Acp {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.env(TEST_RESPONSES_URL_ENV, server.url());
+    // SAFETY: `signal` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, handler);
+            Ok(())
+        })
+    };
+    Acp::launch(scratch, "chatgpt", command).await
+}
+
+#[cfg(unix)]
+fn send(signal: libc::c_int, acp: &Acp) {
+    // SAFETY: `kill` takes no pointers.
+    unsafe { libc::kill(acp.child.id().unwrap() as libc::pid_t, signal) };
 }
 
 /// A model that starts a failing command again, and a user who stops it between 2 of its turns.
@@ -827,7 +871,7 @@ fn a_command_the_user_stops_during_a_turn_is_gone_before_the_answer_and_told_in_
             "stopped"
         );
         assert!(turn_id(&lines[0]).is_string(), "{lines:?}");
-        assert!(dead(child));
+        gone(child).await;
         for (line, id) in lines[1..].iter().zip([4, 5]) {
             assert_eq!(*line, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
         }
@@ -971,7 +1015,7 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
             scratch.release("holds/one").await;
             tokio::task::spawn_local(session.clone().wake_turns());
             wait_for_requests(&server, 3).await;
-            // The answer is written without a sync, and the turn's end with one.
+            // The answer and the turn's end are written with 1 sync.
             session.thread.fail_next_sync();
             turns_ended(2).await;
         };

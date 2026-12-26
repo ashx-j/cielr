@@ -7,12 +7,12 @@
 //! - `history::History::create` writes a new log, `History::load` reads one for a resume,
 //!   and `fork::fork` copies one. None of them takes the lock, so `session/new`,
 //!   `session/resume` and `session/fork` cannot fail with `session_busy`. `load` and `fork`
-//!   fail only with `Missing`, and `fork` also with `NoTurn`. `history::read_header` reads a
-//!   source's header before a fork.
+//!   fail only with `Missing`, and `fork` also with `NoTurn`. `history::read_header` reads the
+//!   header of a log before a resume or a fork, to see which route it belongs to.
 //! - `History::lock` takes the lock at a thread's first prompt, or when a setting changes on a
 //!   thread that has one, and returns the `LogWriter`.
-//!   The engine then calls `LogWriter::append` for each finished item, which writes its line
-//!   and only then adds it to the `History`. A native thread's `History` holds the item's place in
+//!   The engine then calls `LogWriter::append_all` for finished items, which writes their lines
+//!   and only then adds them to the `History`. A native thread's `History` holds the item's place in
 //!   the log and its checksum (`record::LogItem`) and not the item. A request reads it as a
 //!   `history::LogSlice`, and a compaction through `history::Ahead`. Both fail when the checksum
 //!   says that something else changed the item.
@@ -25,10 +25,6 @@
 //! Callers on the runtime run them with `spawn_blocking`. The image budget of the history
 //! (`limits::HISTORY_IMAGES_MAX_BYTES`) belongs to the engine, which builds the requests; this
 //! layer only stores the image files.
-#![expect(
-    dead_code,
-    reason = "the engine and the ACP layer use the log from phase 1 item 4 on"
-)]
 
 pub mod fork;
 pub mod history;
@@ -109,7 +105,7 @@ impl Paths {
         self.file("jsonl")
     }
 
-    /// The thread's images. Log items name a file here by the name `LogWriter::write_blob`
+    /// The thread's images. Log items name a file here by the name `ImageStore::store`
     /// returned, which stays valid in a fork.
     pub fn blobs(&self) -> PathBuf {
         self.file("blobs")

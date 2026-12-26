@@ -160,6 +160,12 @@ async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+/// Whether the server's certificate failed its check.
+pub fn is_untrusted(cause: &io::Error) -> bool {
+    let inner = cause.get_ref().and_then(|inner| inner.downcast_ref());
+    matches!(inner, Some(rustls::Error::InvalidCertificate(_)))
+}
+
 /// Asks the proxy at the end of `link` for a connection to the server of `url`.
 async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Result<()> {
     let refused = |why: &str| Err(io::Error::other(format!("tunnel error: {why}")));

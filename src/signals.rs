@@ -53,6 +53,16 @@ impl Signals {
         Ok(Signals(wake))
     }
 
+    /// Whether cielR was started to ignore `signal`, as `nohup` does with a closed terminal.
+    pub fn ignored(signal: libc::c_int) -> bool {
+        // SAFETY: zeros are a valid `sigaction`, which the kernel fills, and nothing changes.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut now);
+            now.sa_sigaction == libc::SIG_IGN
+        }
+    }
+
     /// Completes at the next signal. The same one twice before that counts once.
     pub async fn next(&mut self) {
         loop {

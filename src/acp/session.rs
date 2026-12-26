@@ -51,6 +51,7 @@ use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
 use crate::session::record::{Subject, arrived};
+use crate::tasks::{blocking, spawn_local};
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
@@ -166,6 +167,8 @@ struct View {
     open: RefCell<Vec<Open>>,
     /// The prompts the engine reported kept.
     kept: RefCell<Vec<u64>>,
+    /// The client was shown a text that broke off, and no text since.
+    broke_off: Cell<bool>,
 }
 
 /// A prompt of a turn that waits for its answer.
@@ -221,6 +224,7 @@ impl View {
             usage: Cell::new(Tokens::default()),
             open: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            broke_off: Cell::new(false),
         }
     }
 
@@ -454,10 +458,7 @@ impl<T: Thread + 'static> Session<T> {
         let id = self.next_prompt.get();
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
-        let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
-                .await
-                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        let built = blocking(move || prompt::build(id, content, sent, latest, &catalog)).await;
         if self.cancels.get() != cancels {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
@@ -594,9 +595,8 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    /// Boxed here, since tokio passes a future of this size over the stack several times.
     fn start_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
-        tokio::task::spawn_local(Box::pin(self.run_turn(view, work)));
+        spawn_local(self.run_turn(view, work));
     }
 
     async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
@@ -969,6 +969,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 }
             }
             Event::Text(delta) => {
+                if view.broke_off.take() {
+                    let content = text("\n\n");
+                    session.update(view, SessionUpdate::AgentMessageChunk { content });
+                }
                 let chunk = SessionUpdate::AgentMessageChunk {
                     content: text(delta),
                 };
@@ -976,6 +980,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
             }
             // The client has shown it.
             Event::TextLost { .. } => {}
+            Event::AnswerLost { bytes } => view.broke_off.set(view.broke_off.get() || bytes > 0),
             Event::Thinking(delta) => {
                 let chunk = SessionUpdate::AgentThoughtChunk {
                     content: text(delta),

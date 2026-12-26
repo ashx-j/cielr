@@ -95,6 +95,59 @@ fn a_turn_that_showed_an_exit_and_failed_can_be_forked_from() {
 }
 
 #[test]
+fn a_steer_into_a_wake_whose_answer_broke_is_not_kept_unless_the_model_got_it() {
+    for api in [Api::ChatGpt, Api::Anthropic] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let start = json!({"command": "sleep 0.5", "background": true});
+            let (started, runs, end, model) = match api {
+                Api::Anthropic => {
+                    let start = json!({"type": "tool_use", "id": "toolu_1", "name": "bash",
+                        "input": start});
+                    let says = |words: &str| {
+                        Reply::blocks(&[json!({"type": "text", "text": words})], "end_turn")
+                    };
+                    let started = Reply::blocks(&[start], "tool_use");
+                    (started, says("It runs."), says("Hi."), "claude-opus-5-6")
+                }
+                _ => (
+                    answer(&[call("call_1", "bash", start)]),
+                    text_answer("It ", "runs."),
+                    text_answer("H", "i."),
+                    "gpt-6.2",
+                ),
+            };
+            let refused = Reply::status(400, &[], "{}");
+            let replies = vec![started, runs, broken_answer(api), refused, end];
+            let server = FakeServer::start(replies).await;
+            let engine = engine_on(&scratch, server.url(), api);
+            let settings = Settings {
+                model: model.to_owned(),
+                ..settings(Some("medium"))
+            };
+            let thread = new_thread_with(&engine, &scratch, None, settings).await;
+            turn(&thread, "Start it.").await.0.unwrap();
+            thread.wake_due().await;
+            let seen = RefCell::new(Vec::new());
+            let sink = Listen::new(|event| {
+                if let Event::Text(_) = event {
+                    assert!(thread.steer(prompt(2, "in French")).is_ok());
+                }
+                record(&seen, &event);
+            });
+            assert!(thread.wake(&sink).await.result.is_err());
+            assert_eq!(server.seen().len(), 4);
+            assert!(!seen.borrow().contains(&Seen::Kept(2)), "{api:?}");
+
+            turn(&thread, "Go on.").await.0.unwrap();
+            let sent = String::from_utf8(body(&server, 4)).unwrap();
+            assert!(!sent.contains("in French"), "{sent}");
+            assert_eq!(sent.matches("Background command ").count(), 1, "{sent}");
+        });
+    }
+}
+
+#[test]
 fn a_hold_for_a_command_the_user_then_stops_does_not_hold_the_next_one() {
     let scratch = Scratch::new();
     run(LIMIT, async {

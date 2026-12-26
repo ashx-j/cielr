@@ -1,6 +1,5 @@
 //! Every limit of the "Limits" table in `PLAN.md`. Code that enforces a limit reads it from
 //! here, and each limit gets a test when its behavior is built.
-#![expect(dead_code, reason = "each limit is used once its behavior is built")]
 
 use std::time::Duration;
 
@@ -171,6 +170,21 @@ pub const GREP_LINE_MAX_BYTES: usize = MIB;
 /// Most `context` lines `grep` shows around a match. A larger value is lowered to this.
 pub const GREP_MAX_CONTEXT_LINES: usize = 50;
 
+/// Bytes of 1 `.gitignore` or the like whose lines a search compiles one by one, as it needs them. It
+/// compiles all rules of a larger file at once.
+pub const IGNORE_FILE_BYTES: usize = 16 * KIB;
+
+/// The same for its rules with a wildcard, whose names a search looks through for each entry.
+pub const IGNORE_FILE_WILD_RULES: usize = 100;
+
+/// How often a search compares the start of a name in the time in which the compiled rules of an ignore
+/// file answer for 1 entry.
+pub const IGNORE_QUESTION_LOOKS: usize = 16;
+
+/// Such looks that a search spends for each rule of an ignore file before it compiles them all at once.
+/// To compile 1 takes as long as 500 to 10,000.
+pub const IGNORE_RULE_LOOKS: usize = 500;
+
 /// Default `limit` of the `find` tool, in paths.
 pub const FIND_DEFAULT_RESULTS: usize = 1000;
 
@@ -218,7 +232,23 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
-/// How long `cielr run` and a status refresh wait at exit for blocking work that still runs, such as
+/// How many folders a walk keeps open, the innermost ones. A process may have 1,024 files open, and
+/// several walks run at once.
+pub const WALK_OPEN_FOLDERS: usize = 32;
+
+/// The longest path of a folder that a walk goes into, which is the longest that the system takes:
+/// in bytes on Linux, in UTF-16 units on Windows.
+pub const WALK_PATH_MAX: usize = if cfg!(windows) {
+    32_767
+} else {
+    PATH_MAX_BYTES
+};
+
+/// How much of a folder's listing Windows gives at once, about 150 names.
+#[cfg(windows)]
+pub const FOLDER_LISTING_BYTES: usize = 16 * KIB;
+
+/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
@@ -292,6 +322,7 @@ pub const NOT_LOADED_MAX: usize = 20;
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 
 /// How much of a file of root certificates is read at once, a few certificates.
+#[cfg(target_os = "linux")]
 pub const ROOTS_READ_BYTES: usize = 32 * KIB;
 
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
@@ -310,12 +341,13 @@ pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 /// this. It keeps the first of them from waiting for the last.
 pub const MODEL_PIECE_BYTES: usize = 256;
 
-/// Retries of one model request, all before its first output event. Past them it fails.
+/// Retries of one model request, all before its first output. Past them it fails. Also how often in
+/// a row a turn on the plan route asks again for an answer that broke off.
 pub const MODEL_RETRIES: u32 = 3;
 
-/// Retries of one model request on a key route after the provider had all of it and may have
-/// worked on it, such as after a silent stream. They count towards `MODEL_RETRIES`. Also how often
-/// in a row an answer is asked for again whose call does not fit its strict tool.
+/// How often in a row a key route asks again for an answer that the provider may have worked on,
+/// such as after a stream that broke off. Those before any output count towards `MODEL_RETRIES` too.
+/// Also how often in a row an answer is asked for again whose call does not fit its strict tool.
 pub const MODEL_PAID_RESENDS: u32 = 1;
 
 /// The output of one answer on route `anthropic`, thinking included, which each request has to

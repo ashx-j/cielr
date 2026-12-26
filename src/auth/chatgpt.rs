@@ -26,6 +26,7 @@ use crate::http::{self, BadUrl, Request, Url};
 use crate::identity;
 use crate::limits;
 use crate::model::{Credentials, ModelError, ReadStored, Stored};
+use crate::tasks;
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -152,7 +153,7 @@ impl ChatGpt {
     async fn refresh(&self, id: u32, seen: &str, after_401: bool) -> Result<String, ModelError> {
         let (chatgpt, seen) = (self.clone(), seen.to_owned());
         let running = self.refreshes.clone().read_owned().await;
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             let _running = running;
             chatgpt.refresh_now(id, &seen, after_401).await
         })
@@ -625,8 +626,10 @@ impl ChatGpt {
         content_type: Option<&str>,
         body: &str,
     ) -> Result<(u16, Value), String> {
-        let unreachable = |what| format!("OpenAI's sign-in server could not be reached: {what}");
-        let failed = |error: http::Error| unreachable(error.what());
+        let unreachable =
+            |what: &str| format!("OpenAI's sign-in server could not be reached: {what}");
+        let failed =
+            |error: http::Error| unreachable(&format!("{}: {}", error.what(), error.cause()));
         let mut stalled = "error sending request";
         let exchange = async {
             let url = Url::parse(url).map_err(|error| failed(error.into()))?;
@@ -1108,7 +1111,7 @@ pub(super) async fn blocking<T: Send + 'static>(
             format!("cielR could not use its sign-in file: {detail}"),
         )
     };
-    tokio::task::spawn_blocking(work)
+    tasks::spawn_blocking(work)
         .await
         .map_err(|error| failed(error.to_string()))?
         .map_err(|error| failed(error.to_string()))

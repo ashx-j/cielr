@@ -38,6 +38,7 @@ use self::compaction::log_path;
 
 mod background;
 mod compaction;
+mod ending;
 mod mcp;
 mod recovery;
 mod requests;
@@ -91,6 +92,9 @@ const SLOW_SIGN_IN: &str = "slow";
 /// A registration that needs a refresh, which ends once `Accounts` has its token.
 const DUE_SIGN_IN: &str = "due";
 
+/// A token in `Accounts` that stands for a sign-in file nobody can read.
+const UNREADABLE_SIGN_IN: &str = "unreadable";
+
 /// The credentials of one registration, read from `Accounts` at each request.
 struct Account {
     accounts: Accounts,
@@ -104,6 +108,10 @@ impl Credentials for Account {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let token = token();
+        if token.as_deref() == Some(UNREADABLE_SIGN_IN) {
+            let message = "cielR could not use its sign-in file.";
+            return Err(ModelError::new(ErrorClass::Internal, false, message));
+        }
         token.ok_or_else(|| {
             let message = format!(
                 "{} is signed out. Run cielr login chatgpt.",
@@ -260,6 +268,7 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         Event::Text(text) => Seen::Text((*text).to_owned()),
         Event::Thinking(_)
         | Event::TextLost { .. }
+        | Event::AnswerLost { .. }
         | Event::Todos(_)
         | Event::PlanProposed { .. }
         | Event::Window { .. }
@@ -611,13 +620,22 @@ fn a_write_then_a_read_of_the_same_file_run_in_order() {
 
 #[test]
 fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
+    hangs(text_answer("One.", ""), Ok(Stop::EndTurn));
+    // The log has no size of a thread whose first turn failed, so the next one estimates it.
+    hangs(
+        Reply::status(400, &[], r#"{"error":{"message":"No."}}"#),
+        Err(ErrorClass::Internal),
+    );
+}
+
+fn hangs(first: Reply, ended: Result<Stop, ErrorClass>) {
     let scratch = Scratch::new();
     run_on_one_blocking_thread(async {
-        let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
-        let server = FakeServer::start(answers).await;
+        let server = FakeServer::start(vec![first, text_answer("Two.", "")]).await;
         let engine = engine_without_retries(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        let result = turn(&thread, "first").await.0;
+        assert_eq!(result.map_err(|failure| failure.class), ended);
 
         for stops in [false, true] {
             let mut hanging = pin!(turn(&thread, "second"));
@@ -629,7 +647,6 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
                 _ = &mut hanging => panic!("the turn waits for the lock"),
                 () = async {} => {}
             }
-            // Not by the clock, which a busy machine may pass before the turn runs again.
             let held = hold_files(LIMIT);
             drop(locked);
             if stops {
@@ -651,6 +668,22 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
         assert_eq!(server.seen().len(), 1);
         assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
     });
+}
+
+/// A `write` that began, and the first part of its arguments.
+const CALL_ADDED: &str = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"write","arguments":""}}"#;
+const CALL_ARGUMENTS: &str = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x.txt\""}"#;
+
+fn text_delta(text: &str) -> String {
+    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+        "delta": text})
+    .to_string()
+}
+
+/// An answer whose connection breaks after `events`.
+fn cut_after(events: &[&str]) -> Reply {
+    let events = [&[CREATED], events].concat();
+    Reply::Sse(vec![Chunk::Bytes(sse_body(&events)), Chunk::Cut])
 }
 
 #[test]
@@ -694,15 +727,16 @@ fn a_compaction_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
 #[test]
 fn a_stream_cut_mid_tool_call_runs_no_tool() {
     let scratch = Scratch::new();
-    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"write","arguments":""}}"#;
-    let arguments = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x.txt\""}"#;
     run(LIMIT, async {
-        let cut = Reply::Sse(vec![
-            Chunk::Bytes(sse_body(&[CREATED, added, arguments])),
-            Chunk::Cut,
-        ]);
+        let cut = cut_after(&[&text_delta("So"), CALL_ADDED, CALL_ARGUMENTS]);
         let server = FakeServer::start(vec![cut]).await;
-        let engine = engine(&scratch, &server);
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let timing = Timing {
+            max_retries: 0,
+            ..fast()
+        };
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());
         let steered = RefCell::new(None);
@@ -726,13 +760,252 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         );
         assert!(!scratch.file("x.txt").exists());
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
-        // Output began, so the model got the prompt.
+        // The client saw a part of the answer, so the model got the prompt.
         assert!(seen.contains(&Seen::Kept(1)));
         assert_eq!(server.seen().len(), 1);
         assert_eq!(
             kinds(&scratch, thread.id()),
             ["prefix", "user", "user", "turn_end"]
         );
+    });
+}
+
+#[test]
+fn an_answer_that_breaks_off_is_asked_for_again_and_only_the_new_one_counts() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = call("call_1", "write", json!({"path": "x.txt", "content": "x"}));
+        let server = FakeServer::start(vec![
+            // A whole call of a broken answer does not run either.
+            cut_after(&[&text_delta("Broken"), &done(&write)]),
+            answer(&[write]),
+            cut_after(&[&text_delta("Lost")]),
+            text_answer("ok", ""),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (seen, lost) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let listen = Listen::new(|event| {
+            if let Event::AnswerLost { bytes } = event {
+                lost.borrow_mut().push(bytes);
+            }
+            record(&seen, &event);
+        });
+        let ended = thread.turn(prompt(1, "write it"), &listen).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let text = |text: &str| Seen::Text(text.to_owned());
+        let called = || "call_1".to_owned();
+        assert_eq!(
+            *seen.borrow(),
+            [
+                Seen::Started,
+                text("Broken"),
+                Seen::Kept(1),
+                Seen::Call(called()),
+                Seen::Usage { turn_end: false },
+                Seen::Running(called()),
+                Seen::Done(called()),
+                text("Lost"),
+                text("ok"),
+                Seen::Usage { turn_end: true },
+            ]
+        );
+        assert_eq!(*lost.borrow(), ["Broken".len(), "Lost".len()]);
+        assert_eq!(body(&server, 0), body(&server, 1));
+        assert_eq!(body(&server, 2), body(&server, 3));
+        assert_eq!(server.seen().len(), 4);
+    });
+}
+
+#[test]
+fn a_broken_answer_is_asked_for_3_times_more_on_the_plan_and_once_on_a_key() {
+    let silently = || cut_after(&[CALL_ADDED]);
+    let shown = || cut_after(&[&text_delta("So")]);
+    let hung = || {
+        let begun = sse_body(&[CREATED, &text_delta("So")]);
+        Reply::Sse(vec![Chunk::Bytes(begun), Chunk::Hang])
+    };
+    let read = || answer(&[call("call_1", "read", json!({"path": "x.txt"}))]);
+    let end = || text_answer("o", "k");
+    let (plan, key) = (Api::ChatGpt, Api::OpenAi);
+    for (api, replies, requests, ends) in [
+        (plan, vec![shown(), shown(), shown(), end()], 4, true),
+        (
+            plan,
+            vec![shown(), silently(), shown(), shown(), end()],
+            4,
+            false,
+        ),
+        (plan, vec![hung(), hung(), end()], 3, true),
+        (key, vec![shown(), shown(), end()], 2, false),
+        // The client and the turn share the count.
+        (key, vec![silently(), shown(), end()], 2, false),
+        // A finished answer starts it anew.
+        (key, vec![shown(), read(), shown(), end()], 4, true),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(replies).await;
+            let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+            let accounts = Rc::new(RefCell::new(accounts));
+            let timing = Timing {
+                between_events: Duration::from_millis(1500),
+                max_retries: 3,
+                ..fast()
+            };
+            let engine = engine_timed(&scratch, server.url(), accounts, api, timing);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let (result, seen) = turn(&thread, "go").await;
+            assert_eq!(result.is_ok(), ends, "{result:?}");
+            assert_eq!(server.seen().len(), requests, "{api:?}, ends: {ends}");
+            // The client saw a part of an answer to it in each case.
+            assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        });
+    }
+}
+
+/// An answer of `api`'s route that shows a text and breaks off a little later.
+fn broken_answer(api: Api) -> Reply {
+    let mut shown = match api {
+        Api::Anthropic => {
+            let block = json!({"type": "text", "text": "So"});
+            let Reply::Sse(mut parts) = Reply::blocks(&[block], "end_turn") else {
+                unreachable!()
+            };
+            let Chunk::Bytes(events) = parts.remove(0) else {
+                unreachable!()
+            };
+            events
+        }
+        _ => sse_body(&[CREATED, &text_delta("So"), "content_block_stop"]),
+    };
+    let end = String::from_utf8_lossy(&shown).find("content_block_stop");
+    shown.truncate(end.unwrap());
+    let wait = Chunk::Delay(Duration::from_millis(300));
+    Reply::Sse(vec![Chunk::Bytes(shown), wait, Chunk::Cut])
+}
+
+#[test]
+fn a_message_that_comes_after_a_broken_answer_joins_the_next_try() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![cut_after(&[&text_delta("So")]), text_answer("o", "k")];
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let requests_when_kept = Cell::new(0);
+        let listen = Listen::new(|event| {
+            match event {
+                Event::AnswerLost { .. } => {
+                    assert!(thread.steer(prompt(2, "in French")).is_ok());
+                }
+                Event::Kept { prompt: 1 } => requests_when_kept.set(server.seen().len()),
+                _ => {}
+            }
+            record(&seen, &event);
+        });
+        let ended = thread.turn(prompt(1, "greet me"), &listen).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        for id in [1, 2] {
+            assert!(seen.borrow().contains(&Seen::Kept(id)), "{id}");
+        }
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(
+            sent.contains("greet me") && sent.contains("in French"),
+            "{sent}"
+        );
+        assert_eq!(server.seen().len(), 2);
+        assert_eq!(requests_when_kept.get(), 1, "in the log before the wait");
+    });
+}
+
+#[test]
+fn an_interrupt_ends_the_wait_after_a_broken_answer_and_the_prompt_is_kept() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![cut_after(&[&text_delta("So")])]).await;
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let timing = Timing {
+            backoff: LIMIT,
+            ..fast()
+        };
+        let accounts = Rc::new(RefCell::new(accounts));
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let listen = Listen::new(|event| {
+            // It comes right before the wait.
+            if let Event::AnswerLost { .. } = event {
+                thread.interrupt();
+            }
+            record(&seen, &event);
+        });
+        let ended = thread.turn(prompt(1, "go"), &listen).await;
+        assert_eq!(ended.result, Ok(Stop::Cancelled));
+        assert!(seen.borrow().contains(&Seen::Kept(1)));
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn an_answer_that_breaks_off_unseen_is_asked_for_again_and_its_prompt_is_kept() {
+    let scratch = Scratch::new();
+    let cut = || cut_after(&[CALL_ADDED, CALL_ARGUMENTS]);
+    run(LIMIT, async {
+        let write = call("call_1", "write", json!({"path": "x.txt", "content": "x"}));
+        let replies = vec![cut(), cut(), cut(), answer(&[write]), text_answer("o", "k")];
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+
+        let (failed, seen) = turn(&thread, "keep the tests").await;
+        assert_eq!(failed.unwrap_err().class, ErrorClass::Internal);
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(server.seen().len(), 2);
+
+        let (result, seen) = turn(&thread, "write it").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let calls = seen.iter().filter(|seen| matches!(seen, Seen::Call(_)));
+        assert_eq!(calls.count(), 1, "{seen:?}");
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(server.seen().len(), 5);
+        let sent = String::from_utf8(body(&server, 4)).unwrap();
+        assert!(sent.contains("keep the tests"), "{sent}");
+    });
+}
+
+#[test]
+fn a_stop_while_the_model_thinks_silently_keeps_the_prompt() {
+    let scratch = Scratch::new();
+    let thinks = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
+    run(LIMIT, async {
+        let begun = Chunk::Bytes(sse_body(&[CREATED, thinks]));
+        let silent = Reply::Sse(vec![begun, Chunk::Hang]);
+        let server = FakeServer::start(vec![silent, text_answer("o", "k")]).await;
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let timing = Timing {
+            between_events: LIMIT,
+            ..fast()
+        };
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let stop = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Nothing tells the client that the model thinks.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            thread.interrupt();
+        };
+        let ((stopped, seen), ()) = join2(turn(&thread, "keep the tests"), stop).await;
+        assert_eq!(stopped, Ok(Stop::Cancelled));
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(sent.contains("keep the tests"), "{sent}");
     });
 }
 
@@ -1124,6 +1397,52 @@ fn two_steers_in_one_request_are_both_kept_while_its_response_streams() {
                 Seen::Usage { turn_end: true },
             ]
         );
+    });
+}
+
+#[test]
+fn a_steered_prompt_answered_during_silent_thinking_survives_a_break_and_a_resend() {
+    let scratch = Scratch::new();
+    let thinks = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
+    run(LIMIT, async {
+        let breaks = Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, thinks])),
+            Chunk::Delay(Duration::from_millis(500)),
+            Chunk::Cut,
+        ]);
+        let list = answer(&[call("call_1", "ls", json!({}))]);
+        let replies = vec![list, breaks, text_answer("o", "k"), text_answer("o", "k")];
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let requests_when_kept = Cell::new(0);
+        let sink = Listen::new(|event| {
+            match event {
+                Event::ToolRunning { .. } => {
+                    thread.steer(prompt(2, "use teal")).unwrap();
+                    thread.steer(prompt(3, "use amber")).unwrap();
+                }
+                Event::Kept { prompt: 2 } => requests_when_kept.set(server.seen().len()),
+                _ => {}
+            }
+            record(&seen, &event);
+        });
+        let ended = thread.turn(prompt(1, "list"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(requests_when_kept.get(), 2, "before the break");
+        let seen = seen.into_inner();
+        for prompt in 1..=3 {
+            let kept = seen.iter().filter(|seen| **seen == Seen::Kept(prompt));
+            assert_eq!(kept.count(), 1, "{seen:?}");
+        }
+        assert_eq!(body(&server, 1), body(&server, 2), "the same request again");
+
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 3)).unwrap();
+        for text in ["use teal", "use amber"] {
+            assert_eq!(sent.matches(text).count(), 1, "{sent}");
+        }
     });
 }
 
@@ -1598,7 +1917,8 @@ fn an_allow_that_comes_with_a_cancel_never_starts_the_call() {
 fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        // The turn takes no message any more while it logs a finished answer without calls.
+        let server = FakeServer::start(vec![cut_off(&[message("ok")], "max_output_tokens")]).await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());

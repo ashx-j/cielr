@@ -15,9 +15,9 @@
 //!   becomes an `InputItem` that reads each file as the request is written.
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
-//!   interrupted after output began. A prompt the model never answered leaves no trace but the
-//!   end of a turn the client saw, so it is not kept. Once a later prompt came, the ones before
-//!   it have to be answered, so the new input is written while the response still streams
+//!   interrupted after the model began an item. A prompt the model never answered leaves no trace
+//!   but the end of a turn the client saw, so it is not kept. Once a later prompt came, the ones
+//!   before it have to be answered, so the new input is written while the response still streams
 //!   (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
@@ -82,10 +82,10 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use self::bodies::{
-    ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front,
+    ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
     interrupted_result, logged_offers, message_body, output_record, prefix_body, result_record,
     stored_offers, tools_offered,
 };
@@ -95,12 +95,12 @@ use super::log::{
     self, blocking, held_blocks, hold, lock, log_failure, ordered, read_failure, reading,
 };
 use super::{
-    AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
-    Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    on_heap, restore, with_wait,
+    AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
+    restore, with_wait,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
+use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::http::{self, Ahead};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
@@ -123,10 +123,12 @@ use crate::session::record::{
     self, Header, Held, LOG_VERSION, LogItem, Record, Rejection, Subject, TurnEnd,
 };
 use crate::session::{self, Paths};
+use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
-    self, Background, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+    self, Background, CancelSignal, Content, Input, Lane, MOVED, Scheduler, Tool, ToolContext,
+    ToolId, ToolOutput,
 };
 use crate::unread;
 
@@ -372,6 +374,7 @@ impl<C: Credentials> Engine for Native<C> {
                 },
                 None => settings,
             })
+            .inspect_err(|_| fork::undo(&home, &id))
         })
         .await?;
         Ok(self.open(opened))
@@ -635,7 +638,14 @@ struct LastUsed {
 
 impl LastUsed {
     fn read(history: &History, want: &Settings, api: Api) -> io::Result<LastUsed> {
-        let reported = history.entries().iter().rev().find_map(|entry| {
+        match LastUsed::reported(history) {
+            Some(reported) => Ok(reported),
+            None => LastUsed::estimated(history, want, api),
+        }
+    }
+
+    fn reported(history: &History) -> Option<LastUsed> {
+        history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
             };
@@ -645,16 +655,22 @@ impl LastUsed {
                 used,
                 used_seq: end.used_seq.unwrap_or(entry.seq),
             })
-        });
-        if let Some(reported) = reported {
-            return Ok(reported);
-        }
+        })
+    }
+
+    /// Where the history ends that a missing report is about, for `at`.
+    fn end(history: &History) -> u64 {
         let last = (history.entries().iter().rev())
             .find(|entry| matches!(entry.record, Record::TurnEnd(_) | Record::Compaction(_)));
+        last.map_or(0, |entry| entry.seq)
+    }
+
+    /// Reads the prefix from the log.
+    fn estimated(history: &History, want: &Settings, api: Api) -> io::Result<LastUsed> {
         let prefix = history.read_prefix()?;
         let front = prefix.and_then(|prefix| encode_front(&prefix, want, None, api).ok());
         Ok(LastUsed {
-            at: last.map_or(0, |entry| entry.seq),
+            at: LastUsed::end(history),
             used: front.map_or(0, |front| compact::estimated(history, &front)),
             used_seq: last_seq(history),
         })
@@ -764,13 +780,12 @@ impl<C: Credentials> NativeThread<C> {
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and rejections again, because the lock reloads a log another process appended to
     /// since it was read. The same goes for `used`, when the log holds a newer one. Gives whether
-    /// the thread writes to a log that something else replaced.
-    async fn lock_log(&self) -> Result<bool, Failure> {
-        let want = self.settings();
+    /// the thread writes to a log that something else replaced, and whether `estimate_used` still has
+    /// to set `used`.
+    async fn lock_log(&self) -> Result<(bool, bool), Failure> {
         let known = self.state.borrow().logged.prefix.clone();
-        let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let (logged, latest, rejections, last, replaced) = self
+        let (logged, latest, rejections, reported, end, replaced) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -781,7 +796,8 @@ impl<C: Credentials> NativeThread<C> {
                     Logged::read(history, known).map_err(read_failure)?,
                     held_blocks(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want, api).map_err(read_failure)?,
+                    LastUsed::reported(history),
+                    LastUsed::end(history),
                     (log.writer.as_ref()).is_some_and(|writer| history.is_replaced(writer)),
                 ))
             })
@@ -793,10 +809,21 @@ impl<C: Credentials> NativeThread<C> {
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
-        if last.at > state.used_seq {
+        let is_estimate = reported.is_none() && end > state.used_seq;
+        if let Some(last) = reported.filter(|last| last.at > state.used_seq) {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
-        Ok(replaced)
+        Ok((replaced, is_estimate))
+    }
+
+    /// Sets `used` for a history whose log reports none.
+    async fn estimate_used(&self) -> Result<(), Failure> {
+        let (want, api) = (self.settings(), self.shared.config.api);
+        let read = move |history: &History| LastUsed::estimated(history, &want, api);
+        let last = self.read_log(read).await?;
+        let state = &mut *self.state.borrow_mut();
+        (state.used, state.used_seq) = (last.used, last.used_seq);
+        Ok(())
     }
 
     /// Starts to read the system prompt, whose files a thread offered no tools does without, and
@@ -810,7 +837,7 @@ impl<C: Credentials> NativeThread<C> {
     ) {
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let (sender, prompt) = oneshot::channel();
-        let text = tokio::task::spawn_blocking(move || {
+        let text = tasks::spawn_blocking(move || {
             let _ = sender.send(match tools {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
@@ -911,9 +938,9 @@ impl<C: Credentials> NativeThread<C> {
             cancel,
             sink,
             pending: RefCell::new(Vec::new()),
-            answered: Cell::new(false),
             wrote: Cell::new(false),
             shown: Cell::new(false),
+            ended: Cell::new(None),
             proposed: Cell::new(false),
             closed: Cell::new(false),
         };
@@ -946,12 +973,8 @@ impl<C: Credentials> NativeThread<C> {
         if let Some(running) = &mut self.state.borrow_mut().turn {
             running.open = false;
         }
-        let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false).await
-        } else {
-            turn.drop_pending().await;
-            Ok(())
-        };
+        turn.drop_pending(|pending| !pending.answered).await;
+        let committed = turn.commit(Vec::new(), false, None).await;
         let ended = turn.end().await;
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
@@ -968,6 +991,13 @@ impl<C: Credentials> NativeThread<C> {
     pub fn fail_next_sync(&self) {
         let mut log = lock(&self.log);
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
+    }
+
+    /// Keeps every work on the log waiting until the returned guard is dropped.
+    #[cfg(test)]
+    pub(super) fn hold_log(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let order = self.log_order.clone();
+        order.try_lock_owned().expect("nothing uses the log")
     }
 
     #[cfg(all(test, unix))]
@@ -1147,7 +1177,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             return;
         };
         let (http, limit) = (self.shared.http.clone(), self.shared.config.timing.connect);
-        *warming = Some(tokio::spawn(async move {
+        *warming = Some(tasks::spawn(async move {
             // The answer has no body, so its end gives the connection back.
             let head = http::Request::new("HEAD", url);
             let _ = timeout(limit, http.send(head, b"")).await;
@@ -1232,18 +1262,27 @@ struct Turn<'t, C, S> {
     sink: &'t S,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
-    /// The model began answering `pending`, but the turn failed or was interrupted before the
-    /// answer was logged. `turn` writes `pending` once steering is closed.
-    answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
     /// The client may know the turn's id, so it ends with one too.
     shown: Cell<bool>,
+    /// Set once the log has the `turn_end`: its `used_seq`.
+    ended: Cell<Option<u64>>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
     /// The turn's last event is out, so an exit that comes now waits for the next turn.
     closed: Cell<bool>,
+}
+
+/// What came of a request that did not fail the turn.
+enum Reply {
+    Finished(Finished),
+    Interrupted,
+    /// The input does not fit, and the failure says so.
+    TooLarge(Failure),
+    /// The answer broke off after output. The turn waited and asks for it again.
+    BrokeOff,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -1253,6 +1292,20 @@ struct Pending {
     /// The blocks the repeat check took out of a prompt's message that the thread still held
     /// when it was staged, to put back after a compaction.
     dropped: Vec<(usize, Dropped)>,
+    /// The model began an answer to it that did not finish. When the turn ends before another one
+    /// does, `turn` writes it once steering is closed.
+    answered: bool,
+}
+
+impl From<Record> for Pending {
+    fn from(record: Record) -> Pending {
+        Pending {
+            record,
+            prompt: None,
+            dropped: Vec::new(),
+            answered: false,
+        }
+    }
 }
 
 impl Pending {
@@ -1290,10 +1343,17 @@ struct ResultOf {
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
     calls: Vec<ResultOf>,
-    outputs: RefCell<Vec<Option<ToolOutput>>>,
+    outputs: RefCell<Vec<Option<CallEnd>>>,
     appended: Cell<usize>,
     /// Read right after the last result was appended.
     sign_in: Cell<Option<Stored>>,
+}
+
+/// What a call gave.
+struct CallEnd {
+    output: ToolOutput,
+    /// The files of its images.
+    images: Vec<String>,
 }
 
 /// A call's place in its round.
@@ -1372,11 +1432,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let notice = background::notice(&untold, wake);
         let message = Record::User(message_body("user", &[PartBody::text(&notice)]));
         let told = untold.into_iter().map(background::Untold::told);
-        pending.extend([message].into_iter().chain(told).map(|record| Pending {
-            record,
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend([message].into_iter().chain(told).map(Pending::from));
         Ok(())
     }
 
@@ -1384,7 +1440,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        self.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
@@ -1430,15 +1488,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(text) = text else {
                 return Ok(Stop::Cancelled);
             };
-            self.pending.borrow_mut().push(Pending {
-                record: Record::User(message_body("developer", &[PartBody::text(&text)])),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            let environment = Record::User(message_body("developer", &[PartBody::text(&text)]));
+            self.pending.borrow_mut().push(environment.into());
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
         let mut unfinished = 0;
+        // How often in a row an answer that broke off was asked for again.
+        let resent = Cell::new(0);
         let mut sign_in = None;
         loop {
             if self.cancel.is_cancelled() {
@@ -1456,17 +1513,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match on_heap(self.request(&front.bytes, sign_in.take())).await {
-                Err(failure)
-                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
-                {
+            let request = self.request(&front.bytes, sign_in.take(), &resent);
+            let finished = match on_heap(request).await? {
+                Reply::Finished(finished) => finished,
+                Reply::Interrupted => return Ok(Stop::Cancelled),
+                Reply::TooLarge(failure) => {
                     refusal = Some(failure);
+                    resent.set(0);
                     continue;
                 }
-                result => result?,
-            };
-            let Some(finished) = finished else {
-                return Ok(Stop::Cancelled);
+                Reply::BrokeOff => continue,
             };
             fit = Fit::Unchecked;
             let Finished {
@@ -1474,21 +1530,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
+            let used = usage.uncached_input + usage.cached_input + usage.output;
+            resent.set(0);
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
-                    let is_environment = |pending: &mut Pending| pending.is_environment();
-                    let environment: Vec<Pending> = (self.pending.borrow_mut())
-                        .extract_if(.., is_environment)
-                        .collect();
-                    self.drop_pending().await;
-                    // No prompt brought it, and a steering prompt that waits needs it.
-                    self.pending.borrow_mut().extend(environment);
+                    // No prompt brought the environment, and a steering prompt that waits needs it.
+                    self.drop_pending(|pending| !pending.is_environment()).await;
+                    self.mark_answered(false);
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
-                _ => self.log_answer(items).await?,
+                _ => {
+                    let finished = status == Status::Completed;
+                    self.log_answer(items, finished.then_some(used)).await?
+                }
             };
             // How often in a row the turn asks for the rest of such an answer, or for a new one.
             let again = match status {
@@ -1496,7 +1553,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Status::Mismatched => Some(MODEL_PAID_RESENDS),
                 _ => None,
             };
-            // The one place a turn decides whether a waiting steering message joins it.
+            // Whether a waiting steering message joins the turn. `log_answer` may have decided it.
             let complete = again.is_some() || status == Status::Completed;
             let ends =
                 again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
@@ -1504,8 +1561,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
             };
-            let used = usage.uncached_input + usage.cached_input + usage.output;
-            let used_seq = last_seq(&lock(&self.thread.log).history);
+            let ended = self.ended.get();
+            let used_seq = ended.unwrap_or_else(|| last_seq(&lock(&thread.log).history));
             {
                 let mut state = self.thread.state.borrow_mut();
                 (state.used, state.used_seq) = (used, used_seq);
@@ -1550,7 +1607,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             unfinished = if again.is_some() { unfinished + 1 } else { 0 };
             if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
                 // The model had the prompt, so the thread keeps it.
-                self.answered.set(true);
+                self.mark_answered(true);
                 let how = match status {
                     Status::Paused => "paused its answer without finishing it",
                     _ => "wrote a tool call that does not fit the tool",
@@ -1570,9 +1627,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// `NativeThread::lock_log`, which tells the user once when something else replaced the log.
-    async fn lock_log(&self) -> Result<(), Failure> {
-        let replaced = self.thread.lock_log().await?;
+    /// `NativeThread::lock_log` and what it leaves to do, or `false` when the user stopped the turn
+    /// before that was done.
+    async fn lock_log(&self) -> Result<bool, Failure> {
+        let (replaced, is_estimate) = self.thread.lock_log().await?;
         if replaced && !self.thread.told_replaced.get() {
             self.emit(Event::Notice {
                 title: "Something else replaced the thread's log",
@@ -1583,7 +1641,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         self.thread.told_replaced.set(replaced);
-        Ok(())
+        if !is_estimate {
+            return Ok(true);
+        }
+        let estimated = self.uninterrupted(self.thread.estimate_used()).await;
+        Ok(estimated.transpose()?.is_some())
     }
 
     /// Offers the model MCP tools it did not have, from this point of the history on.
@@ -1597,19 +1659,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it.
+    /// Appends the turn's `turn_end` and syncs, when the turn wrote anything or the client knows it, and
+    /// the log has none.
     async fn end(&self) -> Result<(), Failure> {
-        if !self.wrote.get() && !self.shown.get() {
+        let ends = self.wrote.get() || self.shown.get();
+        if !ends || self.ended.get().is_some() {
             return Ok(());
         }
         let end = {
             let state = self.thread.state.borrow();
-            Record::TurnEnd(TurnEnd {
-                turn_id: self.id.clone(),
-                used: Some(state.used),
-                used_seq: Some(state.used_seq),
-                claude: None,
-            })
+            turn_end(self.id.clone(), state.used, state.used_seq)
         };
         self.thread
             .with_log(move |log| log.append(vec![end], true))
@@ -1626,6 +1685,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .await
             .map_err(log_failure)?;
         self.wrote.set(true);
+        Ok(())
+    }
+
+    /// `append` and `end` in 1 write with 1 sync, for the turn's last records. `used` is what the thread
+    /// uses with them.
+    async fn append_last(&self, mut records: Vec<Record>, used: u64) -> Result<(), Failure> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let turn_id = self.id.clone();
+        let append = move |log: &mut Log| {
+            let used_seq = log.history.next_seq() + records.len() as u64 - 1;
+            records.push(turn_end(turn_id, used, used_seq));
+            log.append(records, true).map(|()| used_seq)
+        };
+        let used_seq = self.thread.with_log(append).await.map_err(log_failure)?;
+        self.wrote.set(true);
+        self.ended.set(Some(used_seq));
         Ok(())
     }
 
@@ -1765,20 +1842,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Some(body) => body,
             None => (self.thread)
                 .with_log(move |log| {
-                    let writer = log.writer()?;
-                    let mut parts = Vec::with_capacity(prompt.parts.len());
-                    let mut images = Vec::new();
-                    for part in &prompt.parts {
-                        parts.push(match part {
-                            Part::Text(text) => PartBody::text(text),
-                            Part::Image { data, mime } => {
-                                let image = PartBody::image(writer, data, mime)
-                                    .inspect_err(|_| writer.remove_blobs(&images))?;
-                                images.extend(image.blob().map(str::to_owned));
-                                image
-                            }
-                        });
-                    }
+                    let images = prompt.parts.iter().filter_map(|part| match part {
+                        Part::Image { data, mime } => Some((data.as_slice(), extension(mime))),
+                        Part::Text(_) => None,
+                    });
+                    let names = log.writer()?.images().store(images)?;
+                    let mut names = names.iter();
+                    let parts = prompt.parts.iter().map(|part| match part {
+                        Part::Text(text) => PartBody::text(text),
+                        Part::Image { mime, .. } => {
+                            PartBody::image(names.next().expect("the image is stored"), mime)
+                        }
+                    });
+                    let parts: Vec<_> = parts.collect();
                     Ok::<_, io::Error>(message_body("user", &parts))
                 })
                 .await
@@ -1789,32 +1865,34 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             record: Record::User(body),
             prompt: Some(id),
             dropped,
+            answered: false,
         });
         if !held.is_empty() {
-            pending.push(Pending {
-                record: Record::Held(Held { blocks: held }),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            pending.push(Record::Held(Held { blocks: held }).into());
         }
-        pending.extend(asked.map(|asked| Pending {
-            record: Record::Asked(Box::new(asked)),
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend(asked.map(|asked| Record::Asked(Box::new(asked)).into()));
         Ok(())
     }
 
-    /// Drops the new input, which the thread does not keep, and deletes the images of its prompts.
-    async fn drop_pending(&self) {
-        let pending = self.pending.take();
-        let images: Vec<String> = (pending.iter())
+    /// Sets `Pending::answered` of all the new input.
+    fn mark_answered(&self, answered: bool) {
+        for pending in &mut *self.pending.borrow_mut() {
+            pending.answered = answered;
+        }
+    }
+
+    /// Drops the new input that `is_dropped`, which the thread does not keep, and deletes the images
+    /// of its prompts.
+    async fn drop_pending(&self, is_dropped: impl Fn(&Pending) -> bool) {
+        let images: Vec<String> = (self.pending.borrow_mut())
+            .extract_if(.., |pending| is_dropped(pending))
             .flat_map(|pending| images::names(&pending.record))
             .collect();
         if images.is_empty() {
             return;
         }
-        let remove = move |log: &mut Log| log.writer().map(|writer| writer.remove_blobs(&images));
+        let remove =
+            move |log: &mut Log| log.writer().map(|writer| writer.images().remove(&images));
         let _ = self.thread.with_log(remove).await;
     }
 
@@ -1826,6 +1904,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut index = 0;
         while index < pending.len() {
             let entry = &mut pending[index];
+            let answered = entry.answered;
             index += 1;
             hold(&mut latest, &entry.record);
             let Record::User(body) = &mut entry.record else {
@@ -1859,9 +1938,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 _ => pending.insert(
                     index,
                     Pending {
-                        record: Record::Held(Held { blocks: restored }),
-                        prompt: None,
-                        dropped: Vec::new(),
+                        answered,
+                        ..Record::Held(Held { blocks: restored }).into()
                     },
                 ),
             }
@@ -1963,10 +2041,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             && prompts.count() > usize::from(turn.queue.is_empty())
     }
 
-    /// Completes once output began and the turn owes an answer. Nothing wakes it when output begins,
-    /// so the same task has to poll it after the request each time.
-    async fn answer_due(&self, output_began: &Cell<bool>) {
-        poll_fn(|_| match output_began.get() {
+    /// Completes once the model began and the turn owes an answer. Nothing wakes it when that
+    /// happens, so the same task has to poll it after the request each time.
+    async fn answer_due(&self, model_began: &Cell<bool>) {
+        poll_fn(|_| match model_began.get() {
             true => Poll::Ready(()),
             false => Poll::Pending,
         })
@@ -1980,17 +2058,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
-    /// `answered` when output began, if the request did not finish.
+    /// Sends one request and streams its answer. Marks the new input answered when the model began an
+    /// item, also one it shows nothing of, if the request did not finish. `resent` counts how often
+    /// in a row the answer was asked for again.
     async fn request(
         &self,
         front: &[u8],
         sign_in: Option<Stored>,
-    ) -> Result<Option<Finished>, Failure> {
+        resent: &Cell<u32>,
+    ) -> Result<Reply, Failure> {
         if !self.warmed().await {
-            return Ok(None);
+            return Ok(Reply::Interrupted);
         }
-        let output_began = Cell::new(false);
+        let model_began = Cell::new(false);
+        let was_shown = Cell::new(false);
+        let text_bytes = Cell::new(0);
         let result = {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
@@ -2000,7 +2082,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
             let read = self.thread.client.in_time(items.read_images(&blobs));
             let Some(read) = self.uninterrupted(read).await else {
-                return Ok(None);
+                return Ok(Reply::Interrupted);
             };
             read??;
             items.add_new(&self.pending.borrow(), &blobs)?;
@@ -2008,21 +2090,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &items.list,
             };
-            let send = self.thread.client.send_signed(sign_in, &request, |event| {
-                output_began.set(true);
+            let client = &self.thread.client;
+            let send = client.send_signed(sign_in, resent, &request, |event| {
+                model_began.set(true);
+                was_shown.set(was_shown.get() || event.is_output());
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
+                        text_bytes.update(|bytes| bytes + text.len());
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
-                    StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
+                    StreamEvent::Item => {}
                 }
             });
             let writing = Cell::new(false);
             let mut write = pin!(async {
-                self.answer_due(&output_began).await;
+                self.answer_due(&model_began).await;
                 writing.set(true);
-                let written = on_heap(self.commit(Vec::new(), false)).await;
+                let written = on_heap(self.commit(Vec::new(), false, None)).await;
                 writing.set(false);
                 written
             });
@@ -2045,21 +2130,51 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             result
         };
-        // A request that failed or was interrupted before any output leaves its input
+        // A request that failed or was interrupted before the model began leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
-        if result.as_ref().is_none_or(Result::is_err) && output_began.get() {
-            self.answered.set(true);
+        if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
+            self.mark_answered(true);
         }
-        match result {
-            None => Ok(None),
-            Some(result) => result.map(Some).map_err(|error| self.name_way_out(error)),
+        let error = match result {
+            None => return Ok(Reply::Interrupted),
+            Some(Ok(finished)) => return Ok(Reply::Finished(finished)),
+            Some(Err(error)) => error,
+        };
+        // The client itself asks again for an answer that nobody was shown a part of.
+        if was_shown.get()
+            && let Some(wait) = self.thread.client.resend_after(&error, resent)
+        {
+            if text_bytes.get() > 0 {
+                let bytes = text_bytes.get();
+                self.emit(Event::AnswerLost { bytes });
+            }
+            // On `anthropic` a refusal of the next answer still drops it.
+            if self.thread.shared.config.api != Api::Anthropic {
+                self.commit(Vec::new(), false, None).await?;
+            }
+            return Ok(match self.uninterrupted(sleep(wait)).await {
+                Some(()) => Reply::BrokeOff,
+                None => Reply::Interrupted,
+            });
+        }
+        let is_refused = error.class == ErrorClass::ContextOverflow && !model_began.get();
+        let failure = self.name_way_out(error);
+        match is_refused {
+            true => Ok(Reply::TooLarge(failure)),
+            false => Err(failure),
         }
     }
 
     /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
-    /// the kept prompts join the thread's latest ones.
-    async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
+    /// the kept prompts join the thread's latest ones. `last` is `append_last`'s `used`, for an answer
+    /// that ends the turn.
+    async fn commit(
+        &self,
+        answer: Vec<Record>,
+        sync: bool,
+        last: Option<u64>,
+    ) -> Result<(), Failure> {
         let pending = mem::take(&mut *self.pending.borrow_mut());
         let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
         let held: Vec<(String, String)> = pending
@@ -2076,7 +2191,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
-        self.append(records, sync).await?;
+        match last {
+            Some(used) => self.append_last(records, used).await?,
+            None => self.append(records, sync).await?,
+        }
         self.thread.state.borrow_mut().latest.extend(held);
         for command in told {
             self.thread.context.commands.told(&command);
@@ -2088,8 +2206,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Writes a finished answer after its input, and returns its function calls. Syncs when a
-    /// call is not read-only, so its line is on disk before it runs.
-    async fn log_answer(&self, items: Vec<Box<RawValue>>) -> Result<Vec<Call>, Failure> {
+    /// call is not read-only, so its line is on disk before it runs. `used` is set for an answer that
+    /// may end the turn: what the thread uses with it. It does when it has no calls and no steering
+    /// message waits, and the log then gets the turn's end with it.
+    async fn log_answer(
+        &self,
+        items: Vec<Box<RawValue>>,
+        used: Option<u64>,
+    ) -> Result<Vec<Call>, Failure> {
         enum Kind {
             Call(Call),
             Reasoning,
@@ -2116,7 +2240,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
-                    self.answered.set(true);
+                    self.mark_answered(true);
                     return Err(error.into());
                 }
             };
@@ -2142,7 +2266,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Some(found) => !found.read_only,
             None => !call.tool().is_some_and(|tool| tool.read_only),
         });
-        self.commit(records, sync).await?;
+        let last = used.filter(|_| calls.is_empty() && self.close_if_no_steering());
+        self.commit(records, sync, last).await?;
         Ok(calls)
     }
 
@@ -2214,11 +2339,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let (round, failed) = (&round, &failed);
                 let run = async move {
                     let place = Place { round, index };
-                    let (output, logged) = self.run_call(call, callee, place).await;
+                    let (end, logged) = self.run_call(call, callee, place).await;
                     let logged = match logged {
                         Some(logged) => logged,
                         None => {
-                            round.outputs.borrow_mut()[index] = Some(output);
+                            round.outputs.borrow_mut()[index] = Some(end);
                             // The scheduler ran this call alone, after every earlier one ended.
                             match lane {
                                 Lane::Alone => self.append_results(round).await,
@@ -2245,11 +2370,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// model's order, up to the first call still running.
     async fn append_results(&self, round: &Round) -> Result<(), Failure> {
         let start = round.appended.get();
-        let ended: Vec<(ResultOf, ToolOutput)> = round.outputs.borrow_mut()[start..]
+        let ended: Vec<(ResultOf, CallEnd)> = round.outputs.borrow_mut()[start..]
             .iter_mut()
             .map_while(Option::take)
             .zip(&round.calls[start..])
-            .map(|(output, call)| (call.clone(), output))
+            .map(|(end, call)| (call.clone(), end))
             .collect();
         if ended.is_empty() {
             return Ok(());
@@ -2261,11 +2386,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let sign_in = self
             .thread
             .with_log(move |log| {
-                let writer = log.writer()?;
                 let mut records = Vec::with_capacity(ended.len());
                 let mut told = Vec::new();
-                for (call, output) in ended {
-                    records.push(output_record(&call, &output, writer)?);
+                for (call, CallEnd { output, images }) in ended {
+                    records.push(output_record(&call, &output, &images));
                     match output.background {
                         Some(Background::Started { task_id }) => {
                             records.extend(commands.started(&task_id).map(Record::BackgroundStart));
@@ -2282,7 +2406,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 for command in told {
                     commands.told(&command);
                 }
-                Ok(sign_in.and_then(|read| read()))
+                Ok::<_, io::Error>(sign_in.and_then(|read| read()))
             })
             .await
             .map_err(log_failure)?;
@@ -2292,17 +2416,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Runs a call and reports its end. The second value is there when the log holds its result, or
-    /// failed to take it.
+    /// the disk failed to take it.
     async fn run_call(
         &self,
         call: Call,
         callee: &Callee,
         place: Place<'_>,
-    ) -> (ToolOutput, Option<Result<(), Failure>>) {
+    ) -> (CallEnd, Option<Result<(), Failure>>) {
         let call_id = &place.round.calls[place.index].call_id;
         (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
         let mut logged = None;
-        let output = match callee {
+        let mut output = match callee {
             Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(&call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
@@ -2328,18 +2452,53 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         if let Some(Background::Started { task_id }) = &output.background {
             self.emit(Event::BackgroundStarted { call_id, task_id });
-            return (output, None);
+            let images = Vec::new();
+            return (CallEnd { output, images }, None);
         }
         if let Some(Background::Told { .. }) = &output.background {
             // The command's final update comes before the result that tells of its end. A log
             // that takes no more lines fails the turn at that result.
             let _ = self.show_exits().await;
         }
-        self.emit(Event::ToolDone {
-            call_id,
-            output: &output,
+        // The first poll starts the disk's work, which goes on while the client's line is made.
+        let (stored, ()) = tokio::join!(biased; self.store_images(&output), async {
+            self.emit(Event::ToolDone {
+                call_id,
+                output: &output,
+            });
         });
-        (output, logged)
+        for content in &mut output.content {
+            if let Content::Image { data, .. } = content {
+                *data = Arc::default();
+            }
+        }
+        let images = stored.unwrap_or_else(|failure| {
+            logged = Some(Err(failure));
+            Vec::new()
+        });
+        (CallEnd { output, images }, logged)
+    }
+
+    /// Writes the images of `output` to the session's image folder and returns the names of their
+    /// files. Nothing else writes to the log meanwhile.
+    async fn store_images(&self, output: &ToolOutput) -> Result<Vec<String>, Failure> {
+        let images = output.content.iter().filter_map(|content| match content {
+            Content::Image { mime_type, data } => Some((data.clone(), *mime_type)),
+            Content::Text(_) => None,
+        });
+        let images: Vec<_> = images.collect();
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let log = self.thread.log.clone();
+        let order = self.thread.log_order.clone().lock_owned().await;
+        let store = move || {
+            let _order = order;
+            let store = lock(&log).writer()?.images().clone();
+            let images = images.iter();
+            store.store(images.map(|(data, mime)| (data.as_slice(), extension(mime))))
+        };
+        blocking(move || Ok(store())).await?.map_err(log_failure)
     }
 
     /// Runs a call of one of cielR's own tools. The second value is `run_call`'s.
@@ -2363,7 +2522,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 ControlFlow::Continue(call) => call,
             };
             let is_write = matches!(input, Input::Write(_));
-            let run = tools::run(input, &call_id, &self.thread.context, &self.cancel);
+            let context = &self.thread.context;
+            let run = tools::run(input, granted.may_change(), &call_id, context, &self.cancel);
             let output = self.run_changing(is_write, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
@@ -2399,11 +2559,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
-    /// Remembers what the user answered about a rejected call, in the log too.
-    async fn answered(&self, rejection: Rejection) {
-        self.thread.state.borrow_mut().rejections.apply(&rejection);
-        // A log that takes no more lines fails the turn at the call's result.
-        let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    /// Acts on what the user answered about a call. An answer that rejects it, or allows one they
+    /// rejected before (`rejected`), is remembered, in the log too. `cited` are the files the request
+    /// named, which the user accepts with the call.
+    async fn answered(
+        &self,
+        answer: Rejection,
+        rejected: bool,
+        cited: Vec<approvals::files::Content>,
+    ) {
+        let allowed = answer.ended || answer.allowed_once;
+        if rejected || !allowed {
+            self.thread.state.borrow_mut().rejections.apply(&answer);
+            // A log that takes no more lines fails the turn at the call's result.
+            let _ = self.append(vec![Record::Rejection(answer)], false).await;
+        }
+        if allowed {
+            self.accept(cited).await;
+            // So a message the user sent before the answer joins the next request. After a cancel it
+            // would wait for a prompt that waits for this turn's end.
+            self.uninterrupted(self.sink.delivered()).await;
+        }
     }
 
     /// Asks about the project's server a call needs, and then whether the call may run
@@ -2493,19 +2669,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             matches!(permission, Permission::AllowOnce),
         );
         let allowed = ended || allowed_once;
-        if matches!(permission, Permission::Reject(_)) || (allowed && asked.rejected) {
-            let rejection = Rejection {
+        if allowed || matches!(permission, Permission::Reject(_)) {
+            let answer = Rejection {
                 subject,
                 ended,
                 allowed_once,
             };
-            self.answered(rejection).await;
-        }
-        if allowed {
-            self.accept(cited.take()).await;
-            // So a message the user sent before the answer joins the next request. After a cancel it
-            // would wait for a prompt that waits for this turn's end.
-            self.uninterrupted(self.sink.delivered()).await;
+            on_heap(self.answered(answer, asked.rejected, cited.take())).await;
         }
         let covered = matches!(permission, Permission::Covered);
         // In mode `full` a call runs wherever its path leads.
@@ -2527,6 +2697,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             | Permission::AllowOnce
             | Permission::AllowAlways => Ok(Granted {
                 target,
+                anywhere,
                 approved: allowed || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
@@ -2546,6 +2717,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
         }
     }
+}
+
+fn turn_end(turn_id: String, used: u64, used_seq: u64) -> Record {
+    Record::TurnEnd(TurnEnd {
+        turn_id,
+        used: Some(used),
+        used_seq: Some(used_seq),
+        claude: None,
+    })
 }
 
 /// The sequence number of the history's last record, or 0.

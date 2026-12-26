@@ -8,16 +8,19 @@
 //! whose `commondir` starts with an empty line.
 
 use std::cell::{LazyCell, OnceCell};
-use std::ffi::OsString;
-use std::fs::{self, File, FileType, ReadDir};
-use std::io::{self, BufRead, BufReader};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::Override;
 
 use super::Private;
+use super::ignore_file::{IgnoreFile, user_excludes};
+use super::open::{self, Kind, Purpose};
+use crate::limits::{WALK_OPEN_FOLDERS, WALK_PATH_MAX};
+use crate::project::read_file;
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -43,9 +46,9 @@ pub struct Walk {
     /// Folders without any are left out.
     rules: Vec<Rules>,
     /// The user's own git excludes, read when a path in a repository needs them.
-    user_excludes: OnceCell<Gitignore>,
+    user_excludes: OnceCell<IgnoreFile>,
     /// The folder the last entry named, which comes next.
-    enter: Option<PathBuf>,
+    enter: Option<(OsString, PathBuf)>,
     /// The folder being read and the ones around it.
     open: Vec<Folder>,
 }
@@ -54,13 +57,15 @@ pub struct Walk {
 pub struct Entry {
     pub path: PathBuf,
     pub name: OsString,
-    pub kind: FileType,
+    pub kind: Kind,
 }
 
 struct Folder {
+    /// `None` once `WALK_OPEN_FOLDERS` others are open further in (`Walk::innermost`).
+    opened: Option<open::Folder>,
     path: PathBuf,
     /// The entries still to visit, the next one last.
-    entries: Vec<(OsString, FileType)>,
+    entries: Vec<(OsString, Kind)>,
 }
 
 /// What the ignore files of 1 folder say.
@@ -71,48 +76,79 @@ struct Rules {
     is_repository: bool,
     /// Whether it is one or lies in one.
     in_repository: bool,
-    ignore: Gitignore,
-    git_ignore: Gitignore,
-    git_exclude: Gitignore,
+    ignore: IgnoreFile,
+    git_ignore: IgnoreFile,
+    git_exclude: IgnoreFile,
 }
 
 impl Walk {
-    /// All of `root` but `.git` folders. `globs` decide before the ignore rules.
-    pub fn all(root: &Path, private: Private, globs: Override) -> Walk {
+    /// All of `root` but `.git` folders. `real_root` is where it leads (`private::real`), and
+    /// `globs` decide before the ignore rules.
+    pub fn all(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
+        let mut walk = Walk::new(root, real_root, private, globs);
+        let _ = walk.open_root();
+        walk
+    }
+
+    /// Only the entries of `root` itself. Fails when it cannot be read.
+    pub fn folder(root: &Path, real_root: &Path, private: Private) -> io::Result<Walk> {
+        let mut walk = Walk {
+            skip_git: false,
+            max_depth: 1,
+            ..Walk::new(root, real_root, private, Override::empty())
+        };
+        walk.open_root()?;
+        Ok(walk)
+    }
+
+    fn new(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
         Walk {
             private,
             globs,
             skip_git: true,
             max_depth: usize::MAX,
             root: root.to_owned(),
-            real_root: PathBuf::new(),
+            real_root: real_root.to_owned(),
             rules: Vec::new(),
             user_excludes: OnceCell::new(),
-            enter: Some(root.to_owned()),
+            enter: None,
             open: Vec::new(),
         }
     }
 
-    /// Only the entries of `root` itself. Fails when it cannot be read.
-    pub fn folder(root: &Path, private: Private) -> io::Result<Walk> {
-        let listing = fs::read_dir(root)?;
-        let mut walk = Walk {
-            skip_git: false,
-            max_depth: 1,
-            enter: None,
-            ..Walk::all(root, private, Override::empty())
-        };
-        walk.open(root.to_owned(), listing);
-        Ok(walk)
+    fn open_root(&mut self) -> io::Result<()> {
+        let folder = open::Folder::at(&self.real_root, Purpose::List)?;
+        self.open(folder, self.root.clone())
     }
 
-    fn open(&mut self, path: PathBuf, listing: ReadDir) {
-        let mut entries: Vec<(OsString, FileType)> = listing
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                Some((entry.file_name(), entry.file_type().ok()?))
-            })
-            .collect();
+    /// Opens the file `entry`, the last one that the walk gave.
+    pub fn open_file(&mut self, entry: &Entry) -> io::Result<File> {
+        self.innermost()?.read(&entry.name)
+    }
+
+    /// The folder being read. A deep walk closed it, and opens it again with those around it. It goes
+    /// from name to name, since the whole path can be longer than the system takes.
+    fn innermost(&mut self) -> io::Result<&open::Folder> {
+        let last = self.open.len().checked_sub(1);
+        let last = last.ok_or(io::ErrorKind::NotFound)?;
+        if self.open[last].opened.is_none() {
+            let mut folder = open::Folder::at(&self.real_root, Purpose::List)?;
+            for at in 1..=last {
+                let name = self.open[at].path.file_name();
+                let inner = folder.folder(name.ok_or(io::ErrorKind::NotFound)?)?;
+                let around = std::mem::replace(&mut folder, inner);
+                if at + WALK_OPEN_FOLDERS > last + 1 {
+                    self.open[at - 1].opened = Some(around);
+                }
+            }
+            self.open[last].opened = Some(folder);
+        }
+        let opened = self.open[last].opened.as_ref();
+        opened.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn open(&mut self, opened: open::Folder, path: PathBuf) -> io::Result<()> {
+        let mut entries = opened.entries()?;
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         // In any case, since Windows finds a file in any.
         let has = |name: &str| (entries.iter()).any(|(entry, _)| entry.eq_ignore_ascii_case(name));
@@ -123,14 +159,20 @@ impl Walk {
         let in_repository = is_repository || self.in_repository();
         let depth = self.open.len() + 1;
         self.add_rules(Rules::read(&path, depth, is_repository, in_repository, has));
-        self.open.push(Folder { path, entries });
+        if let Some(outer) = self.open.len().checked_sub(WALK_OPEN_FOLDERS - 1) {
+            self.open[outer].opened = None;
+        }
+        self.open.push(Folder {
+            opened: Some(opened),
+            path,
+            entries,
+        });
+        Ok(())
     }
 
     /// Reads the rules of the folders above `root`, which `is_repository` or not.
     fn read_rules_above(&mut self, is_repository: bool) {
-        let Ok(real_root) = self.root.canonicalize() else {
-            return;
-        };
+        let real_root = self.real_root.clone();
         let any = |_: &str| true;
         let above: Vec<&Path> = real_root.ancestors().skip(1).collect();
         // The nearest one is the one whose rules of git apply.
@@ -145,7 +187,6 @@ impl Walk {
             let is_repository = repository == Some(at);
             self.add_rules(Rules::read(folder, 0, is_repository, in_repository, any));
         }
-        self.real_root = real_root;
     }
 
     fn add_rules(&mut self, rules: Rules) {
@@ -159,47 +200,49 @@ impl Walk {
         self.rules.last().is_some_and(|rules| rules.in_repository)
     }
 
-    fn skips(&self, path: &Path, name: &OsString, kind: FileType) -> bool {
-        self.is_ignored(path, kind.is_dir())
+    fn skips(&self, path: &Path, name: &OsString, kind: Kind) -> bool {
+        self.is_ignored(path, name, kind.is_dir())
             || self.skip_git && name == GIT
-            || self.private.hides(path)
+            || self.private.hides(name, || self.real_path(path))
+    }
+
+    /// Where `path`, an entry of the walk, is. No link stands between the walked folder and it.
+    fn real_path(&self, path: &Path) -> PathBuf {
+        let inside = path.strip_prefix(&self.root).unwrap_or(path);
+        self.real_root.join(inside)
     }
 
     /// Whether the globs or the ignore files leave out `path`. Any `.ignore` counts before any
     /// `.gitignore`, then git's excludes of the repository and of the user, and among files of 1
     /// kind the innermost.
-    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+    fn is_ignored(&self, path: &Path, name: &OsStr, is_dir: bool) -> bool {
         let chosen = self.globs.matched(path, is_dir);
         if !chosen.is_none() {
             return chosen.is_ignore();
         }
-        let real_path = LazyCell::new(|| {
-            let inside = path.strip_prefix(&self.root).unwrap_or(path);
-            self.real_root.join(inside)
-        });
-        let matched = |rules: &Rules, file: &Gitignore| match (file.is_empty(), rules.depth) {
-            (true, _) => Match::None,
-            (false, 0) => file.matched(&*real_path, is_dir).map(|_| ()),
-            (false, _) => file.matched(path, is_dir).map(|_| ()),
-        };
+        let real_path = LazyCell::new(|| self.real_path(path));
         let (mut ignore, mut git_ignore, mut exclude) = (Match::None, Match::None, Match::None);
         let mut left_repository = false;
         for rules in self.rules.iter().rev() {
+            let path = || match rules.depth {
+                0 => real_path.as_path(),
+                _ => path,
+            };
             if ignore.is_none() {
-                ignore = matched(rules, &rules.ignore);
+                ignore = rules.ignore.matched(name, is_dir, path);
             }
             if git_ignore.is_none() && !left_repository {
-                git_ignore = matched(rules, &rules.git_ignore);
+                git_ignore = rules.git_ignore.matched(name, is_dir, path);
             }
             if exclude.is_none() && !left_repository {
-                exclude = matched(rules, &rules.git_exclude);
+                exclude = rules.git_exclude.matched(name, is_dir, path);
             }
             left_repository |= rules.is_repository;
         }
         let mut found = ignore.or(git_ignore).or(exclude);
         if found.is_none() && self.in_repository() {
-            let excludes = self.user_excludes.get_or_init(|| Gitignore::global().0);
-            found = excludes.matched(path, is_dir).map(|_| ());
+            let excludes = self.user_excludes.get_or_init(user_excludes);
+            found = excludes.matched(name, is_dir, || path);
         }
         found.is_ignore()
     }
@@ -209,10 +252,10 @@ impl Iterator for Walk {
     type Item = Entry;
 
     fn next(&mut self) -> Option<Entry> {
-        if let Some(folder) = self.enter.take()
-            && let Ok(listing) = fs::read_dir(&folder)
+        if let Some((name, path)) = self.enter.take()
+            && let Ok(folder) = self.innermost().and_then(|around| around.folder(&name))
         {
-            self.open(folder, listing);
+            let _ = self.open(folder, path);
         }
         while let Some(folder) = self.open.last_mut() {
             let Some((name, kind)) = folder.entries.pop() else {
@@ -225,8 +268,8 @@ impl Iterator for Walk {
             if self.skips(&path, &name, kind) {
                 continue;
             }
-            if kind.is_dir() && self.open.len() < self.max_depth {
-                self.enter = Some(path.clone());
+            if kind.is_dir() && self.open.len() < self.max_depth && !is_too_long(&path) {
+                self.enter = Some((name.clone(), path.clone()));
             }
             return Some(Entry { path, name, kind });
         }
@@ -245,8 +288,8 @@ impl Rules {
         has: impl Fn(&str) -> bool,
     ) -> Rules {
         let file = |applies: bool, name: &str| match applies && has(name) {
-            true => ignore_file(folder, &folder.join(name)),
-            false => Gitignore::empty(),
+            true => IgnoreFile::read(folder, &folder.join(name)),
+            false => IgnoreFile::default(),
         };
         let git = match is_repository && has(GIT) {
             true => shared_git_folder(&folder.join(GIT)),
@@ -258,24 +301,23 @@ impl Rules {
             in_repository,
             ignore: file(true, IGNORE),
             git_ignore: file(in_repository, GIT_IGNORE),
-            git_exclude: git.map_or_else(Gitignore::empty, |git| {
-                ignore_file(folder, &git.join("info/exclude"))
+            git_exclude: git.map_or_else(IgnoreFile::default, |git| {
+                IgnoreFile::read(folder, &git.join("info/exclude"))
             }),
         }
     }
+}
+
+fn is_too_long(path: &Path) -> bool {
+    let units = || path.to_string_lossy().encode_utf16().count();
+    // A path has no more units than bytes.
+    path.as_os_str().len() > WALK_PATH_MAX && !(cfg!(windows) && units() <= WALK_PATH_MAX)
 }
 
 fn is_repository(folder: &Path, has: impl Fn(&str) -> bool) -> bool {
     [GIT, JJ]
         .into_iter()
         .any(|name| has(name) && folder.join(name).exists())
-}
-
-/// The rules in `file` for what `folder` holds. A file or line that cannot be read adds none.
-fn ignore_file(folder: &Path, file: &Path) -> Gitignore {
-    let mut rules = GitignoreBuilder::new(folder);
-    rules.add(file);
-    rules.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
 /// The folder that all worktrees of the repository with `git`, its `.git`, share. In a worktree
@@ -285,8 +327,8 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         return Some(git.to_owned());
     }
     let first_line = |file: &Path| {
-        let mut lines = BufReader::new(File::open(file).ok()?).lines();
-        lines.next()?.ok().filter(|line| !line.is_empty())
+        let line = read_file(file)?.lines().next()?.ok()?;
+        (!line.is_empty()).then_some(line)
     };
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
     let shared = first_line(&own.join("commondir"))?;
@@ -298,25 +340,93 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use ignore::overrides::OverrideBuilder;
 
     use super::*;
-    use crate::tools::test_support::{Scratch, write_file};
+    use crate::tools::real;
+    use crate::tools::test_support::{Numbers, Scratch, link_folder, write_file};
 
-    /// Numbers that are the same in every run.
-    struct Numbers(u64);
-
-    impl Numbers {
-        fn below(&mut self, end: usize) -> usize {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            (self.0 >> 33) as usize % end
+    #[test]
+    fn a_deep_walk_misses_nothing_and_keeps_few_folders_open() {
+        let scratch = Scratch::new();
+        let depth = 3 * WALK_OPEN_FOLDERS;
+        let mut folder = scratch.path("deep");
+        for level in 0..depth {
+            fs::create_dir_all(folder.join("z")).unwrap();
+            for name in ["a.txt", "m.txt", "z/b.txt"] {
+                write_file(&folder.join(name), level.to_string());
+            }
+            folder.push("d");
         }
+        let root = scratch.path("deep");
+        let real_root = real(&root).unwrap();
+        let private = Private::only(scratch.path("private"));
+        let mut walk = Walk::all(&root, &real_root, private, Override::empty());
+        let mut texts = Vec::new();
+        while let Some(entry) = walk.next() {
+            if entry.kind.is_file() {
+                let text = io::read_to_string(walk.open_file(&entry).unwrap()).unwrap();
+                texts.push((text.parse::<usize>().unwrap(), entry.name));
+            }
+            let open = walk.open.iter().filter(|folder| folder.opened.is_some());
+            assert!(open.count() <= WALK_OPEN_FOLDERS);
+        }
+        texts.sort();
+        let names = ["a.txt", "b.txt", "m.txt"];
+        let all = (0..depth).flat_map(|level| names.map(|name| (level, name.into())));
+        assert!(texts.into_iter().eq(all));
+    }
 
-        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-            from[self.below(from.len())]
+    /// Each folder is made in the one around it, since no call takes the whole path.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_ends_at_the_longest_path() {
+        let scratch = Scratch::new();
+        let root = real(&scratch.0).unwrap();
+        let mut folder = open::Folder::at(&root, Purpose::Reach).unwrap();
+        let name = "a".repeat(200);
+        for _ in 0..30 {
+            folder = folder.make_folder(name.as_ref()).unwrap();
+        }
+        let private = Private::only(root.join("private"));
+        let walk = Walk::all(&root, &root, private, Override::empty());
+        let lengths: Vec<usize> = walk.map(|entry| entry.path.as_os_str().len()).collect();
+        let (last, entered) = lengths.split_last().unwrap();
+        assert!(*last > WALK_PATH_MAX, "{lengths:?}");
+        assert!(entered.iter().all(|length| *length <= WALK_PATH_MAX));
+    }
+
+    /// The walk goes on in the folder it opened, so what is private there counts, and not what is
+    /// private where the link leads by then.
+    #[test]
+    fn a_walk_through_a_link_that_moved_gives_nothing_private() {
+        let scratch = Scratch::new();
+        let [home, empty] = ["home", "empty"].map(|name| scratch.path(name));
+        for folder in [&home.join("private"), &home.join("z"), &empty] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        for name in ["a.txt", "private/b.txt", "private.json", "z/c.txt"] {
+            write_file(&home.join(name), "text");
+        }
+        for private in ["private", "private.json"] {
+            let link = scratch.path(&format!("{private}-link"));
+            link_folder(&home, &link);
+            let real_root = real(&link).unwrap();
+            let private_path = Private::only(home.join(private));
+            let mut walk = Walk::all(&link, &real_root, private_path, Override::empty());
+            assert_eq!(walk.next().unwrap().path, link.join("a.txt"));
+
+            fs::rename(&link, scratch.path(&format!("{private}-aside"))).unwrap();
+            link_folder(&empty, &link);
+            let paths: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
+            let left: &[&str] = match private {
+                "private" => &["private.json", "z", "z/c.txt"],
+                _ => &["private", "private/b.txt", "z", "z/c.txt"],
+            };
+            let left: Vec<PathBuf> = left.iter().map(|name| link.join(name)).collect();
+            assert_eq!(paths, left, "{private}");
         }
     }
 
@@ -340,7 +450,32 @@ mod tests {
             }
         }
         let rules = [
-            "*.log", "a", "/a", "target/", "!b.rs", "*", "!*.rs", "a/b.rs", "**/B", ".d", "e*", "[",
+            "*.log",
+            "a",
+            "/a",
+            "target/",
+            "!b.rs",
+            "*",
+            "!*.rs",
+            "a/b.rs",
+            "**/B",
+            ".d",
+            "e*",
+            "[",
+            "!a",
+            "/b.rs",
+            "!target/",
+            "[ab]*",
+            "*.l[!a]g",
+            "a/**",
+            "**/a/*.rs",
+            "e\\ e",
+            "e e ",
+            "{a,.d}",
+            "A.rs",
+            "/*/a",
+            "t*t",
+            "?",
         ];
         for file in [IGNORE, GIT_IGNORE] {
             if numbers.below(4) == 0 {
@@ -400,7 +535,12 @@ mod tests {
                         .filter_map(|entry| Some(entry.ok()?.into_path()))
                         .filter(|path| *path != root)
                         .collect();
-                    let walk = Walk::all(&root, Private::of_prompt(&[]), chosen);
+                    // A tool refuses such a link before the walk.
+                    let Some(real_root) = real(&root) else {
+                        assert!(expected.is_empty());
+                        continue;
+                    };
+                    let walk = Walk::all(&root, &real_root, Private::of_prompt(&[]), chosen);
                     let walked: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
                     assert_eq!(walked, expected, "{} {globs:?}", root.display());
                     seen += walked.len();
@@ -408,5 +548,40 @@ mod tests {
             }
         }
         assert!(seen > 1000, "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_does_not_wait_for_a_pipe() {
+        use crate::tools::test_support::{in_time, make_pipe};
+
+        let scratch = Scratch::new();
+        let own = scratch.path("own");
+        for folder in ["plain/.git/info", "worktree", "own"] {
+            fs::create_dir_all(scratch.path(folder)).unwrap();
+        }
+        write_file(
+            &scratch.path("worktree/.git"),
+            format!("gitdir: {}", own.display()),
+        );
+        for pipe in [
+            "plain/.ignore",
+            "plain/.gitignore",
+            "plain/.git/info/exclude",
+            "own/commondir",
+        ] {
+            make_pipe(&scratch.path(pipe));
+        }
+        for folder in ["plain", "worktree"] {
+            write_file(&scratch.path(folder).join("a"), "");
+            let root = scratch.path(folder);
+            let names = in_time(move || {
+                let real_root = real(&root).unwrap();
+                let private = Private::of_prompt(&[]);
+                let walk = Walk::all(&root, &real_root, private, Override::empty());
+                walk.map(|entry| entry.name).collect::<Vec<_>>()
+            });
+            assert!(names.contains(&"a".into()), "{folder}");
+        }
     }
 }

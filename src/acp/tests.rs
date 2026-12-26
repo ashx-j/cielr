@@ -35,7 +35,7 @@ use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
-use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
+use crate::tools::test_support::{gone, in_json, in_shell, link_folder, os_pid};
 
 mod background;
 mod background_series;
@@ -307,13 +307,17 @@ fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt(
     for cancelled in [true, false] {
         let scratch = Scratch::new();
         run(LIMIT, async {
-            let rest = match cancelled {
-                true => vec![Part::Hang],
-                false => vec![Part::Delay(Duration::from_secs(1)), Part::Cut],
+            let begun = |rest| begun_reply(Duration::ZERO, rest);
+            let mut replies = match cancelled {
+                true => vec![begun(vec![Part::Hang])],
+                false => vec![
+                    begun(vec![Part::Delay(Duration::from_secs(1)), Part::Cut]),
+                    // The answer is asked for again, now with the second prompt.
+                    Reply::status(400, &[], "{}"),
+                ],
             };
-            let server =
-                FakeServer::start(vec![begun_reply(Duration::ZERO, rest), text_reply("Done.")])
-                    .await;
+            replies.push(text_reply("Done."));
+            let server = FakeServer::start(replies).await;
             let mut acp = Acp::start(&scratch, &server).await;
             let session = acp.new_session(&scratch).await;
             acp.send(&[prompt_request(2, &session, "First.")]).await;
@@ -346,11 +350,43 @@ fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt(
             }
             acp.prompt(4, &session, "Third.").await;
             acp.end().await;
-            let next = &model_bodies(&server)[1];
+            let next = model_bodies(&server).pop().unwrap();
             assert_eq!(next.matches("First.").count(), 1, "{next}");
             assert!(!next.contains("Second."), "{next}");
         });
     }
+}
+
+#[test]
+fn a_paragraph_break_parts_a_broken_text_from_the_next_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            begun_reply(Duration::ZERO, [Part::Cut]),
+            text_reply("Done."),
+            text_reply("Yes."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        let mut shown = String::new();
+        for (id, prompt) in [(2, "First."), (3, "Second.")] {
+            acp.send(&[prompt_request(id, &session, prompt)]).await;
+            let lines = acp.lines_until(|line| line["id"] == id).await;
+            for line in lines.iter().filter(|line| is_text(line)) {
+                shown += line["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap();
+            }
+        }
+        acp.end().await;
+        assert_eq!(shown, "One\n\nDone.Yes.");
+        let next = &model_bodies(&server)[2];
+        assert!(
+            next.contains(r#""Done.""#) && !next.contains("One"),
+            "{next}"
+        );
+    });
 }
 
 /// Kills cielR, and returns the request of `prompt` in the thread it resumes.
@@ -745,7 +781,7 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
                 .unwrap();
             assert!(status.success(), "{status}");
             assert!(closed.elapsed() < Duration::from_secs(1));
-            assert!(dead(pid), "the command is gone");
+            gone(pid).await;
         });
     }
 }
@@ -759,18 +795,29 @@ fn a_stdout_that_closes_ends_the_process_and_its_command_while_stdin_stays_open(
             let (mut child, stdin, stdout) = (acp.child, acp.stdin, acp.stdout);
             let mut stdin = stdin.unwrap();
             drop(stdout);
-            // Its answer is the first line that cielR cannot write.
-            stdin
-                .write_all(b"{\"id\": 5, \"method\": \"none\"}\n")
-                .await
-                .unwrap();
-            stdin.flush().await.unwrap();
-            let status = tokio::time::timeout(LINE_WAIT, child.wait())
-                .await
-                .expect("the process ends")
-                .unwrap();
+            // cielR ends at the first answer that it cannot write. A process that another test is
+            // starting has our end of stdout too until it runs, so one answer may still get through.
+            let ask = async {
+                while stdin
+                    .write_all(b"{\"id\": 5, \"method\": \"none\"}\n")
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                std::future::pending().await
+            };
+            let status = tokio::time::timeout(LINE_WAIT, async {
+                tokio::select! {
+                    status = child.wait() => status,
+                    () = ask => unreachable!("it waits forever"),
+                }
+            })
+            .await
+            .expect("the process ends")
+            .unwrap();
             assert!(status.success(), "{status}");
-            assert!(dead(pid), "the command is gone");
+            gone(pid).await;
         });
     }
 }
@@ -920,6 +967,8 @@ async fn read_pid(file: &Path) -> u32 {
 #[cfg(windows)]
 #[test]
 fn no_command_outlives_a_cancel_a_close_or_a_killed_cielr() {
+    use crate::tools::test_support::dead;
+
     for end in ["cancel", "close", "kill", "taskkill"] {
         let scratch = Scratch::new();
         run(LIMIT, async {
@@ -2733,6 +2782,66 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
 }
 
 #[test]
+fn a_thread_starts_on_the_models_another_version_cached_with_the_same_fields() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        let mut old = status_cache();
+        old["version"] = json!("0.0.0");
+        let with = |field: &str, value: Value| {
+            let mut cache = old.clone();
+            cache["models"][0][field] = value;
+            cache
+        };
+        let without = |field: &str| {
+            let mut cache = old.clone();
+            cache["models"][0].as_object_mut().unwrap().remove(field);
+            cache
+        };
+        let mut other_format = old.clone();
+        other_format["format"] = json!(2);
+        for (what, cache, starts) in [
+            ("the same fields", old.clone(), true),
+            ("no window known", without("contextWindow"), true),
+            ("another format", other_format, false),
+            ("no default mark", without("default"), false),
+            (
+                "a field of its own",
+                with("maxInput", json!(272_000)),
+                false,
+            ),
+            (
+                "a window as text",
+                with("contextWindow", json!("272k")),
+                false,
+            ),
+        ] {
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            acp.send(&[
+                json!({"jsonrpc": "2.0", "id": 1073741825, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}}),
+            ])
+            .await;
+            let answer = acp.next_where(|line| line["id"] == 1073741825).await;
+            match starts {
+                true => {
+                    let options = answer["result"]["configOptions"].as_array().unwrap();
+                    let model = options.iter().find(|option| option["id"] == "model");
+                    assert_eq!(model.unwrap()["currentValue"], "gpt-6-astra", "{what}");
+                }
+                false => {
+                    let error = answer["error"].to_string();
+                    assert!(error.contains("cielR knows no models"), "{what}: {answer}");
+                }
+            }
+        }
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
     let scratch = Scratch::new();
     let mut cache = status_cache();
@@ -3625,7 +3734,7 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
     let mut sent = 0;
     let server = FakeServer::answering(move |seen| {
         let Some(mut spec) = replies.get(sent).cloned() else {
-            return Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+            return Reply::status(418, &[], r#"{"detail":"the script ran out"}"#);
         };
         spec.name_tasks(&String::from_utf8_lossy(&seen.body));
         sent += 1;
@@ -4218,6 +4327,8 @@ impl Acp {
             ])
             .env(ARGS_ENV, json!(["--route", route]).to_string())
             .env(HOME_ENV, scratch.home())
+            // `Scratch::fifo` holds cielR with a pipe in place of a file of the project.
+            .env("CIELR_TEST_PIPES_WAIT", "1")
             .env("HOME", scratch.dir.join("user"))
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())

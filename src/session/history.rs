@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ impl LogFile {
         }
     }
 
-    fn has_changed(&self) -> io::Error {
+    pub fn has_changed(&self) -> io::Error {
         let what = "something else changed it, resume the thread to read it again";
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
@@ -455,6 +455,11 @@ impl<B: Body> History<B> {
         }
     }
 
+    /// The sequence number of the next record.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     pub fn has_open_calls(&self) -> bool {
         !self.open_calls().is_empty()
     }
@@ -667,9 +672,11 @@ impl<B: Body> History<B> {
         Ok(LogWriter {
             log,
             committed: self.whole_len,
-            blobs: self.paths.blobs(),
-            sessions: self.paths.dir.clone(),
-            next_blob: None,
+            images: Arc::new(ImageStore {
+                dir: self.paths.blobs(),
+                sessions: self.paths.dir.clone(),
+                next: Mutex::default(),
+            }),
             broken: false,
             #[cfg(test)]
             fail_sync: false,
@@ -850,12 +857,9 @@ pub struct LogWriter {
     log: Arc<LogFile>,
     /// Bytes of whole lines written. A failed write is cut back to it.
     committed: u64,
-    blobs: PathBuf,
-    sessions: PathBuf,
-    /// Number of the next image file, found on the first `write_blob`.
-    next_blob: Option<u64>,
+    images: Arc<ImageStore>,
     /// A failed line could not be cut off. A later line would leave it in the middle of the
-    /// log, where it fails every load, so every later `append` fails. As the last line,
+    /// log, where it fails every load, so every later `append_all` fails. As the last line,
     /// loading ignores it.
     broken: bool,
     /// Makes the next `sync` fail, the way a failing disk does.
@@ -868,20 +872,21 @@ pub struct LogWriter {
 }
 
 impl LogWriter {
-    /// Writes a finished item as the next line of `history`'s log, then adds it to `history`,
-    /// which must be the one whose `lock` returned this writer. A `Compaction` drops every
-    /// earlier item from memory.
-    ///
-    /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
-    /// end. A write that fails, such as on a full disk, is cut off the file and leaves
-    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
-    /// something else cut the log or made its lines longer: the new one would follow a gap or half a
-    /// line, and no process could read the log again.
+    /// `append_all` for 1 item.
+    #[cfg(test)]
     pub fn append<B: Body>(&mut self, history: &mut History<B>, record: Record) -> io::Result<()> {
         self.append_all(history, vec![record])
     }
 
-    /// `append` for several items in one write: a write that fails leaves out all of them.
+    /// Writes finished items as the next lines of `history`'s log in 1 write, then adds them to
+    /// `history`, which must be the one whose `lock` returned this writer. A `Compaction` drops
+    /// every earlier item from memory.
+    ///
+    /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
+    /// end. A write that fails, such as on a full disk, is cut off the file and leaves
+    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
+    /// something else cut the log or made its lines longer: the new lines would follow a gap or half
+    /// a line, and no process could read the log again.
     pub fn append_all<B: Body>(
         &mut self,
         history: &mut History<B>,
@@ -905,8 +910,8 @@ impl LogWriter {
         })
     }
 
-    /// Makes every `append` after the next `appends` fail, as after a failed line that could not be
-    /// cut off.
+    /// Makes every `append_all` after the next `appends` fail, as after a failed line that could not
+    /// be cut off.
     #[cfg(test)]
     pub fn break_after(&mut self, appends: usize) {
         self.appends_left = appends;
@@ -982,44 +987,78 @@ impl LogWriter {
         synced
     }
 
-    /// Stores an image in the session's folder, synced with its folder entry, and returns its
-    /// file name, which a log item uses to name it. `extension` is the file type, such as
-    /// `png`.
+    pub fn images(&self) -> &Arc<ImageStore> {
+        &self.images
+    }
+
+    #[cfg(test)]
     pub fn write_blob(&mut self, bytes: &[u8], extension: &str) -> io::Result<String> {
-        let number = match self.next_blob {
-            Some(number) => number,
-            None => {
-                private_dir(&self.blobs)?;
-                // The images folder may be new.
-                sync_dir(&self.sessions)?;
-                last_blob_number(&self.blobs)? + 1
+        let names = self.images.store([(bytes, extension)].into_iter())?;
+        Ok(names.into_iter().next().expect("it stored 1 image"))
+    }
+}
+
+/// The images of a session that a process has locked. Only while it has them may it store more.
+pub struct ImageStore {
+    dir: PathBuf,
+    /// The folder of all sessions.
+    sessions: PathBuf,
+    /// Number of the next image file, found on the first `store`.
+    next: Mutex<Option<u64>>,
+}
+
+impl ImageStore {
+    /// Stores images in the session's folder, synced with their folder entries, and returns the
+    /// names of their files, which a log item uses to name them. Each comes with its file type,
+    /// such as `png`. A write that fails leaves none of them.
+    pub fn store<'i>(
+        &self,
+        images: impl Iterator<Item = (&'i [u8], &'i str)>,
+    ) -> io::Result<Vec<String>> {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut names = Vec::new();
+        let write = || {
+            for (bytes, extension) in images {
+                let number = match *next {
+                    Some(number) => number,
+                    None => {
+                        private_dir(&self.dir)?;
+                        // The images folder may be new.
+                        sync_dir(&self.sessions)?;
+                        last_image_number(&self.dir)? + 1
+                    }
+                };
+                let name = format!("{number}.{extension}");
+                let path = self.dir.join(&name);
+                let mut file = private_file().write(true).create_new(true).open(path)?;
+                // The number is used from here on, so a failed write doesn't block every later image.
+                *next = Some(number + 1);
+                names.push(name);
+                file.write_all(bytes)?;
+                file.sync_data()?;
+                sync_dir(&self.dir)?;
             }
+            Ok(())
         };
-        let name = format!("{number}.{extension}");
-        let path = self.blobs.join(&name);
-        let mut file = private_file().write(true).create_new(true).open(&path)?;
-        // The number is used from here on, so a failed write doesn't block every later image.
-        self.next_blob = Some(number + 1);
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| sync_dir(&self.blobs));
-        if written.is_err() {
-            let _ = fs::remove_file(&path);
+        match write() {
+            Ok(()) => Ok(names),
+            Err(error) => {
+                self.remove(&names);
+                Err(error)
+            }
         }
-        written.map(|()| name)
     }
 
     /// Deletes images that no log item will name. One that stays only takes space.
-    pub fn remove_blobs(&self, names: &[String]) {
+    pub fn remove(&self, names: &[String]) {
         for name in names {
-            let _ = fs::remove_file(self.blobs.join(name));
+            let _ = fs::remove_file(self.dir.join(name));
         }
     }
 }
 
 /// The highest number among the image files, or 0.
-fn last_blob_number(dir: &Path) -> io::Result<u64> {
+fn last_image_number(dir: &Path) -> io::Result<u64> {
     let mut last = 0;
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();

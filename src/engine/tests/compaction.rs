@@ -1,20 +1,24 @@
 //! Compaction on the native route (`PLAN.md` phase 2), against the fake Responses server.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
+use std::rc::Rc;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, new_thread_with, open,
-    prompt, settings, turn,
+    CREATED, LIMIT, Scratch, UNREADABLE_SIGN_IN, body, broken_answer, done, engine, engine_on,
+    engine_over, fast, input, message, new_thread, new_thread_with, open, prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::engine::native::NativeThread;
 use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
-use crate::engine::{Thread, ToolCall};
+use crate::engine::{Settings, Thread, ToolCall};
+use crate::http;
+use crate::model::Api;
 use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::repeats::drop_repeats;
 use crate::tools::test_support::in_json;
@@ -59,6 +63,7 @@ impl Sink for Recorder<'_> {
             Event::Text(text) => format!("text {text}"),
             Event::Thinking(_)
             | Event::TextLost { .. }
+            | Event::AnswerLost { .. }
             | Event::Todos(_)
             | Event::PlanProposed { .. }
             | Event::Window { .. } => return,
@@ -287,6 +292,114 @@ fn a_context_overflow_compacts_and_retries_once() {
         assert_eq!(compactions(&events), ["completed"]);
         assert!(!events.iter().any(|e| e.starts_with("kept")), "{events:?}");
         assert_eq!(server.seen().len(), 7);
+    });
+}
+
+#[test]
+fn a_compaction_after_a_broken_answer_keeps_what_the_model_got() {
+    for (api, fails) in [
+        (Api::ChatGpt, false),
+        (Api::ChatGpt, true),
+        (Api::Anthropic, false),
+        (Api::Anthropic, true),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let says = |text: &str| match api {
+                Api::Anthropic => {
+                    Reply::blocks(&[json!({"type": "text", "text": text})], "end_turn")
+                }
+                _ => answer(text, 100),
+            };
+            let mut replies = vec![says("One."), says("Two."), broken_answer(api)];
+            replies.push(says("SUMMARY"));
+            replies.extend(fails.then(|| Reply::status(400, &[], "{}")));
+            replies.push(says("Done."));
+            let server = FakeServer::start(replies).await;
+            let engine = engine_on(&scratch, server.url(), api);
+            let model = match api {
+                Api::Anthropic => "claude-opus-5-6",
+                _ => "gpt-6.2",
+            };
+            let settings = Settings {
+                model: model.to_owned(),
+                ..settings(Some("medium"))
+            };
+            let thread = new_thread_with(&engine, &scratch, None, settings).await;
+            // Compacts past 15,000 tokens, and keeps the last 8,000.
+            let sink = Recorder::with(20_000, |event| {
+                if let Event::AnswerLost { .. } = event {
+                    let long = format!("in French {}", "x".repeat(64_000));
+                    assert!(thread.steer(prompt(2, &long)).is_ok());
+                }
+            });
+            let old = "o".repeat(40_000);
+            for text in [&*old, "second"] {
+                assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+            }
+            sink.take();
+            let ended = say(&thread, "greet me", &sink).await;
+            assert_eq!(ended.is_err(), fails, "{ended:?}");
+            let events = sink.take();
+            assert_eq!(compactions(&events), ["completed"]);
+            let kept: Vec<&String> = events.iter().filter(|e| e.starts_with("kept")).collect();
+            match fails {
+                true => {
+                    assert_eq!(kept, ["kept 1"]);
+                    assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+                }
+                false => assert_eq!(kept, ["kept 1", "kept 2"]),
+            }
+            let last = text_of(&server, server.seen().len() - 1);
+            assert!(last.contains("SUMMARY") && !last.contains(&old));
+            assert_eq!(last.matches("greet me").count(), 1);
+            assert_eq!(last.matches("in French").count(), usize::from(!fails));
+        });
+    }
+}
+
+#[test]
+fn a_summary_request_that_never_left_goes_out_whole_the_next_time() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["One.", "Two.", "SUMMARY"].map(|text| answer(text, 100));
+        let server = FakeServer::start(replies.into()).await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", "second"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        thread.close().await.unwrap();
+        sink.take();
+
+        // cielR speaks no SOCKS, and without a sign-in it sends nothing either.
+        let id = thread.id();
+        for (proxy, token) in [
+            ("socks5://127.0.0.1:1", "token"),
+            ("http://127.0.0.1:1", UNREADABLE_SIGN_IN),
+        ] {
+            let accounts = HashMap::from([("default".to_owned(), token.to_owned())]);
+            let engine_there = engine_over(
+                http::Client::through(proxy),
+                &scratch,
+                "https://model.test/".to_owned(),
+                Rc::new(RefCell::new(accounts)),
+                Api::ChatGpt,
+                fast(),
+            );
+            let there = engine_there.resume(id, settings(None)).await.unwrap();
+            assert!(there.compact(None, &sink).await.result.is_err());
+            assert_eq!(compactions(&sink.take()), ["failed"]);
+            there.close().await.unwrap();
+        }
+
+        let engine = engine(&scratch, &server);
+        let back = engine.resume(id, settings(None)).await.unwrap();
+        assert_eq!(back.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert_eq!(server.seen().len(), 3);
+        let summarized = summary_request(&server, 2);
+        assert!(summarized.contains("first") && summarized.contains("second"));
     });
 }
 
@@ -729,7 +842,7 @@ fn a_compaction_that_summarized_nothing_leaves_no_summary_to_preserve() {
     });
 }
 
-fn image_prompt(text: &str) -> Prompt {
+pub(super) fn image_prompt(text: &str) -> Prompt {
     let mut prompt = prompt(1, text);
     prompt.parts.push(crate::engine::Part::Image {
         data: vec![7; 30],
@@ -814,6 +927,24 @@ fn images_past_the_limit_stay_left_out_after_a_resume_a_fork_and_a_compaction() 
 }
 
 #[test]
+fn an_image_that_cannot_be_stored_fails_the_turn_and_no_result_names_it() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let read = super::call("call_1", "read", json!({"path": "a.png"}));
+        let server = FakeServer::start(vec![super::answer(&[read])]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let log = log_path(&scratch, thread.id());
+        fs::write(log.with_extension("blobs"), "no folder").unwrap();
+        let sink = Recorder::new(0);
+        let failure = say(&thread, "look", &sink).await.unwrap_err();
+        assert_eq!(failure.class, ErrorClass::Internal);
+        assert!(!fs::read_to_string(log).unwrap().contains("tool_result"));
+    });
+}
+
+#[test]
 fn unseen_images_and_those_of_the_running_turns_prompt_go_out_past_the_limit() {
     let scratch = Scratch::new();
     write_png(&scratch, "a.png");
@@ -872,6 +1003,33 @@ fn a_refusal_names_compact_only_while_an_image_of_a_tool_result_goes_out() {
         size_image(&scratch, thread.id(), "1.png", 21);
         let refused = say(&thread, "left out", &sink).await.unwrap_err();
         assert!(!refused.message.contains("/compact"), "{refused:?}");
+    });
+}
+
+#[test]
+fn a_thread_with_a_lost_image_names_compact_which_removes_it() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            answer("Seen.", 100),
+            answer("SUMMARY", 100),
+            answer("Works again.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "look", &sink).await, Ok(Stop::EndTurn));
+        let blobs = log_path(&scratch, thread.id()).with_extension("blobs");
+        fs::remove_file(blobs.join("1.png")).unwrap();
+
+        let failure = say(&thread, "again", &sink).await.unwrap_err();
+        assert!(failure.message.contains("Could not read"), "{failure:?}");
+        assert!(failure.message.contains("/compact removes"), "{failure:?}");
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
     });
 }
 

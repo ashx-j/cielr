@@ -27,7 +27,7 @@ use crate::limits::{
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
-use crate::model::{Credentials, ModelError, Usage};
+use crate::model::{Credentials, ModelError, Unsent, Usage};
 use crate::prompt::repeats::hash;
 use crate::session::history::Ahead;
 use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
@@ -150,9 +150,10 @@ struct CompactionInfo<'a> {
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
-    /// later request too. A log that cannot be read stops `/compact` as well.
+    /// later request too. So would one whose file cannot be read. A log that cannot be read stops `/compact` as well.
     pub(super) fn name_way_out(&self, error: ModelError) -> Failure {
-        let refused = error.class == ErrorClass::Internal && !error.retryable;
+        let no_way = error.unsent == Some(Unsent::Way);
+        let refused = error.class == ErrorClass::Internal && !error.retryable && !no_way;
         let log = self.thread.paths.log();
         let in_log = error.message.contains(&*log.to_string_lossy());
         let failure = Failure::from(error);
@@ -169,7 +170,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
     pub(super) async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        self.lock_log().await?;
+        if !self.lock_log().await? {
+            return Ok(Stop::Cancelled);
+        }
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }
@@ -558,7 +561,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     role: responses::Role::User,
                     content: vec![Content::Text(text.into())],
                 }];
-                let output_began = Cell::new(false);
+                // Set also when it only thinks and shows nothing, because that costs tokens too.
+                let model_began = Cell::new(false);
                 let sent = Request {
                     prefix: &front,
                     items: &items,
@@ -566,7 +570,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let result = tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => return Ok(None),
-                    result = self.thread.client.send(&sent, |_| output_began.set(true)) => result,
+                    result = self.thread.client.send(&sent, |_| model_began.set(true)) => result,
                 };
                 match result {
                     Ok(finished) => {
@@ -591,7 +595,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         Some(error)
                     }
                     Err(error) => {
-                        if unpaid(&error, output_began.get()) {
+                        if unpaid(&error, model_began.get()) {
                             self.recovery(Recovery::Unpaid { request }).await?;
                         }
                         return Err(error.into());
@@ -758,12 +762,13 @@ fn answer_text(finished: &Finished) -> Result<String, Failure> {
 
 /// Whether a failed request cost nothing and may work later as it is: the provider got no
 /// request, or turned it away before it wrote anything because of the account or its own load.
-fn unpaid(error: &ModelError, output_began: bool) -> bool {
+fn unpaid(error: &ModelError, model_began: bool) -> bool {
     let turned_away = matches!(
         error.class,
         ErrorClass::Auth | ErrorClass::UsageLimit | ErrorClass::RateLimit | ErrorClass::Overloaded
     );
-    !output_began && (turned_away || (error.before_stream && error.retryable))
+    let not_answered = error.before_stream && (error.retryable || error.unsent.is_some());
+    !model_began && (turned_away || not_answered)
 }
 
 fn already_asked() -> Failure {

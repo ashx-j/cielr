@@ -55,7 +55,8 @@ use link::Link;
 use proxy::{Proxies, Proxy};
 
 use crate::limits::MODEL_CONNECT;
-use crate::{identity, tls};
+use crate::tls::rest::Rest;
+use crate::{identity, tasks, tls};
 
 /// Sends requests and keeps the connections between them. Clones share the connections.
 #[derive(Clone)]
@@ -125,25 +126,47 @@ struct Tls {
     to_servers: Arc<ClientConfig>,
     /// An `https` proxy, on the way to a server that gets TLS of its own.
     to_proxies: Arc<ClientConfig>,
+    /// Read when a certificate is refused, before the connection is tried once more.
+    rest: Option<Arc<Rest>>,
+}
+
+impl Tls {
+    fn of_the_system() -> Result<Tls, rustls::Error> {
+        let (config, rest) = tls::client_config()?;
+        Ok(Tls {
+            rest,
+            ..config.into()
+        })
+    }
 }
 
 impl Client {
     /// A client that uses the proxies of the environment.
     pub fn new() -> Result<Client, Error> {
-        let config = tls::client_config()?;
-        Ok(Client::with(Some(config), Proxies::from_env()))
+        Ok(Client::with(
+            Some(Tls::of_the_system()?),
+            Proxies::from_env(),
+        ))
     }
 
     /// A client that uses no proxy. Without `tls` it reaches `http` addresses only, and loads no
     /// certificates.
     pub fn direct(tls: bool) -> Result<Client, Error> {
-        let config = tls.then(tls::client_config).transpose()?;
-        Ok(Client::with(config, Proxies::default()))
+        let tls = tls.then(Tls::of_the_system).transpose()?;
+        Ok(Client::with(tls, Proxies::default()))
     }
 
-    fn with(config: Option<ClientConfig>, proxies: Proxies) -> Client {
+    /// A client whose requests to `https` addresses go through the proxy at `address`.
+    #[cfg(test)]
+    pub fn through(address: &str) -> Client {
+        let tls = Tls::of_the_system().expect("the certificates load");
+        let proxies = Proxies::of_variables(&[("HTTPS_PROXY", address)]);
+        Client::with(Some(tls), proxies)
+    }
+
+    fn with(tls: Option<Tls>, proxies: Proxies) -> Client {
         Client(Arc::new(Shared {
-            tls: config.map(Tls::from),
+            tls,
             proxies,
             idle: Mutex::default(),
             waiting: Mutex::default(),
@@ -155,12 +178,15 @@ impl Client {
     /// The same client without its connections and TLS sessions, so nothing leads a server back
     /// to the machine that this one talks to.
     pub fn apart(&self) -> Client {
-        let config = self.0.tls.as_ref().map(|tls| {
+        let tls = self.0.tls.as_ref().map(|tls| {
             let mut config = ClientConfig::clone(&tls.to_servers);
             config.resumption = tls::no_sessions_yet();
-            config
+            Tls {
+                rest: tls.rest.clone(),
+                ..config.into()
+            }
         });
-        Client::with(config, self.0.proxies.clone())
+        Client::with(tls, self.0.proxies.clone())
     }
 
     /// Finds or opens the connection for `request`. Until it is there, no byte of the request
@@ -215,7 +241,7 @@ impl Client {
         opened: impl Future<Output = io::Result<Connection>> + Send + 'static,
     ) {
         let client = self.clone();
-        task::spawn(async move {
+        tasks::spawn(async move {
             if let Ok(Ok(connection)) = timeout(MODEL_CONNECT, opened).await {
                 Home { client, origin }.keep(connection);
             }
@@ -231,13 +257,23 @@ impl Client {
         self.link_to(url, look_up(host, port)).await
     }
 
-    /// `addresses` are those of `connect::first_hop`.
+    /// `addresses` are those of `connect::first_hop`. When the certificate is refused before all roots
+    /// were read, this reads them and connects once more.
     async fn link_to(
         &self,
         url: &Url,
         addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
     ) -> io::Result<Link> {
-        connect::open(url, self.proxy(url), self.0.tls.as_ref(), addresses).await
+        let (proxy, tls) = (self.proxy(url), self.0.tls.as_ref());
+        let rest = tls.and_then(|tls| tls.rest.as_ref());
+        let due = rest.filter(|rest| rest.is_due());
+        let opened = connect::open(url, proxy, tls, addresses).await;
+        match (&opened, due) {
+            (Err(error), Some(rest)) if connect::is_untrusted(error) => rest.read().await,
+            _ => return opened,
+        }
+        let (host, port) = connect::first_hop(url, proxy)?;
+        Box::pin(connect::open(url, proxy, tls, look_up(host, port))).await
     }
 
     fn proxy(&self, url: &Url) -> Option<&Proxy> {
@@ -352,6 +388,7 @@ impl From<ClientConfig> for Tls {
         Tls {
             to_servers: Arc::new(to_servers),
             to_proxies: Arc::new(to_proxies),
+            rest: None,
         }
     }
 }
@@ -558,23 +595,30 @@ pub enum Error {
 }
 
 impl Error {
-    /// What failed, without the address.
+    /// What failed, without the address and the cause.
     pub fn what(&self) -> &'static str {
         match self {
-            Error::Unusable(..) => "builder error",
+            Error::Unusable(..) => "cannot send the request",
             Error::Connect(..) | Error::Stale(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
         }
     }
 
-    /// Why, such as `Connection refused (os error 111)`.
+    /// Why, such as `Connection refused (os error 111)`. It holds no password, token or header.
     pub fn cause(&self) -> String {
         match self {
             Error::Unusable(why, _) => why.clone(),
             Error::Connect(_, cause)
             | Error::Stale(_, cause)
             | Error::Send(_, cause)
-            | Error::Body(cause) => cause.to_string(),
+            | Error::Body(cause) => {
+                let mut why = cause.to_string();
+                // rustls ends its text about a missing `close_notify` with a link to its own docs.
+                if let Some(link) = why.find(": https://docs.rs/") {
+                    why.truncate(link);
+                }
+                why
+            }
         }
     }
 }
@@ -587,10 +631,11 @@ impl fmt::Display for Error {
             | Error::Stale(url, _)
             | Error::Send(url, _)
             | Error::Unusable(_, Some(url)) => {
-                write!(f, " for url ({url})")
+                write!(f, " for url ({url})")?;
             }
-            Error::Unusable(_, None) | Error::Body(_) => Ok(()),
+            Error::Unusable(_, None) | Error::Body(_) => {}
         }
+        write!(f, ": {}", self.cause())
     }
 }
 
