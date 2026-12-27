@@ -21,6 +21,16 @@ const PREVIOUS: &[u8] = b",\"previous_response_id\":\"";
 const INPUT: &[u8] = b",\"input\":[";
 const CREATE: &[u8] = b"{\"type\":\"response.create\",";
 
+/// What OpenAI's server says before `response.created`, and before the end of an answer: the last 3 as
+/// the live run of 2026-12-27 got them, and the limits as public recordings of the Codex CLI have them.
+const LIMITS: &str = r#"{"type":"codex.rate_limits","plan_type":"plus","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":3,"window_minutes":10080,"reset_after_seconds":604739,"reset_at":1787329759},"secondary":null},"credits":null}"#;
+const METADATA: &str =
+    r#"{"type":"codex.response.metadata","headers":{"x-models-etag":"W/\"1\""}}"#;
+const LATE_METADATA: &str =
+    r#"{"type":"response.metadata","sequence_number":7,"response_id":"resp_9","metadata":{}}"#;
+const TIMING: &str =
+    r#"{"type":"responsesapi.websocket_timing","timing_metrics":{"response_id":"resp_9"}}"#;
+
 /// What the server does with the handshake of a WebSocket.
 #[derive(Clone, Copy, Debug)]
 pub enum Shake {
@@ -325,6 +335,7 @@ async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Reply::Close => return Err(closed()),
         Reply::Hang => std::future::pending().await,
         Reply::Status { code, body, .. } => {
+            socket.queue(1, LIMITS.as_bytes());
             let mut event = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
             event["type"] = "error".into();
             event["status"] = code.into();
@@ -359,6 +370,8 @@ async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             waiting = later.to_owned();
             if !began {
                 began = true;
+                socket.queue(1, LIMITS.as_bytes());
+                socket.queue(1, METADATA.as_bytes());
                 let response = json!({"id": id, "status": "in_progress"});
                 let event = json!({"type": "response.created", "response": response});
                 socket.queue(1, event.to_string().as_bytes());
@@ -378,6 +391,8 @@ async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 | "response.incomplete"
                 | "response.failed" => {
                     completed = known.r#type == "response.completed";
+                    socket.queue(1, LATE_METADATA.as_bytes());
+                    socket.queue(1, TIMING.as_bytes());
                     let mut event: Value = serde_json::from_str(&event).expect("it was JSON");
                     event["response"]["id"] = id.clone().into();
                     socket.queue(1, event.to_string().as_bytes());

@@ -226,6 +226,9 @@ fn a_failure_before_the_answer_began_goes_over_http_whose_answer_counts() {
             let client = opened(&server, vec![failure, hello()]).await;
             ask(&client, 0).await;
             assert_eq!(server.came()[1..], [Whole, OverHttp], "{name}");
+            // Nothing of the history is lost with the socket.
+            let bodies = server.seen().split_off(1);
+            assert_eq!(bodies[0].body, bodies[1].body, "{name}");
         });
     }
     for code in [400, 401, 429, 500] {
@@ -385,10 +388,60 @@ fn late_events_of_an_answer_are_never_part_of_the_next() {
         let client = opened(&server, vec![Reply::Texts(events)]).await;
         let error = send(&client, &items(0), 0).await.0.unwrap_err();
         assert!(
-            error.message.contains("another answer"),
+            (error.message).contains("another answer (event response.completed"),
             "{}",
             error.message
         );
+    });
+}
+
+#[test]
+fn an_event_about_no_answer_changes_nothing() {
+    let notices = [
+        (r#"{"type":"codex.rate_limits","rate_limits":{}}"#, true),
+        (r#"{"type":"response.metadata","headers":{}}"#, true),
+        (
+            r#"{ "sequence_number": 1, "type": "response.metadata" }"#,
+            true,
+        ),
+        (r#"{"type":"keepalive"}"#, true),
+        (
+            r#"{"type":"something.new","response":{"id":"resp_0"}}"#,
+            true,
+        ),
+        (CREATED, false),
+        (r#"{ "type": "response.output_text.delta" }"#, false),
+        (r#"{"type":"error","status":429}"#, false),
+        (r#"{"response":{}}"#, false),
+        ("no", false),
+    ];
+    for (event, expected) in notices {
+        assert_eq!(is_notice(event.as_bytes()), expected, "{event}");
+    }
+    let notices = (notices.iter()).filter_map(|(event, skipped)| skipped.then_some(*event));
+    let notices: Vec<&str> = notices.collect();
+    run(LIMIT, async {
+        // Before an answer, between its events, and after it.
+        let events = [
+            CREATED,
+            MESSAGE_ADDED,
+            &delta("Hello"),
+            MESSAGE_DONE,
+            COMPLETED,
+        ];
+        let events = events.map(|event| [&notices[..], &[event]].concat());
+        let said = Part::Bytes(sse_body(&[&events.concat()[..], &notices].concat()));
+        let late = Part::Bytes(sse_body(&notices));
+        let answer = Reply::Sse(vec![said, Part::Delay(Duration::from_millis(20)), late]);
+        let server = FakeServer::start(Vec::new()).await;
+        let client = opened(&server, vec![answer, hello(), hello()]).await;
+        ask(&client, 0).await;
+        a_moment().await;
+        for number in 1..3 {
+            ask(&client, number).await;
+        }
+        assert_eq!(server.came()[1..], [Whole, New, New]);
+        assert_eq!(server.handshakes(), 1);
     });
 }
 

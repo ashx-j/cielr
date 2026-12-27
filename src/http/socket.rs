@@ -25,6 +25,9 @@ const CLOSE: u8 = 8;
 const PING: u8 = 9;
 const PONG: u8 = 10;
 
+/// Whether nobody waits for a message, so that it is as if it never came.
+pub type Skips = fn(&[u8]) -> bool;
+
 /// The last frame of a message has this bit next to its kind.
 const LAST: u8 = 0x80;
 
@@ -43,6 +46,7 @@ pub struct Socket {
     heard: SystemTime,
     /// The server has a ping to answer.
     asked: bool,
+    skips: Skips,
 }
 
 /// How a server answered `Connected::upgrade`.
@@ -54,7 +58,7 @@ pub enum Upgraded {
 
 impl Connected {
     /// Sends the request as the handshake of a WebSocket.
-    pub async fn upgrade(mut self) -> Result<Upgraded, Error> {
+    pub async fn upgrade(mut self, skips: Skips) -> Result<Upgraded, Error> {
         let key = STANDARD.encode(random::<16>());
         let mut head = self.head(Length::NoBody);
         head.truncate(head.len() - b"\r\n".len());
@@ -80,6 +84,7 @@ impl Connected {
             taken: false,
             heard: SystemTime::UNIX_EPOCH,
             asked: false,
+            skips,
         })))
     }
 }
@@ -96,13 +101,26 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// The frames of 1 message that goes out while it is written.
-#[derive(Default)]
 pub(super) struct Frames {
     begun: bool,
     masked: Vec<u8>,
+    skips: Skips,
 }
 
 impl Frames {
+    pub(super) fn new(skips: Skips) -> Frames {
+        Frames {
+            begun: false,
+            masked: Vec::new(),
+            skips,
+        }
+    }
+
+    /// Whether the server ended the message that goes out, by what of its own nobody read yet.
+    pub(super) fn are_refused(&self, unread: &[u8]) -> bool {
+        has_message(unread, self.skips)
+    }
+
     /// Queues `bytes` as the next frame, which is the `last` one or not.
     pub(super) fn queue(
         &mut self,
@@ -188,21 +206,25 @@ fn parse(bytes: &[u8]) -> Result<Option<Frame>, &'static str> {
     }))
 }
 
-/// Whether `bytes` hold more than control frames, or the end of the WebSocket.
-pub(super) fn has_message(mut bytes: &[u8]) -> bool {
+/// Whether `bytes` hold the end of the WebSocket or a whole message that is not skipped. One in
+/// several frames does not count.
+fn has_message(mut bytes: &[u8], skips: Skips) -> bool {
     loop {
         let frame = match parse(bytes) {
             Ok(Some(frame)) => frame,
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if !matches!(frame.first & !LAST, PING | PONG) {
-            return true;
+        let Some(after) = bytes.get(frame.head + frame.len..) else {
+            return false;
+        };
+        let content = &bytes[frame.head..][..frame.len];
+        match (frame.first & !LAST, frame.first & LAST != 0) {
+            (PING | PONG | CONTINUED, _) | (TEXT | BINARY, false) => {}
+            (TEXT | BINARY, true) if skips(content) => {}
+            _ => return true,
         }
-        match bytes.get(frame.head + frame.len..) {
-            Some(after) => bytes = after,
-            None => return false,
-        }
+        bytes = after;
     }
 }
 
@@ -216,10 +238,10 @@ impl Socket {
     /// Sends 1 message, which `body` writes. What the server says before it has all of it is a
     /// refusal, which ends the message. `message` then gives it.
     pub async fn send<B: Body>(&mut self, body: &B) -> Result<(), Unanswered<B::Error>> {
-        let mut upload = Upload::of_frames(&mut self.connection);
+        let mut upload = Upload::of_frames(&mut self.connection, self.skips);
         let written = body.write_to(&mut upload).await;
         let broken = upload.end_frames(written.is_ok());
-        if has_message(self.connection.unread()) {
+        if has_message(self.connection.unread(), self.skips) {
             return Ok(());
         }
         match broken {
@@ -264,14 +286,20 @@ impl Socket {
                     let _ = self.connection.link.poll_flush(cx);
                     return Poll::Ready(Ok(None));
                 }
-                (TEXT | BINARY, true) => return Poll::Ready(Ok(Some(Place::Buffer(content)))),
+                (TEXT | BINARY, true) => {
+                    if !(self.skips)(self.connection.taken(content.clone())) {
+                        return Poll::Ready(Ok(Some(Place::Buffer(content))));
+                    }
+                }
                 (TEXT | BINARY | CONTINUED, last) => {
                     if self.parts.len() + content.len() > SSE_EVENT_MAX_BYTES {
                         let why = "the server sent a message past the size limit";
                         return Poll::Ready(Err(io::Error::other(why)));
                     }
                     (self.parts).extend_from_slice(self.connection.taken(content));
-                    if last {
+                    if last && (self.skips)(&self.parts) {
+                        self.parts = Vec::new();
+                    } else if last {
                         self.taken = true;
                         return Poll::Ready(Ok(Some(Place::Parts)));
                     }
@@ -371,15 +399,25 @@ mod tests {
     #[test]
     fn only_a_message_or_the_end_ends_an_upload() {
         const PONG: &[u8] = &[0x8a, 2, b'h', b'i'];
+        const NEWS: &[u8] = &[0x81, 4, b'n', b'e', b'w', b's'];
+        const NO: &[u8] = &[0x81, 2, b'n', b'o'];
         for (bytes, ends) in [
             (vec![], false),
             (PONG.to_vec(), false),
             ([PONG, PONG].concat(), false),
             (PONG[..3].to_vec(), false),
-            ([PONG, &[0x81, 5]].concat(), true),
+            ([NEWS, PONG, NEWS].concat(), false),
+            (NO[..3].to_vec(), false),
+            ([PONG, NO].concat(), true),
+            ([NEWS, NO].concat(), true),
+            ([&[1, 1, b'n'], PONG, &[0x80, 1, b'o'], NO].concat(), true),
             ([PONG, &[0x88, 0]].concat(), true),
         ] {
-            assert_eq!(has_message(&bytes), ends, "{bytes:?}");
+            assert_eq!(
+                has_message(&bytes, |said| said == b"news"),
+                ends,
+                "{bytes:?}"
+            );
         }
     }
 }

@@ -1014,6 +1014,11 @@ struct WireEvent<'a, R> {
     response: Option<R>,
 }
 
+/// Whether a word of the provider's is a name of its API, and no text.
+fn is_name(word: &str) -> bool {
+    word.len() < 80 && (word.bytes()).all(|b| b.is_ascii_alphanumeric() || b"_.".contains(&b))
+}
+
 fn ends_answer(kind: &str) -> bool {
     matches!(
         kind,
@@ -1282,7 +1287,7 @@ impl Stream {
         })
     }
 
-    /// Fails unless `event` is about the response that this request began.
+    /// Fails when `event` is about another response than the one that this request began.
     fn check_response(
         &mut self,
         event: &WireEvent<'_, Box<WireResponse<'_>>>,
@@ -1296,7 +1301,7 @@ impl Stream {
                 }
                 self.response_id.is_some()
             }
-            ("error" | "response.failed", _) => true,
+            ("error" | "response.failed" | "response.queued" | "response.in_progress", _) => true,
             ("response.created", Some(_)) | (_, None) => false,
             ("response.completed" | "response.done" | "response.incomplete", known) => {
                 let ended = id();
@@ -1307,7 +1312,11 @@ impl Stream {
         };
         match fits {
             true => Ok(()),
-            false => Err(self.broken("The provider sent a part of another answer", None)),
+            false => {
+                let kind = Some(&*event.kind).filter(|kind| is_name(kind));
+                let kind = kind.map(|kind| format!("event {kind}"));
+                Err(self.broken("The provider sent a part of another answer", kind))
+            }
         }
     }
 

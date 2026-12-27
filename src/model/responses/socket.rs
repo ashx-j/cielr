@@ -320,6 +320,23 @@ impl http::Body for Create<'_> {
     }
 }
 
+/// Whether an event is about the account, the connection or its speed, and not about an answer.
+/// OpenAI's server sends such events also before `response.created`, and they name no response.
+fn is_notice(event: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+    }
+    // Nearly every event begins like this, and is read once only.
+    if let Some(kind) = event.strip_prefix(b"{\"type\":\"response.") {
+        return kind.starts_with(b"metadata\"");
+    }
+    serde_json::from_slice(event).is_ok_and(|Kind { kind }| {
+        kind == "response.metadata" || !(kind == "error" || kind.starts_with("response."))
+    })
+}
+
 /// The request for a WebSocket at `url`.
 fn handshake(api: Api, url: Url, session: Option<&str>, token: &str) -> http::Request {
     let get = api.sign(http::Request::new("GET", url), token);
@@ -339,7 +356,7 @@ async fn open(
         Ok(connected) => connected.map_err(|error| error.cause())?,
         Err(_) => return Err("no connection in time".to_owned()),
     };
-    let mut socket = match timeout(SOCKET_HANDSHAKE, connected.upgrade()).await {
+    let mut socket = match timeout(SOCKET_HANDSHAKE, connected.upgrade(is_notice)).await {
         Ok(Ok(Upgraded::Socket(socket))) => socket,
         Ok(Ok(Upgraded::Refused(status))) => return Err(format!("HTTP {status}")),
         Ok(Err(error)) => return Err(error.cause()),
@@ -364,8 +381,8 @@ fn reason(failure: &Failure, refused: bool) -> String {
     if !refused {
         return message.clone();
     }
-    let is_name = |code: &&str| (code.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let code = code.as_deref().filter(is_name).unwrap_or("none");
+    let code = code.as_deref().filter(|code| is_name(code));
+    let code = code.unwrap_or("none");
     format!("The provider refused it (class {class:?}, code {code}).")
 }
 

@@ -9,7 +9,7 @@ use tokio::time::{Instant, timeout_at};
 use super::body::Arriving;
 use super::connection::Connection;
 use super::head::Head;
-use super::socket::{Frames, has_message};
+use super::socket::{Frames, Skips};
 use crate::limits::MODEL_REFUSAL_PAUSE;
 
 /// The body bytes that fill 1 TLS record, with a chunk's size line and line ends around them.
@@ -79,9 +79,9 @@ impl<'a> Upload<'a> {
     }
 
     /// Sends the body as 1 message on the WebSocket of `connection`.
-    pub(super) fn of_frames(connection: &'a mut Connection) -> Upload<'a> {
+    pub(super) fn of_frames(connection: &'a mut Connection, skips: Skips) -> Upload<'a> {
         Upload {
-            frames: Some(Frames::default()),
+            frames: Some(Frames::new(skips)),
             ..Upload::new(connection, Vec::new(), Instant::now())
         }
     }
@@ -126,7 +126,7 @@ impl<'a> Upload<'a> {
                 broken => broken,
             };
             // Before the server has the whole message, it can only refuse it.
-            let refused = sent.is_ok() && has_message(connection.unread());
+            let refused = sent.is_ok() && frames.are_refused(connection.unread());
             self.came = sent.err().map(Err);
             return self.came.is_none() && !refused;
         }
