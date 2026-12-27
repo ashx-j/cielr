@@ -142,7 +142,7 @@ impl SseDecoder {
 }
 
 /// `String::from_utf8_lossy`, which looks at each byte alone. `from_utf8` takes 16 of ASCII at once.
-fn to_text(bytes: &[u8]) -> Cow<'_, str> {
+pub(super) fn to_text(bytes: &[u8]) -> Cow<'_, str> {
     str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 

@@ -36,7 +36,7 @@ Ash left the remaining choices to the planning agent, which decided on 2026-12-0
 |---|---|
 | At most 2 idle Claude Code processes stay warm on a machine, for 2 minutes each. Every other one stops 5 s after its turn. | An idle Claude Code holds up to 184 MiB and wakes 15 times a second, and no flag shrinks it. A warm one answers the next prompt 0.3 s sooner. The budget bounds the cost and keeps the gain for the threads in use. |
 | Ciel's tools reach Claude through Claude Code's own tool search | The request starts with 1.9 KB of tools in place of 31 KB or more, and loading a tool never rewrites the cached start of the thread. |
-| ChatGPT turns run over a WebSocket, with SSE as the fallback | A turn with many tool rounds stops uploading its whole history on every round. Kept only if phase 5 measures a gain. |
+| ChatGPT turns run over a WebSocket, with SSE as the fallback | A turn with many tool rounds stops uploading its whole history on every round. Kept only if phase 5 measures a gain. It is off until Ash decides ("WebSocket" in `reference/native-routes.md`). |
 | OpenAI's documented sign-in first, lunR's only if Ash's account is refused and Ash agrees | No borrowed client id, no private endpoint. |
 | A cancel stops the turn's own tools and leaves background commands running | A dev server should survive a Stop, as it does in Claude Code. |
 | cielR wakes the agent when a background command ends | That is how an agent that started a build continues when the build is done. |
