@@ -246,6 +246,7 @@ pub struct Sources {
     pub anthropic_models: String,
     /// OpenAI's sign-in server, for a token refresh.
     pub oauth: Endpoints,
+    pub oauth_timeout: Duration,
 }
 
 impl Default for Sources {
@@ -255,6 +256,7 @@ impl Default for Sources {
             openai_models: endpoints::provider_url(MODELS_URL),
             anthropic_models: endpoints::provider_url(ANTHROPIC_MODELS_URL),
             oauth: Endpoints::of_build(),
+            oauth_timeout: limits::OAUTH_REQUEST_TIMEOUT,
         }
     }
 }
@@ -411,16 +413,19 @@ fn refresh_within(
         .max_blocking_threads(crate::limits::BLOCKING_THREADS)
         .build()
         .map_err(unusable)?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
+        let shutdown = tokio::time::Instant::now() + within + limits::STATUS_TOKEN_SAVE_WAIT;
         let sign_in = OnceCell::new();
         let refreshed = refresh_with(home, route, claude, sources, &sign_in, within, cause).await;
         // The provider may have replaced the token of the request that the deadline cut.
         if let Some(chatgpt) = sign_in.get() {
             let saved = chatgpt.finish_refreshes();
-            let _ = tokio::time::timeout(limits::STATUS_TOKEN_SAVE_WAIT, saved).await;
+            let _ = tokio::time::timeout_at(shutdown, saved).await;
         }
         refreshed
-    })
+    });
+    runtime.shutdown_background();
+    result
 }
 
 /// `refresh` in a process that serves the native route `route`, on its runtime and within
@@ -474,7 +479,8 @@ async fn refresh_with(
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                 waited = true;
-                tokio::time::sleep(limits::STATUS_LOCK_POLL).await;
+                let retry = tokio::time::Instant::now() + limits::STATUS_LOCK_POLL;
+                tokio::time::sleep_until(retry.min(deadline)).await;
             }
             Err(fs::TryLockError::WouldBlock) => return Err(late()),
             Err(fs::TryLockError::Error(error)) => return Err(unusable(error)),
@@ -492,7 +498,15 @@ async fn refresh_with(
     {
         return Ok(cache.clone());
     }
-    let build = build(home, route, claude, sources, sign_in, previous.as_ref());
+    let build = build(
+        home,
+        route,
+        claude,
+        sources,
+        sign_in,
+        previous.as_ref(),
+        deadline,
+    );
     let built = tokio::time::timeout_at(deadline, build)
         .await
         .map_err(|_| late())??;
@@ -582,9 +596,10 @@ async fn build(
     sources: &Sources,
     sign_in: &OnceCell<ChatGpt>,
     previous: Option<&Cache>,
+    deadline: tokio::time::Instant,
 ) -> Result<Built, String> {
     match route {
-        Route::ChatGpt => chatgpt::build(home, sources, sign_in).await,
+        Route::ChatGpt => chatgpt::build(home, sources, sign_in, deadline).await,
         Route::OpenAi => key::build(home, KeyRoute::OpenAi, sources).await,
         Route::Anthropic => key::build(home, KeyRoute::Anthropic, sources).await,
         Route::Claude => claude::build(home, claude, previous).await,

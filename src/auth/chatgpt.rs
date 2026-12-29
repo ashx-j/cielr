@@ -86,9 +86,8 @@ pub struct ChatGpt {
     endpoints: Endpoints,
     /// Each running refresh holds a read guard, so `finish_refreshes` can wait for them all.
     refreshes: Arc<tokio::sync::RwLock<()>>,
-    /// Held by the one refresh of the process that may wait for the file lock. That wait takes a
-    /// blocking thread, and the refresh that has the lock needs one to save its tokens.
-    refreshing: Arc<tokio::sync::Mutex<()>>,
+    status_deadline: Option<tokio::time::Instant>,
+    request_timeout: Duration,
 }
 
 impl ChatGpt {
@@ -99,8 +98,15 @@ impl ChatGpt {
             http,
             endpoints,
             refreshes: Arc::default(),
-            refreshing: Arc::default(),
+            status_deadline: None,
+            request_timeout: limits::OAUTH_REQUEST_TIMEOUT,
         }
+    }
+
+    pub fn for_status(mut self, deadline: tokio::time::Instant, request_timeout: Duration) -> Self {
+        self.status_deadline = Some(deadline);
+        self.request_timeout = request_timeout;
+        self
     }
 
     /// Waits until no token refresh runs, at most `limits::REFRESH_WAIT_AT_EXIT`. A process
@@ -151,11 +157,26 @@ impl ChatGpt {
     /// and the write, it would lose the new token after spending the old one. The task holds a
     /// guard of `refreshes` until it ends, which `finish_refreshes` waits for.
     async fn refresh(&self, id: u32, seen: &str, after_401: bool) -> Result<String, ModelError> {
+        let started = SystemTime::now();
+        let store = self.store.clone();
+        let lock = blocking(move || store.lock_file()).await?;
+        // Waiting must leave a worker free for the holder's write. No token is at risk yet.
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(limits::AUTH_LOCK_POLL).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(store_error(error)),
+            }
+        }
         let (chatgpt, seen) = (self.clone(), seen.to_owned());
         let running = self.refreshes.clone().read_owned().await;
         tasks::spawn(async move {
             let _running = running;
-            chatgpt.refresh_now(id, &seen, after_401).await
+            chatgpt
+                .refresh_now(id, &seen, after_401, started, lock)
+                .await
         })
         .await
         .map_err(|error| {
@@ -167,25 +188,24 @@ impl ChatGpt {
         })?
     }
 
-    /// `refresh` on the caller's task.
+    /// Once the lock is ours, a cancelled caller must let the exchange and write finish.
     async fn refresh_now(
         &self,
         id: u32,
         seen: &str,
         after_401: bool,
+        started: SystemTime,
+        lock: std::fs::File,
     ) -> Result<String, ModelError> {
-        let _refreshing = self.refreshing.lock().await;
         let store = self.store.clone();
-        let (locked, mut file) = blocking(move || {
-            let locked = store.lock()?;
-            let file = locked.read()?;
-            Ok((locked, file))
-        })
-        .await?;
+        let (mut locked, mut file, before) = blocking(move || store.for_refresh(lock)).await?;
         let route = file.chatgpt.as_mut().ok_or_else(not_signed_in)?;
         let current = route.current;
         let registration = route.registration_mut(id).ok_or_else(not_signed_in)?;
         let tokens = signed_in(registration, current)?;
+        if !has_plan_use(registration) {
+            return Err(plan_use_off(registration));
+        }
         if tokens.access_token.expose() != seen {
             return Ok(tokens.access_token.expose().to_owned());
         }
@@ -205,6 +225,19 @@ impl ChatGpt {
         let Some(refresh_token) = tokens.refresh_token.clone() else {
             return Err(gone(registration, current));
         };
+        if let Some(detail) = locked.rejection(registration, started) {
+            return Err(invalid_client(registration, detail));
+        }
+        if self.status_deadline.is_some_and(|deadline| {
+            let now = tokio::time::Instant::now();
+            now >= deadline
+                || now + self.request_timeout + limits::AUTH_RENAME_RETRY
+                    > deadline + limits::STATUS_TOKEN_SAVE_WAIT
+        }) {
+            return Err(connection_error(
+                "too little time remains to refresh the token before status exits",
+            ));
+        }
 
         let form = [
             ("grant_type", "refresh_token"),
@@ -242,14 +275,10 @@ impl ChatGpt {
                     })
                 } else if code == "invalid_client" {
                     let detail = provider_message(&json);
-                    return Err(ModelError {
-                        code: Some(code),
-                        ..auth_error(format!(
-                            "OpenAI rejected cielR's client id for {} (invalid_client: {detail}); run `{}`",
-                            registration.account(),
-                            login_command()
-                        ))
-                    });
+                    let error = invalid_client(registration, &detail);
+                    let rejected = registration.clone();
+                    let _ = blocking(move || locked.reject(&rejected, detail)).await;
+                    return Err(error);
                 } else {
                     let what = if code.is_empty() {
                         format!("HTTP {status}")
@@ -263,7 +292,7 @@ impl ChatGpt {
             }
             Err(error) => return Err(connection_error(&error)),
         };
-        blocking(move || locked.write(&file)).await?;
+        blocking(move || locked.rotate(before, &file)).await?;
         result
     }
 
@@ -651,7 +680,7 @@ impl ChatGpt {
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             Ok((answer.status(), json))
         };
-        let done = tokio::time::timeout(limits::OAUTH_REQUEST_TIMEOUT, exchange).await;
+        let done = tokio::time::timeout(self.request_timeout, exchange).await;
         done.unwrap_or_else(|_| Err(unreachable(stalled)))
     }
 }
@@ -1075,6 +1104,17 @@ fn auth_error(message: String) -> ModelError {
     ModelError::new(ErrorClass::Auth, false, message)
 }
 
+fn invalid_client(registration: &Registration, detail: &str) -> ModelError {
+    ModelError {
+        code: Some("invalid_client".to_owned()),
+        ..auth_error(format!(
+            "OpenAI rejected cielR's client id for {} (invalid_client: {detail}); run `{}`",
+            registration.account(),
+            login_command()
+        ))
+    }
+}
+
 /// A refresh that got no usable answer. The sign-in may still be good, so it is kept.
 fn connection_error(detail: &str) -> ModelError {
     ModelError::new(
@@ -1104,17 +1144,18 @@ fn provider_words(text: &str) -> String {
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, ModelError> {
-    let failed = |detail: String| {
-        ModelError::new(
-            ErrorClass::Internal,
-            false,
-            format!("cielR could not use its sign-in file: {detail}"),
-        )
-    };
     tasks::spawn_blocking(work)
         .await
-        .map_err(|error| failed(error.to_string()))?
-        .map_err(|error| failed(error.to_string()))
+        .map_err(store_error)?
+        .map_err(store_error)
+}
+
+fn store_error(detail: impl std::fmt::Display) -> ModelError {
+    ModelError::new(
+        ErrorClass::Internal,
+        false,
+        format!("cielR could not use its sign-in file: {detail}"),
+    )
 }
 
 fn now() -> u64 {

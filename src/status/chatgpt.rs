@@ -27,6 +27,7 @@ pub(super) async fn build(
     home: &Path,
     sources: &Sources,
     sign_in: &OnceCell<ChatGpt>,
+    deadline: tokio::time::Instant,
 ) -> Result<Built, String> {
     let checked_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -43,8 +44,10 @@ pub(super) async fn build(
 
     let store = Store::new(home);
     let http = http_client().map_err(|error| error.to_string())?;
-    let chatgpt =
-        sign_in.get_or_init(|| ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone()));
+    let chatgpt = sign_in.get_or_init(|| {
+        ChatGpt::new(store.clone(), http.clone(), sources.oauth.clone())
+            .for_status(deadline, sources.oauth_timeout)
+    });
     let id = match chatgpt.current_registration().await {
         Ok(id) => id,
         Err(error) if error.class == ErrorClass::Auth => {

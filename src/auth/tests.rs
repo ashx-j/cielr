@@ -42,6 +42,38 @@ fn chatgpt(home: &TempHome, fake: &FakeOAuth) -> ChatGpt {
     )
 }
 
+fn child_sign_in() -> Option<ChatGpt> {
+    let home = std::env::var_os("CIELR_TEST_AUTH_HOME")?;
+    let endpoints = super::chatgpt::Endpoints {
+        token: std::env::var("CIELR_TEST_TOKEN_URL").unwrap(),
+        ..Default::default()
+    };
+    Some(ChatGpt::new(
+        Store::new(std::path::Path::new(&home)),
+        http_client().unwrap(),
+        endpoints,
+    ))
+}
+
+fn run_child(home: &TempHome, fake: &FakeOAuth) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("CIELR_TEST_AUTH_HOME", &home.0)
+        .env("CIELR_TEST_TOKEN_URL", fake.endpoints().token)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn check_child(child: std::process::Child) {
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}"
+    );
+}
+
 /// Registration `id` of `user<id>@test`, signed in with access token `access`.
 fn registration(id: u32, access: &str, expires_at: u64) -> Registration {
     Registration {
@@ -227,19 +259,24 @@ fn two_401s_at_once_make_one_refresh() {
 fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
-    fake.set_token_delay(Duration::from_millis(200));
+    fake.hold_tokens(true);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(BLOCKING_THREADS)
         .build()
         .unwrap();
     let tokens = runtime.block_on(async {
-        let chatgpt = chatgpt(&home, &fake);
         let refreshes = [(); BLOCKING_THREADS + 1].map(|()| {
-            let thread = chatgpt.credentials(1);
+            let thread = chatgpt(&home, &fake).credentials(1);
             tokio::spawn(async move { thread.refresh("a1").await.unwrap() })
         });
         let all = async {
+            while fake.token_forms().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let store = Store::new(&home.0);
+            crate::tasks::blocking(move || store.read()).await.unwrap();
+            fake.hold_tokens(false);
             let mut tokens = Vec::new();
             for refresh in refreshes {
                 tokens.push(refresh.await.unwrap());
@@ -248,6 +285,7 @@ fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
         };
         tokio::time::timeout(Duration::from_secs(5), all).await
     });
+    fake.hold_tokens(false);
     // A drop would wait for a blocking thread that waits for the lock.
     runtime.shutdown_background();
     let tokens = tokens.expect("the refreshes wait for each other");
@@ -535,6 +573,51 @@ fn invalid_client_keeps_everything_and_names_the_provider_message() {
 }
 
 #[test]
+fn only_overlapping_refreshes_share_an_invalid_client_answer() {
+    if let Some(client) = child_sign_in() {
+        let error = run(LIMIT, async {
+            client.credentials(1).refresh("a1").await.unwrap_err()
+        });
+        assert_eq!(error.code.as_deref(), Some("invalid_client"));
+        assert!(error.message.contains("client is disabled"));
+        return;
+    }
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    let before = saved(&home);
+    fake.hold_tokens(true);
+    fake.reply_token(
+        "refresh_token",
+        401,
+        json!({"error": "invalid_client", "error_description": "client is disabled"}),
+    );
+    let child = run_child(&home, &fake);
+    run(LIMIT, async {
+        while fake.token_forms().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let client = chatgpt(&home, &fake);
+        let first = client.credentials(1);
+        let second = client.credentials(1);
+        let ((a, b), ()) = join2(join2(first.refresh("a1"), second.refresh("a1")), async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            fake.hold_tokens(false)
+        })
+        .await;
+        check_child(child);
+        let error = a.unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("invalid_client"));
+        assert!(error.message.contains("client is disabled"));
+        assert!(!error.retryable);
+        assert_eq!(b.unwrap_err(), error);
+        assert_eq!(fake.token_forms().len(), 1);
+        assert_eq!(saved(&home), before);
+        assert_eq!(first.refresh("a1").await.unwrap(), "access-1");
+        assert_eq!(fake.token_forms().len(), 2);
+    });
+}
+
+#[test]
 fn a_failed_refresh_request_keeps_the_sign_in_and_is_retryable() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
@@ -730,6 +813,55 @@ fn a_damaged_file_is_reported_by_place_not_content() {
     let error = store.read().unwrap_err().to_string();
     assert!(!error.contains("eyJSECRET"), "{error}");
     assert!(error.contains("line 1"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_client_recovers_a_rotation_after_windows_refused_the_rename() {
+    use std::os::windows::fs::OpenOptionsExt;
+    if let Some(client) = child_sign_in() {
+        let token = run(LIMIT, async {
+            client.credentials(1).token().await.unwrap()
+        });
+        assert_eq!(token, "access-1");
+        return;
+    }
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "old", 0)], 1);
+    let store = Store::new(&home.0);
+    let open = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(store.path())
+        .unwrap();
+    let result = run(LIMIT, async {
+        chatgpt(&home, &fake).credentials(1).token().await
+    });
+    assert_eq!(result.unwrap_err().class, ErrorClass::Internal);
+    drop(open);
+    let temp = home.0.join("auth.json.tmp");
+    let lock = home.0.join("auth.lock");
+    let staged = std::fs::read(&temp).unwrap();
+    let note = std::fs::read(&lock).unwrap();
+    let original = std::fs::read(store.path()).unwrap();
+    fake.reply_token("refresh_token", 400, json!({"error": "invalid_grant"}));
+    check_child(run_child(&home, &fake));
+    assert_eq!(fake.token_forms().len(), 1);
+    let pair = saved(&home).registrations[0].tokens.clone().unwrap();
+    assert_eq!(pair.refresh_token.unwrap().expose(), "refresh-1");
+
+    // Neither a complete but stale rotation nor a partial copy belongs to the current file.
+    seed(&home, vec![registration(2, "other", 0)], 2);
+    std::fs::write(&temp, &staged).unwrap();
+    std::fs::write(&lock, &note).unwrap();
+    drop(store.lock().unwrap());
+    assert_eq!(saved(&home).current, Some(2));
+    std::fs::write(store.path(), original).unwrap();
+    std::fs::write(&temp, &staged[..staged.len() / 2]).unwrap();
+    std::fs::write(&lock, note).unwrap();
+    drop(store.lock().unwrap());
+    assert_eq!(saved(&home).registrations[0], registration(1, "old", 0));
+    assert!(!temp.exists());
 }
 
 /// Windows refuses a rename while a program has either file open without sharing its deletion.

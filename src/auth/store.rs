@@ -2,19 +2,20 @@
 //! separate `auth.lock` that every writer takes.
 //!
 //! `Store::read` reads without the lock, for a request that only needs the current token.
-//! Every change goes through `Store::lock`: the caller reads the file again inside the lock,
-//! acts only if what it saw is still stale, and writes through `Locked::write`. A lock on
-//! `auth.json` itself would protect nothing, because the write replaces the file by a rename.
+//! Each writer reads again under `auth.lock`. A refresh polls for that lock so it can stop
+//! waiting without blocking a worker. A lock on `auth.json` itself would protect nothing,
+//! because the write replaces the file by a rename.
 //!
 //! Every function here does blocking file work, and `Store::lock` waits for other processes.
 //! Callers on the runtime run them with `spawn_blocking`.
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -158,6 +159,10 @@ impl Store {
 
     /// Reads `auth.json` without the lock. A missing file is an empty store.
     pub fn read(&self) -> io::Result<AuthFile> {
+        self.read_bytes().map(|(file, _)| file)
+    }
+
+    fn read_bytes(&self) -> io::Result<(AuthFile, Vec<u8>)> {
         let path = self.path();
         // A new sign-in is a new file, so this one keeps its length and needs no read that finds its end.
         let read = |file: File| {
@@ -170,11 +175,11 @@ impl Store {
         };
         let bytes = match File::open(&path).and_then(read) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(AuthFile::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(error) => return Err(error),
         };
         // Only the place: serde_json's message can quote a value it read, such as a token.
-        serde_json::from_slice(&bytes).map_err(|error| {
+        let file = serde_json::from_slice(&bytes).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -184,12 +189,19 @@ impl Store {
                     error.column()
                 ),
             )
-        })
+        })?;
+        Ok((file, bytes))
     }
 
     /// Takes `auth.lock`, waiting for any other process that holds it. The lock ends when
     /// the returned `Locked` drops. Makes the folder, and sets mode 0700 on one that exists.
     pub fn lock(&self) -> io::Result<Locked> {
+        let file = self.lock_file()?;
+        file.lock()?;
+        self.locked(file)
+    }
+
+    pub(super) fn lock_file(&self) -> io::Result<File> {
         private_dir(&self.dir)?;
         #[cfg(unix)]
         {
@@ -198,29 +210,113 @@ impl Store {
                 fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
             }
         }
-        let file = private_file()
+        private_file()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.dir.join("auth.lock"))?;
-        file.lock()?;
-        // Only the lock's holder writes it, so one that is here is from a crash and may hold a secret.
-        ignore_missing(fs::remove_file(self.temp()))?;
-        Ok(Locked {
-            store: self.clone(),
-            _lock: file,
-        })
+            .open(self.dir.join("auth.lock"))
     }
+
+    /// The caller already holds the exclusive lock on `file`.
+    pub(super) fn for_refresh(&self, file: File) -> io::Result<(Locked, AuthFile, [u8; 32])> {
+        let locked = self.locked(file)?;
+        let (file, bytes) = self.read_bytes()?;
+        Ok((locked, file, checksum(&bytes)))
+    }
+
+    fn locked(&self, mut file: File) -> io::Result<Locked> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let note = serde_json::from_slice(&bytes).ok();
+        let mut locked = Locked {
+            store: self.clone(),
+            lock: file,
+            note,
+        };
+        locked.recover()?;
+        Ok(locked)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Note {
+    Rotation {
+        before: [u8; 32],
+        after: [u8; 32],
+    },
+    InvalidClient {
+        registration: [u8; 32],
+        finished: SystemTime,
+        detail: String,
+    },
+}
+
+fn checksum(bytes: &[u8]) -> [u8; 32] {
+    digest(&SHA256, bytes).as_ref().try_into().expect("SHA256")
 }
 
 /// The store while this handle holds its lock.
 pub struct Locked {
     store: Store,
-    _lock: File,
+    lock: File,
+    note: Option<Note>,
 }
 
 impl Locked {
+    fn record(&mut self, note: Note) -> io::Result<()> {
+        self.lock.rewind()?;
+        self.lock.set_len(0)?;
+        self.lock.write_all(&serde_json::to_vec(&note)?)?;
+        Ok(())
+    }
+
+    // Only the exact replacement of this version of auth.json may survive a failed rename.
+    fn recover(&mut self) -> io::Result<()> {
+        let temp = self.store.temp();
+        if let Some(Note::Rotation { before, after }) = self.note {
+            let path = self.store.path();
+            if temp.try_exists()?
+                && path.try_exists()?
+                && checksum(&fs::read(&path)?) == before
+                && checksum(&fs::read(&temp)?) == after
+            {
+                rename_retrying(&temp, &path)?;
+                sync_dir(&self.store.dir)?;
+            }
+            self.lock.set_len(0)?;
+        }
+        ignore_missing(fs::remove_file(temp))
+    }
+
+    // An independent attempt may try again even when the saved registration is identical.
+    pub(super) fn rejection(
+        &self,
+        registration: &Registration,
+        started: SystemTime,
+    ) -> Option<&str> {
+        if let Some(Note::InvalidClient {
+            registration: prior,
+            finished,
+            detail,
+        }) = &self.note
+            && started < *finished
+            && *finished <= SystemTime::now()
+            && *prior == checksum(&serde_json::to_vec(registration).ok()?)
+        {
+            return Some(detail);
+        }
+        None
+    }
+
+    pub(super) fn reject(&mut self, registration: &Registration, detail: String) -> io::Result<()> {
+        self.record(Note::InvalidClient {
+            registration: checksum(&serde_json::to_vec(registration)?),
+            finished: SystemTime::now(),
+            detail,
+        })
+    }
+
     /// Reads `auth.json` again, now that no other writer can change it.
     pub fn read(&self) -> io::Result<AuthFile> {
         self.store.read()
@@ -230,14 +326,31 @@ impl Locked {
     /// into place. The fixed temp name is safe because only the lock holder writes, and `lock`
     /// removed one a crash left behind, so its mode never reaches `auth.json`.
     pub fn write(&self, file: &AuthFile) -> io::Result<()> {
-        let path = self.store.path();
+        self.stage(&serde_json::to_vec_pretty(file)?)?;
+        self.publish()
+    }
+
+    pub(super) fn rotate(mut self, before: [u8; 32], file: &AuthFile) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(file)?;
+        self.record(Note::Rotation {
+            before,
+            after: checksum(&json),
+        })?;
+        self.lock.sync_all()?;
+        self.stage(&json)?;
+        self.publish()?;
+        self.lock.set_len(0)
+    }
+
+    fn stage(&self, json: &[u8]) -> io::Result<()> {
         let temp = self.store.temp();
-        let json = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
         let mut out = private_file().write(true).create_new(true).open(&temp)?;
-        out.write_all(&json)?;
-        out.sync_all()?;
-        drop(out);
-        rename_retrying(&temp, &path)?;
+        out.write_all(json)?;
+        out.sync_all()
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        rename_retrying(&self.store.temp(), &self.store.path())?;
         sync_dir(&self.store.dir)
     }
 }

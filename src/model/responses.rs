@@ -1593,8 +1593,6 @@ pub struct Client<C> {
     /// Each request fails with the error of a bad one.
     url: Result<Url, BadUrl>,
     credentials: C,
-    /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
-    refreshing: Mutex<()>,
     timing: Timing,
     /// Sent with each request, so the provider routes a thread's requests to the machine that
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
@@ -1641,7 +1639,6 @@ impl<C: Credentials> Client<C> {
             http,
             url: Url::parse(url.as_ref()),
             credentials,
-            refreshing: Mutex::new(()),
             timing,
             session: None,
             api: Api::ChatGpt,
@@ -1800,11 +1797,15 @@ impl<C: Credentials> Client<C> {
             match failure.next {
                 Next::Refresh if renewable => {
                     renewable = false;
-                    token = self.refresh(&token).await.map_err(|error| ModelError {
-                        before_stream: !reached,
-                        unsent: (!sent).then_some(Unsent::Way),
-                        ..error
-                    })?;
+                    token = self
+                        .credentials
+                        .refresh(&token)
+                        .await
+                        .map_err(|error| ModelError {
+                            before_stream: !reached,
+                            unsent: (!sent).then_some(Unsent::Way),
+                            ..error
+                        })?;
                 }
                 Next::Retry(asked) if retries < self.timing.max_retries => {
                     let asks = asked.is_some() || failure.error.class == ErrorClass::RateLimit;
@@ -1824,17 +1825,6 @@ impl<C: Credentials> Client<C> {
                 _ => return Err(failure.error),
             }
         }
-    }
-
-    /// A new token after `failed` got a 401. One refresh of this client runs at a time, and a
-    /// request that waited for it uses the token it made.
-    async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
-        let _one_at_a_time = self.refreshing.lock().await;
-        let current = self.credentials.token().await?;
-        if current != failed {
-            return Ok(current);
-        }
-        self.credentials.refresh(failed).await
     }
 
     /// Sends the request once. When that fails before the whole request went out, an image that was
