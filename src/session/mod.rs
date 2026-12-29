@@ -18,8 +18,7 @@
 //!   says that something else changed the item.
 //! - `prune::prune_if_due` runs when `cielr acp` starts, after it answered `initialize`, so
 //!   the answer stays within its 20 ms budget. `prune::delete` serves `cielr sessions delete`,
-//!   and the ACP layer uses it to delete the header-only log of a `session/new` that a fork
-//!   replaced.
+//!   and `prune::delete_placeholder` checks the log of a `session/new` a fork replaced.
 //!
 //! Every function here does blocking file work, and `History::lock` sleeps while it waits.
 //! Callers on the runtime run them with `spawn_blocking`. The image budget of the history

@@ -266,7 +266,9 @@ impl<E: Engine + 'static> Agent<E> {
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
                 drop(tasks::spawn_blocking(move || {
-                    prune::prune_if_due(&home, SystemTime::now())
+                    if let Err(error) = prune::prune_if_due(&home, SystemTime::now()) {
+                        eprintln!("{NAME}: could not finish pruning old sessions: {error}");
+                    }
                 }));
             }
             ClientRequest::NewSession(new) => {
@@ -576,7 +578,9 @@ impl<E: Engine + 'static> Agent<E> {
             let _ = session.thread.close().await;
         }
         let home = self.home.clone();
-        blocking(move || prune::delete(&home, &id)).await.ok();
+        blocking(move || prune::delete_placeholder(&home, &id))
+            .await
+            .ok();
     }
 
     /// Forgets that session `id` is the unprompted one. Returns whether it was.
@@ -690,6 +694,8 @@ impl<E: Engine + 'static> Agent<E> {
     ) -> Result<(Rc<Session<E::Thread>>, bool), Failure> {
         let open = self.sessions.borrow().get(id).cloned();
         if let Some(session) = open {
+            let paths = Paths::new(&self.home, id)?;
+            blocking(move || history::mark_used(&paths)).await?;
             return Ok((session, true));
         }
         // The cwd is the thread's own, from its log, so the catalog is read once it is known.

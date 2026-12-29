@@ -20,7 +20,7 @@ use super::record::{
     ToolResult, ended_at, is_known_kind, start_kind,
 };
 use super::sum::Sum;
-use super::{Error, Paths, private_dir, private_file, sync_dir};
+use super::{Error, Paths, private_dir, private_file, prune, sync_dir};
 use crate::auth::store::rename_retrying;
 use crate::cached;
 use crate::limits::{self, LOG_READ_BYTES};
@@ -315,7 +315,8 @@ impl<B: Body> History<B> {
         let read = || Self::read_all(paths.clone(), LogReader::open(&paths)?, interrupted);
         // Another process may have cut a partial last line off between 2 reads of the first try.
         let mut history = read().or_else(|_| read())?;
-        history.log = None;
+        mark_used(&paths)?;
+        history.seen = history.log.take().and_then(|log| stamp(&log.file).ok());
         Ok(history)
     }
 
@@ -407,8 +408,8 @@ impl<B: Body> History<B> {
             next_seq: reader.next.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.next.offset,
+            seen: stamp(&reader.file).ok(),
             log: Some(Arc::new(LogFile::new(paths.log(), reader.file))),
-            seen: None,
             paths,
             interrupted,
         };
@@ -418,12 +419,6 @@ impl<B: Body> History<B> {
         history.push(results, &lines, history.whole_len);
         history.unwritten = lines;
 
-        // Pruning reads the log's modified time as the session's last use. Best effort: a
-        // failure only makes the session look older.
-        if let Ok(file) = File::options().write(true).open(history.paths.log()) {
-            let _ = file.set_modified(SystemTime::now());
-            history.seen = stamp(&file).ok();
-        }
         Ok(history)
     }
 
@@ -760,6 +755,26 @@ impl Ahead<'_> {
 /// the file.
 pub fn read_header(home: &Path, id: &str) -> Result<Header, Error> {
     LogReader::open(&Paths::new(home, id)?).map(|(_, header)| header)
+}
+
+/// Reopen by name under the prune guard. An earlier handle can still read a deleted log.
+pub fn mark_used(paths: &Paths) -> Result<(), Error> {
+    let path = paths.log();
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+        };
+        options.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+    }
+    once_unlocked(|| {
+        let _guard = prune::retention_lock(&paths.dir)?;
+        options.open(&path)?.set_modified(SystemTime::now())
+    })
+    .map_err(|error| unreadable(&path, &error))
 }
 
 fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
