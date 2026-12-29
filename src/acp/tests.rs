@@ -2177,6 +2177,42 @@ fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
 }
 
 #[test]
+fn reviews_show_only_visible_options_of_answered_and_waiting_forms() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let form = |header| {
+            json!({"name": "ask_user", "arguments": {
+            "questions": [question(header, &["internal_a", "internal_b"], false, false)]}})
+        };
+        let replies = vec![
+            calls_reply(
+                0,
+                json!([form("First"), write_text(".hidden", "hi"), form("Next")]),
+            ),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Do it.")]).await;
+        for _ in 0..2 {
+            let form = acp
+                .next_where(|line| line["method"] == "elicitation/create")
+                .await;
+            let answer = json!({"action": "accept", "content": {"q1": "internal_a"}});
+            acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+                .await;
+        }
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        assert!(!review.contains("internal_"), "{review}");
+        assert_eq!(review.matches("INTERNAL_B").count(), 2, "{review}");
+        assert!(review.contains("Which Next?"), "{review}");
+        assert_eq!(ask_user_output(&server, 2), "First: internal_a");
+    });
+}
+
+#[test]
 fn the_reviewer_reads_prompts_and_answers_in_the_order_they_were_sent() {
     let scratch = Scratch::new();
     run(LIMIT, async {

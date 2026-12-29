@@ -118,8 +118,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             let id = call.call_id.clone();
             let order_base = lock(&thread.log).order_base;
-            let read =
-                move |history: &History| ReviewContext::read(history, order_base, &queued, &id);
+            let calls = self.calls.get();
+            let read = move |history: &History| {
+                ReviewContext::read(history, order_base, &queued, &id, calls)
+            };
             let Ok(mut seen) = thread.read_log(read).await else {
                 return Reviewed::blocked(UNREADABLE_LOG);
             };
@@ -295,6 +297,7 @@ impl ReviewContext {
         order_base: u64,
         queue: &[Asked],
         call_id: &str,
+        count: usize,
     ) -> io::Result<ReviewContext> {
         let prefix = history.read_prefix()?;
         let instructions = (prefix.as_deref())
@@ -316,7 +319,7 @@ impl ReviewContext {
             .collect();
         asked.reverse();
 
-        let calls = turn_calls(entries);
+        let calls = turn_calls(entries, count);
         let pending = (calls.iter()).position(|call| call.call_id == call_id);
         let pending = pending.unwrap_or(calls.len());
         let read = |call: &TurnCall<'_>| call.read(history).transpose();
@@ -395,8 +398,11 @@ impl TurnCall<'_> {
     }
 }
 
-/// The calls since the last `turn_end`, also the ones that compactions cut away, oldest first.
-fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
+/// Only this turn's calls, including those a compaction cut away, oldest first.
+fn turn_calls(entries: &[Entry], count: usize) -> Vec<TurnCall<'_>> {
+    if count == 0 {
+        return Vec::new();
+    }
     let start = (entries.iter())
         .rposition(|entry| matches!(entry.record, Record::TurnEnd(_)))
         .map_or(0, |end| end + 1);
@@ -405,7 +411,7 @@ fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
         let (call_id, rejected, source) = match &entry.record {
             Record::ToolCall(call) => (&call.call_id, false, CallSource::Item(&call.item)),
             Record::Acted(acted) => {
-                let mut known = calls.iter_mut();
+                let mut known = calls.iter_mut().rev();
                 if let Some(known) = known.find(|known| known.call_id == acted.call_id) {
                     known.rejected = acted.rejected;
                     continue;
@@ -421,12 +427,14 @@ fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
             source,
         });
     }
+    // A crash leaves calls after the last turn_end that belong only to replay.
+    calls.drain(..calls.len().saturating_sub(count));
     calls
 }
 
 /// What the reviewer still sees of the running turn's calls before `cut`, for a compaction.
-pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Record>> {
-    let calls = turn_calls(history.entries());
+pub(super) fn acted_before(history: &History, cut: usize, count: usize) -> io::Result<Vec<Record>> {
+    let calls = turn_calls(history.entries(), count);
     let mut acted = (calls.iter().rev())
         .filter_map(|call| Some((call.index, call.read(history).transpose()?)))
         .take(REVIEW_OTHER_ACTIONS)
@@ -478,9 +486,9 @@ mod tests {
             call("c", json!({"type": "unheard_of", "call_id": "c"})),
         ]);
 
-        let kept = acted_before(&history, history.entries().len()).unwrap();
+        let kept = acted_before(&history, history.entries().len(), 3).unwrap();
         assert!(matches!(&*kept, [Record::Acted(acted)] if acted.call_id == "b"));
-        let seen = ReviewContext::read(&history, 0, &[], "d").unwrap();
+        let seen = ReviewContext::read(&history, 0, &[], "d", 3).unwrap();
         assert_eq!(seen.actions.len(), 1);
     }
 }

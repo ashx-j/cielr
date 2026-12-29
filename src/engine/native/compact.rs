@@ -114,7 +114,7 @@ fn ends(entries: &[Entry], cut: usize, read: usize) -> Option<Ends> {
 }
 
 impl Rest {
-    fn read(history: &History, cut: usize, all_images: bool) -> io::Result<Rest> {
+    fn read(history: &History, cut: usize, all_images: bool, calls: usize) -> io::Result<Rest> {
         let entries = history.entries();
         let last_round = match all_images {
             true => entries.len(),
@@ -130,7 +130,7 @@ impl Rest {
             .collect::<io::Result<Vec<Record>>>()?;
         Ok(Rest {
             tail,
-            acted: acted_before(history, cut)?,
+            acted: acted_before(history, cut, calls)?,
             changed,
             in_prefix: prefix_offers(history.read_prefix()?.as_deref()),
             read: entries.len(),
@@ -283,6 +283,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let keep = compaction::budget(self.window()).keep;
         let asked = reason == "request";
         let cancel = self.cancel.clone();
+        let calls = self.calls.get();
         let plan = move |history: &History| {
             let plan = match compaction::plan(history, keep, &cancel)? {
                 None if asked && has_result_images(history.entries()) => {
@@ -290,7 +291,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
                 plan => Ok(plan),
             }?;
-            plan.map(|plan| Ok((Rest::read(history, plan.cut, asked)?, plan)))
+            plan.map(|plan| Ok((Rest::read(history, plan.cut, asked, calls)?, plan)))
                 .transpose()
         };
         let plan = self.uninterrupted(self.thread.read_log(plan)).await;

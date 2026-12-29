@@ -503,11 +503,52 @@ impl<'de> Deserialize<'de> for Lines {
 #[serde(rename_all = "snake_case")]
 pub enum Subject {
     /// The file a `write` or `edit` lands in, symlinks followed.
-    File(#[serde(serialize_with = "as_text")] PathBuf),
+    File(
+        #[cfg_attr(unix, serde(with = "file_subject"))]
+        #[cfg_attr(not(unix), serde(serialize_with = "as_text"))]
+        PathBuf,
+    ),
     /// The command text of a `bash` call.
     Command(String),
     /// Any other call, as its tool's name and its arguments.
     Other(String),
+}
+
+#[cfg(unix)]
+mod file_subject {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    use base64::Engine as _;
+
+    use super::{BASE64, Deserialize, Deserializer, Path, PathBuf, Serialize, Serializer, de};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        Text(PathBuf),
+        Native { unix: String },
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => File::Native {
+                unix: BASE64.encode(path.as_os_str().as_bytes()),
+            }
+            .serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        match File::deserialize(deserializer)? {
+            File::Text(path) => Ok(path),
+            File::Native { unix } => {
+                let bytes = BASE64.decode(unix).map_err(de::Error::custom)?;
+                Ok(OsString::from_vec(bytes).into())
+            }
+        }
+    }
 }
 
 /// A log line is UTF-8, so a path that is not loses the bytes that are not.
