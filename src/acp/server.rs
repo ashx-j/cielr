@@ -588,7 +588,7 @@ impl<E: Engine + 'static> Agent<E> {
     async fn resume(self: Rc<Self>, request: RequestId, id: SessionId<'static>, servers: Servers) {
         let activated = async {
             let _reserved = self.reserve(&id.0).await;
-            let (session, was_open) = self.activate(&id.0).await?;
+            let (session, was_open) = self.activate(&id.0, false).await?;
             session.activated(was_open, servers);
             let used = match self.peer.client.get().ciel {
                 true => 0,
@@ -617,7 +617,7 @@ impl<E: Engine + 'static> Agent<E> {
             if !blocking(move || is_same_folder(&folders.0, &folders.1)).await {
                 return Err(Unloaded::OtherFolder(own));
             }
-            let (session, was_open) = self.activate(&id.0).await?;
+            let (session, was_open) = self.activate(&id.0, true).await?;
             let quiet = session.quiet()?;
             session.activated(was_open, servers);
             drop(reserved);
@@ -687,9 +687,13 @@ impl<E: Engine + 'static> Agent<E> {
     async fn activate(
         self: &Rc<Self>,
         id: &str,
+        replay: bool,
     ) -> Result<(Rc<Session<E::Thread>>, bool), Failure> {
         let open = self.sessions.borrow().get(id).cloned();
         if let Some(session) = open {
+            if !replay {
+                session.thread.check_images().await?;
+            }
             return Ok((session, true));
         }
         // The cwd is the thread's own, from its log, so the catalog is read once it is known.
@@ -697,7 +701,11 @@ impl<E: Engine + 'static> Agent<E> {
             let (home, route) = (self.home.clone(), self.route);
             blocking(move || Models::read(&home, route)).await
         };
-        let thread = (self.engine).resume(id, fallback_settings(&models)).await?;
+        let fallback = fallback_settings(&models);
+        let thread = match replay {
+            true => self.engine.load(id, fallback).await?,
+            false => self.engine.resume(id, fallback).await?,
+        };
         let (cwd, homes) = (thread.cwd().to_owned(), self.homes.clone());
         let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
         let route = RouteRead {

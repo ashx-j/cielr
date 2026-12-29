@@ -97,6 +97,11 @@ pub trait Engine {
     /// `fallback` gives the settings of a thread that never had a prompt, whose log holds none.
     async fn resume(&self, id: &str, fallback: Settings) -> Result<Self::Thread, Failure>;
 
+    /// A replay can show a text placeholder for an image the next model request would need.
+    async fn load(&self, id: &str, fallback: Settings) -> Result<Self::Thread, Failure> {
+        self.resume(id, fallback).await
+    }
+
     /// A new thread holding `source`'s history up to the end of `turn`, or of its last finished
     /// turn (`session/fork`). `thread` names the new id and cwd, and its settings are those of
     /// a source that never had a prompt. The fork takes the source's model and thinking level,
@@ -120,6 +125,10 @@ pub trait Thread {
     /// The client resumed the thread again while it is open here. A native thread reads its log
     /// again before its next turn, because something else may have changed it.
     fn resumed(&self) {}
+
+    async fn check_images(&self) -> Result<(), Failure> {
+        Ok(())
+    }
 
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
     /// message waits, the user interrupts, or a request fails. At most one turn runs at a time.

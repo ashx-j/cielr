@@ -1095,6 +1095,47 @@ fn a_log_that_cannot_be_read_fails_session_missing_naming_the_file() {
 }
 
 #[test]
+fn a_fork_requires_each_image_through_the_selected_turn() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            Record::Assistant(raw(json!({"blob": "not-an-image"}))),
+            turn_end("t1"),
+            image("1.png"),
+            image("2.png"),
+            turn_end("t2"),
+        ];
+        let (source, mut writer) = session(&home, "src", records);
+        let copy = |id, turn| {
+            fork(
+                &home,
+                "src",
+                header(id),
+                turn,
+                ForkCopy::History,
+                interrupted,
+            )
+        };
+        let early = copy("early", Some("t1")).unwrap();
+        assert!(!early.paths().blobs().exists());
+        let fk = Paths::new(&home, "fk").unwrap();
+        let blobs = source.paths().blobs();
+        for missing in [blobs.clone(), blobs.join("2.png")] {
+            let Err(Error::Missing(message)) = copy("fk", None) else {
+                panic!("forked with a missing image");
+            };
+            assert!(
+                message.contains(&missing.display().to_string()),
+                "{message}"
+            );
+            assert!(!fk.log().exists() && !fk.blobs().exists());
+            writer.write_blob(b"png", "png").unwrap();
+        }
+        copy("fk", None).unwrap();
+    });
+}
+
+#[test]
 fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
@@ -1519,6 +1560,44 @@ fn images_that_cannot_all_be_stored_leave_no_file() {
         assert!(writer.images().store(images.into_iter()).is_err());
         let blobs = history.paths().blobs();
         assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn a_fork_links_an_inherited_image_after_recovery_removes_an_orphan() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            image("1.png"),
+            turn_end("t1"),
+            compaction(vec![user("summary")]),
+            turn_end("t2"),
+            image("2.png"),
+        ];
+        let (source, mut writer) = session(&home, "src", records);
+        for _ in 0..3 {
+            writer.write_blob(b"png", "png").unwrap();
+        }
+        let blobs = source.paths().blobs();
+        drop((source, writer));
+        let mut history = History::<LogItem>::load(&home, "src", interrupted).unwrap();
+        let writer = history.lock().unwrap();
+        writer.recover_images(&history).unwrap();
+        assert!(blobs.join("1.png").exists());
+        assert!(blobs.join("2.png").exists());
+        assert!(!blobs.join("3.png").exists());
+        drop((writer, history));
+        let copy = |source, id, turn| {
+            let copy = ForkCopy::History;
+            fork(&home, source, header(id), turn, copy, interrupted).unwrap()
+        };
+        drop(copy("src", "fork", None));
+        delete(&home, "src").unwrap();
+        let inherited = copy("fork", "earlier", Some("t1"));
+        assert_eq!(
+            fs::read(inherited.paths().blobs().join("1.png")).unwrap(),
+            b"png"
+        );
     });
 }
 

@@ -2,7 +2,6 @@
 //! events its turns reported. The log holds what the model read, so this puts the user's messages in
 //! and leaves cielR's own notes to the model out.
 
-use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +18,7 @@ use crate::limits::{IMAGE_MAX_BYTES, REPLAY_READ_BYTES};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt::environment;
-use crate::session::history::Records;
+use crate::session::history::{Records, open_image};
 use crate::session::lock;
 use crate::session::record::{
     Asked, Compaction, Entry, ExitReason, INTERRUPTED, Record, ToolResult,
@@ -536,30 +535,11 @@ fn diffs(input: &Input, cwd: &Path) -> Vec<FileDiff> {
 /// The image `blob` of the thread whose images are in `folder`. A changed log or folder may lead to
 /// any other file, so it takes only a plain file there, no larger than an image may be.
 fn read_image(folder: &Path, blob: &str) -> io::Result<Vec<u8>> {
-    let refused = || io::Error::from(io::ErrorKind::InvalidInput);
-    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'.';
-    if !blob.bytes().all(is_name) || !fs::symlink_metadata(folder)?.is_dir() {
-        return Err(refused());
-    }
-    let mut options = File::options();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    );
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    );
-    let file = options.read(true).open(folder.join(blob))?;
-    if !file.metadata()?.is_file() {
-        return Err(refused());
-    }
+    let file = open_image(folder, blob)?;
     let mut bytes = Vec::new();
     (file.take(IMAGE_MAX_BYTES as u64 + 1)).read_to_end(&mut bytes)?;
     match bytes.len() > IMAGE_MAX_BYTES {
-        true => Err(refused()),
+        true => Err(io::ErrorKind::InvalidInput.into()),
         false => Ok(bytes),
     }
 }

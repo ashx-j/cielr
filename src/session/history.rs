@@ -1,6 +1,7 @@
 //! A thread's history, read from its log, and the `LogWriter` that appends to it. Memory holds what
 //! the engine looks at between requests. The request items of a native thread stay in the log.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::mem;
@@ -16,8 +17,8 @@ use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
 use super::record::{
-    Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, ended_at, is_known_kind, start_kind,
+    Body, Entry, Header, IMAGE_KEY, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Of, Peek,
+    Record, ToolCall, ToolResult, ended_at, image_names, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -1020,10 +1021,104 @@ impl LogWriter {
         &self.images
     }
 
+    /// A killed turn can leave images behind before it writes a message. Older turns remain
+    /// forkable, so check the compacted part of the log before removing any file.
+    pub fn recover_images(&self, history: &History<LogItem>) -> Result<(), Error> {
+        let dir = &self.images.dir;
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Ok(());
+        }
+        let mut unused = HashSet::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some((number, "png" | "jpeg" | "gif" | "webp")) = name.split_once('.')
+                && !number.starts_with('0')
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && number.parse::<u64>().is_ok()
+                && entry.file_type()?.is_file()
+            {
+                unused.insert(name);
+            }
+        }
+        for item in history
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.record.item())
+        {
+            for name in item.image_files() {
+                unused.remove(name);
+            }
+        }
+        if !unused.is_empty()
+            && let Some(first) = history.entries().first()
+            && matches!(first.record, Record::Compaction(_))
+        {
+            let (mut reader, _) = LogReader::open(history.paths())?;
+            while let Some(peek) = reader.next()? {
+                if peek.seq >= first.seq {
+                    break;
+                }
+                reader.visit_images(|name| {
+                    unused.remove(&name);
+                })?;
+            }
+        }
+        // A torn append that resisted truncation may contain whole message lines.
+        if !unused.is_empty()
+            && self.log.file.metadata()?.len() == self.committed
+            && !history.is_replaced(self)
+        {
+            for name in unused {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn write_blob(&mut self, bytes: &[u8], extension: &str) -> io::Result<String> {
         let names = self.images.store([(bytes, extension)].into_iter())?;
         Ok(names.into_iter().next().expect("it stored 1 image"))
+    }
+}
+
+/// A stored image must be a plain file in the thread's own folder.
+pub fn open_image(folder: &Path, blob: &str) -> io::Result<File> {
+    let refused = || io::Error::from(io::ErrorKind::InvalidInput);
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'.';
+    if !blob.bytes().all(is_name) || !fs::symlink_metadata(folder)?.is_dir() {
+        return Err(refused());
+    }
+    let mut options = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.read(true).open(folder.join(blob))?;
+    if !file.metadata()?.is_file() {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+impl Paths {
+    pub fn image(&self, name: &str) -> Result<File, Error> {
+        let folder = self.blobs();
+        open_image(&folder, name).map_err(|error| {
+            Error::Missing(format!(
+                "cannot read image {}: {error}",
+                folder.join(name).display()
+            ))
+        })
     }
 }
 
@@ -1290,6 +1385,17 @@ impl LogReader {
     /// The line `next` returned, read whole.
     pub(super) fn entry(&self) -> Result<Entry<&RawValue>, Error> {
         serde_json::from_slice(self.line()).map_err(|_| self.bad_line())
+    }
+
+    pub(super) fn visit_images(&self, mut visit: impl FnMut(String)) -> Result<(), Error> {
+        if memchr::memmem::find(self.line(), IMAGE_KEY.as_bytes()).is_some() {
+            self.entry()?.record.map(|of, item| {
+                if matches!(of, Of::Message | Of::Result(_)) {
+                    image_names(item.get()).into_iter().for_each(&mut visit);
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Goes back to `to`, as if no line had been read since. Frees a buffer that grew for a long
