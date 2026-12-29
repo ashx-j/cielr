@@ -550,8 +550,11 @@ impl Credentials for FakeCredentials {
         Box::new(move || token.map(Stored::new))
     }
 
-    async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
+    async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        if *self.token.borrow() != failed {
+            return self.token().await;
+        }
         if self.signed_out == SignedOut::AtRefresh {
             return Err(Self::signed_out_error());
         }

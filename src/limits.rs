@@ -254,6 +254,9 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
+/// How often a token refresh tries the sign-in lock while another writer holds it.
+pub const AUTH_LOCK_POLL: Duration = Duration::from_millis(20);
+
 /// A request reads the sign-in file again when it was read longer ago than this, since another
 /// process may have changed it.
 pub const STORED_SIGN_IN_MAX_AGE: Duration = Duration::from_millis(10);

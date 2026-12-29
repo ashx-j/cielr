@@ -37,6 +37,7 @@ pub(crate) fn offline_sources() -> Sources {
             token: closed.clone(),
             discovery: closed,
         },
+        oauth_timeout: limits::OAUTH_REQUEST_TIMEOUT,
     }
 }
 
@@ -677,6 +678,94 @@ fn a_refresh_ends_at_its_deadline() {
     assert!(!home.join("status").join("chatgpt.json").exists());
 }
 
+fn renewable_sign_in(home: &Path, expires_at: u64) {
+    sign_in(home, PLAN_USE);
+    let store = Store::new(home).lock().unwrap();
+    let mut file = store.read().unwrap();
+    let registration = &mut file.chatgpt.as_mut().unwrap().registrations[0];
+    let tokens = registration.tokens.as_mut().unwrap();
+    tokens.refresh_token = Some(Secret::new("refresh-0"));
+    tokens.expires_at = expires_at;
+    store.write(&file).unwrap();
+}
+
+#[test]
+fn a_status_timeout_stops_waiting_for_the_sign_in_lock() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    renewable_sign_in(&home, 0);
+    let held = Store::new(&home).lock().unwrap();
+    let fake = FakeOAuth::start();
+    let sources = Sources {
+        oauth: fake.endpoints(),
+        oauth_timeout: Duration::from_secs(2),
+        ..offline_sources()
+    };
+    let within = Duration::from_millis(250);
+    let (done, wait) = std::sync::mpsc::channel();
+    let path = home.clone();
+    let worker = std::thread::spawn(move || {
+        let result = super::refresh_within(
+            &path,
+            Route::ChatGpt,
+            &ClaudeEnv::default(),
+            &sources,
+            within,
+            super::Cause::Asked,
+        );
+        let _ = done.send(result);
+    });
+    let result = wait.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    worker.join().unwrap();
+    assert!(
+        result
+            .unwrap()
+            .unwrap_err()
+            .contains("did not finish within")
+    );
+    assert!(fake.token_forms().is_empty());
+}
+
+#[test]
+fn status_leaves_a_late_401_and_the_old_cache_alone() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    renewable_sign_in(&home, u64::MAX);
+    let fake = FakeOAuth::start();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            models_answer(vec![listed("first")]),
+            Reply::status(401, &[], "{}"),
+        ])
+        .await;
+        let sources = Sources {
+            oauth: fake.endpoints(),
+            ..sources(&server)
+        };
+        let claude = ClaudeEnv::default();
+        let old = refresh_route(&home, Route::ChatGpt, claude.clone(), sources.clone()).await;
+        let path = home.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            super::refresh_within(
+                &path,
+                Route::ChatGpt,
+                &ClaudeEnv::default(),
+                &sources,
+                Duration::from_secs(1),
+                super::Cause::Asked,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("too little time"), "{error}");
+        assert_eq!(server.seen().len(), 2);
+        assert!(fake.token_forms().is_empty());
+        assert_eq!(status(&home, Route::ChatGpt, &claude), old);
+    });
+}
+
 /// OpenAI replaced the token when it answered. The old one is spent.
 #[test]
 fn a_refresh_that_ends_at_its_deadline_saves_a_token_on_its_way() {
@@ -684,18 +773,10 @@ fn a_refresh_that_ends_at_its_deadline_saves_a_token_on_its_way() {
     let home = scratch.path("home");
     let fake = FakeOAuth::start();
     fake.set_token_delay(Duration::from_millis(800));
-    sign_in(&home, PLAN_USE);
-    {
-        let store = Store::new(&home).lock().unwrap();
-        let mut file = store.read().unwrap();
-        let registration = &mut file.chatgpt.as_mut().unwrap().registrations[0];
-        let tokens = registration.tokens.as_mut().unwrap();
-        tokens.refresh_token = Some(Secret::new("refresh-0"));
-        tokens.expires_at = 0;
-        store.write(&file).unwrap();
-    }
+    renewable_sign_in(&home, 0);
     let sources = Sources {
         oauth: fake.endpoints(),
+        oauth_timeout: Duration::from_secs(2),
         ..offline_sources()
     };
     let within = Duration::from_millis(400);

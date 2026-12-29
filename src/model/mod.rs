@@ -28,10 +28,8 @@ pub mod testkit;
 /// fake.
 ///
 /// The client calls `token` before each request. After a 401 it calls `refresh` with the token
-/// that failed, at most once per request, and never twice at once: concurrent 401s wait for the
-/// first refresh and reuse its token (`responses::Client::send`). Each thread has its own client,
-/// so the implementation guards the refresh between clients and processes itself, under the lock
-/// of the sign-in file.
+/// that failed, at most once per request. Concurrent 401s reach the implementation together so
+/// it can share the outcome under the sign-in lock, also between clients and processes.
 pub trait Credentials {
     /// The token to send now. An implementation refreshes first when the token expires within
     /// 60 s. Fails with class `auth` when the route or the thread's registration is signed out.
