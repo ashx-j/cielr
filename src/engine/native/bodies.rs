@@ -136,7 +136,7 @@ fn kind(record: &Record<LogItem>) -> Option<Kind> {
 
 /// Whether a `config` record is a change to a thinking level the model takes. The API refuses a
 /// request that holds any other level, so one from before a model change would block the thread.
-fn is_taken_level(body: &RawValue, takes: &impl Fn(&str) -> bool) -> bool {
+pub(in crate::engine) fn is_taken_level(body: &RawValue, takes: &impl Fn(&str) -> bool) -> bool {
     serde_json::from_str::<ConfigBody>(body.get())
         .is_ok_and(|config| config.reasoning.is_some_and(|to| takes(&to.effort)))
 }

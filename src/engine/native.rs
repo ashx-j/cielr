@@ -86,6 +86,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
+pub(super) use self::bodies::is_taken_level;
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
     interrupted_result, logged_offers, message_body, output_record, prefix_body, result_record,
@@ -99,8 +100,8 @@ use super::log::{
 };
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink,
-    Steer, Stop, Thread, ToolCall, ToolSet, background, compaction, lands_in, new_id, of_route,
-    on_heap, restore,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, on_heap,
+    restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -690,7 +691,7 @@ impl LastUsed {
         let front = prefix.and_then(|prefix| encode_front(&prefix, want, None, api).ok());
         Ok(LastUsed {
             at: LastUsed::end(history),
-            used: front.map_or(0, |front| compact::estimated(history, &front)),
+            used: front.map_or(0, |front| compact::estimated(history, &front, api)),
             used_seq: last_seq(history),
         })
     }
@@ -840,7 +841,7 @@ impl<C: Credentials> NativeThread<C> {
     async fn lock_log(&self) -> Result<(bool, bool), Failure> {
         let known = self.state.borrow().logged.prefix.clone();
         let resumed = self.resumed.take();
-        let (logged, latest, rejections, reported, end, replaced) = self
+        let (logged, latest, rejections, reported, replaced) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -852,7 +853,6 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     Rejections::read(history.entries()),
                     LastUsed::reported(history),
-                    LastUsed::end(history),
                     (log.writer.as_ref()).is_some_and(|writer| history.is_replaced(writer)),
                 ))
             })
@@ -864,7 +864,8 @@ impl<C: Credentials> NativeThread<C> {
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
-        let is_estimate = reported.is_none() && end > state.used_seq;
+        // A real result can replace an interrupted one at the same sequence number.
+        let is_estimate = reported.is_none() && state.logged.prefix.is_some();
         if let Some(last) = reported.filter(|last| last.at > state.used_seq) {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
@@ -1241,6 +1242,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             }
             (state.used, state.used_seq)
         };
+        let api = self.shared.config.api;
         self.with_log(move |log| {
             if !log.is_current() {
                 return 0;
@@ -1252,7 +1254,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 None if LastUsed::end(history) > used_seq => return 0,
                 _ => (used, used_seq),
             };
-            used + compaction::estimate_after(history.entries(), used_seq)
+            used + compact::since(history, used_seq, api, |_| true)
         })
         .await
     }
@@ -1632,10 +1634,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             fit = Fit::Unchecked;
             let Finished {
                 items,
+                input_reported,
                 usage,
                 status,
             } = finished;
-            let used = usage.uncached_input + usage.cached_input + usage.output;
+            let used = if input_reported {
+                usage.uncached_input + usage.cached_input + usage.output
+            } else {
+                let prefix = match thread.state.borrow().used {
+                    0 => front.bytes.len() as u64 / 4,
+                    _ => 0,
+                };
+                let output = match usage.output {
+                    0 => items.iter().map(|item| item.get().len() as u64 / 4).sum(),
+                    tokens => tokens,
+                };
+                prefix + self.context() + output
+            };
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
@@ -2206,6 +2221,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    fn accepted_levels(&self) -> impl Fn(&str) -> bool + '_ {
+        let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
+        let efforts = self.sink.efforts();
+        move |level| has_level && takes_level(efforts, level)
+    }
+
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when the model began an item, also one it shows nothing of, if the request did
     /// not finish.
@@ -2219,9 +2240,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let model_began = Cell::new(false);
         let result = {
-            let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
-            let efforts = self.sink.efforts();
-            let takes = |level: &str| has_level && takes_level(efforts, level);
+            let takes = self.accepted_levels();
             let blobs = self.thread.paths.blobs();
             let api = self.thread.shared.config.api;
             let mut items = Items::of(&lock(&self.thread.log).history, api, takes);

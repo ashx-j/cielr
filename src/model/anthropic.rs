@@ -906,6 +906,7 @@ impl Message {
             "message_stop" => {
                 let items = std::mem::take(items);
                 Ok(Heard::Finished(Finished {
+                    input_reported: self.usage.input_tokens.is_some(),
                     usage: self.usage.total(),
                     status: match self.stop_reason.take().as_deref() {
                         // Sent back as it is, the model goes on. Without a block there is nothing

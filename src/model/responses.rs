@@ -867,6 +867,8 @@ pub struct Finished {
     /// The output items, each the provider's JSON byte for byte. The engine logs them and
     /// sends them back as `InputItem::Raw`. Read one with `view`.
     pub items: Vec<Box<RawValue>>,
+    /// Only a reported input size can replace the thread's context estimate.
+    pub input_reported: bool,
     pub usage: Usage,
     pub status: Status,
 }
@@ -1188,6 +1190,10 @@ impl Stream {
                 }
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
+                    input_reported: response
+                        .usage
+                        .as_ref()
+                        .is_some_and(|u| u.input_tokens.is_some()),
                     usage: response.usage.map(Usage::from).unwrap_or_default(),
                     status: if status == "incomplete" || event.kind == "response.incomplete" {
                         Status::Incomplete {

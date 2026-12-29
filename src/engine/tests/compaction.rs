@@ -528,6 +528,110 @@ fn an_overflowing_summary_request_summarizes_the_older_half_first() {
 }
 
 #[test]
+fn each_summary_uses_the_current_level_and_the_models_cache_key() {
+    for (model, key) in [("gpt-5.5", true), ("gpt-5.6-sol", false)] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 100),
+                answer("Two.", 100),
+                overflow(),
+                answer("OLDER", 100),
+                answer("NEWER", 100),
+                answer("Three.", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            thread.set_model(model);
+            let sink = Recorder::with(272_000, |event| {
+                if let Event::Compaction {
+                    state: CompactionState::InProgress,
+                    ..
+                } = event
+                {
+                    thread.set_effort(Some("low"));
+                }
+            });
+            for text in ["first", "second"] {
+                assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+            }
+            let focus = "keep this focus".repeat(4096);
+            assert_eq!(
+                thread.compact(Some(&focus), &sink).await.result,
+                Ok(Stop::EndTurn)
+            );
+            assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+            let log = fs::read_to_string(log_path(&scratch, thread.id())).unwrap();
+            let keys: Vec<String> = log
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter_map(|row| {
+                    row["recovery"]["summary"]["request"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(keys.len(), 3);
+            for (index, level) in [(2, "medium"), (3, "low"), (4, "low"), (5, "low")] {
+                let request: Value = serde_json::from_slice(&body(&server, index)).unwrap();
+                assert_eq!(request["model"], model);
+                assert_eq!(request["reasoning"]["effort"], level);
+                assert_eq!(
+                    request.get("prompt_cache_key"),
+                    key.then(|| json!(thread.id())).as_ref()
+                );
+                if index < 5 {
+                    let text = summary_request(&server, index);
+                    assert!(text.ends_with(&format!("\n\nAdditional focus: {focus}")));
+                    let old_key =
+                        crate::prompt::repeats::hash(&format!("{model}\n{level}\n{text}"));
+                    assert_eq!(keys[index - 2], old_key);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_rebuilt_front_replaces_the_level_changes_in_the_kept_tail() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("SUMMARY", 100),
+            answer("Three.", 100),
+        ])
+        .await;
+        server.take_key();
+        let engine = engine_on(&scratch, server.url(), Api::OpenAi);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        let tail = "t".repeat(81_000);
+        assert_eq!(say(&thread, &tail, &sink).await, Ok(Stop::EndTurn));
+        for level in ["low", "high"] {
+            thread.set_effort(Some(level));
+            thread.log_settings().await.unwrap();
+        }
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(say(&resumed, "third", &sink).await, Ok(Stop::EndTurn));
+        let request: Value = serde_json::from_slice(&body(&server, 3)).unwrap();
+        assert_eq!(request["reasoning"]["effort"], "high");
+        let items = request["input"].as_array().unwrap();
+        assert!(items.iter().any(|item| item["content"][0]["text"] == tail));
+        assert!(
+            items
+                .iter()
+                .all(|item| item["type"] != "configuration_update")
+        );
+    });
+}
+
+#[test]
 fn a_found_tool_is_still_offered_after_a_compaction() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -1026,6 +1130,72 @@ fn the_fixture_thread_compacts_and_continues_with_the_summary_and_the_kept_tail(
         assert!(!after.contains("input_image"), "the images were summarized");
         assert!(after.len() < 200_000, "{}", after.len());
     });
+}
+
+#[test]
+fn a_tool_round_without_usage_estimates_the_context_without_charging_tokens() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let call = super::call("call_1", "ls", json!({}));
+        let completed = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        let server = FakeServer::start(vec![
+            Reply::sse(&[CREATED, &done(&call), completed]),
+            answer("SUMMARY", 100),
+            answer("Listed.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let reports = RefCell::new(Vec::new());
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::Usage { usage, used, .. } = event {
+                reports.borrow_mut().push((*usage, *used));
+            }
+        });
+        assert_eq!(
+            say(&thread, &"x".repeat(1_040_000), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        let (usage, context) = reports.borrow()[0];
+        assert_eq!(usage, crate::model::Usage::default());
+        assert!(context > 260_000, "{context}");
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert!(summary_request(&server, 1).contains("[User]: xxx"));
+        super::output_of(&input(&server, 2), "call_1");
+    });
+}
+
+#[test]
+fn only_settings_sent_to_the_model_can_push_a_request_over_the_limit() {
+    for (api, effort, compact) in [
+        (Api::OpenAi, false, false),
+        (Api::OpenAi, true, true),
+        (Api::ChatGpt, true, false),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            // The next user item adds 19 tokens, reaching the limit exactly.
+            let mut replies = vec![answer("One.", 255_597 - 5)];
+            if compact {
+                replies.push(answer("SUMMARY", 100));
+            }
+            replies.push(answer("Two.", 100));
+            let server = FakeServer::start(replies).await;
+            if api == Api::OpenAi {
+                server.take_key();
+            }
+            let engine = engine_on(&scratch, server.url(), api);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::new(272_000);
+            assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+            thread.set_mode(Mode::Plan);
+            if effort {
+                thread.set_effort(Some("low"));
+            }
+            assert_eq!(say(&thread, "x", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(compactions(&sink.take()).len(), usize::from(compact));
+        });
+    }
 }
 
 #[test]
@@ -2140,6 +2310,44 @@ fn an_interrupted_first_turn_counts_the_system_prompt_and_the_tools() {
         thread.close().await.unwrap();
         let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
         assert!(resumed.used() > 60_000 / 4, "{}", resumed.used());
+    });
+}
+
+#[test]
+fn a_real_result_replacing_an_interrupted_one_counts_at_the_same_sequence() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("big.txt"), "x".repeat(48_000)).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_1", "read", json!({"path":"big.txt"}), 100),
+            answer("Read.", 100),
+            answer("SUMMARY", 100),
+            answer("Done.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(
+            say(&thread, &"p".repeat(1_000_000), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        thread.close().await.unwrap();
+
+        // Resume while the read is open, then let its writer die just after logging the result.
+        let path = log_path(&scratch, thread.id());
+        let log = fs::read_to_string(&path).unwrap();
+        let result = log.find("\"tool_result\":").unwrap();
+        let before = log[..result].rfind('\n').unwrap() + 1;
+        let after = result + log[result..].find('\n').unwrap() + 1;
+        fs::write(&path, &log[..before]).unwrap();
+        let early = engine.resume(thread.id(), settings(None)).await.unwrap();
+        fs::write(&path, &log[..after]).unwrap();
+        let fresh = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert!(early.used() < 255_616 && fresh.used() > 255_616);
+        assert_eq!(say(&early, "next", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert!(summary_request(&server, 2).contains("[User]: ppp"));
     });
 }
 
