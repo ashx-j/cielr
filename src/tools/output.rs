@@ -12,9 +12,10 @@ use std::task::{Context, Poll};
 use memchr::{memchr_iter, memrchr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use super::saved::{self, PendingFile};
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
-use crate::{proc, session, tasks};
+use crate::{proc, tasks};
 
 /// The end of an output a result is made from.
 pub const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
@@ -22,35 +23,36 @@ pub const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
 /// The output file of one command, which takes `COMMAND_OUTPUT_MAX_BYTES`.
 pub struct OutputFile {
     file: tokio::fs::File,
+    pub path: PendingFile,
     pub saved: u64,
-    full: bool,
+    pub failed: bool,
 }
 
 impl OutputFile {
-    /// Makes `dir` (mode 0700) and opens the file at `path` (mode 0600).
-    pub async fn open(dir: &Path, path: &Path) -> Result<OutputFile, String> {
+    /// Makes the folder (mode 0700) and opens a new file (mode 0600).
+    pub async fn open(path: &Path) -> Result<OutputFile, String> {
         let fail = |e: io::Error| format!("Could not create {}: {e}", path.display());
-        let (dir, path) = (dir.to_owned(), path.to_owned());
-        let open = move || {
-            session::private_dir(&dir)?;
-            let mut options = session::private_file();
-            options.write(true).create(true).truncate(true).open(path)
-        };
-        let file = tasks::spawn_blocking(open)
+        let name = path.to_owned();
+        let (file, path) = tasks::spawn_blocking(move || saved::create(&name))
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;
-        Ok(OutputFile {
+        Ok(Self::new(file, path))
+    }
+
+    pub fn new(file: std::fs::File, path: PendingFile) -> Self {
+        OutputFile {
             file: file.into(),
+            path,
             saved: 0,
-            full: false,
-        })
+            failed: false,
+        }
     }
 
     /// Writes what still fits of `bytes` and returns the rest. After a failed write, as on a full
     /// disk or when the system has no room for a thread, the file takes nothing more.
     pub async fn save<'b>(&mut self, bytes: &'b [u8]) -> &'b [u8] {
-        if self.full {
+        if self.failed || self.saved == COMMAND_OUTPUT_MAX_BYTES {
             return bytes;
         }
         let room = COMMAND_OUTPUT_MAX_BYTES - self.saved;
@@ -60,11 +62,10 @@ impl OutputFile {
             Err(error) => Err(error),
         };
         if written.is_err() {
-            self.full = true;
+            self.failed = true;
             return bytes;
         }
         self.saved += keep.len() as u64;
-        self.full = !rest.is_empty();
         rest
     }
 }
@@ -78,8 +79,8 @@ pub enum Order {
 
 /// A command's output pipes, read with 1 buffer.
 pub struct Pipes {
-    stdout: Option<proc::Stdout>,
-    stderr: Option<proc::Stderr>,
+    stdout: Pipe<proc::Stdout>,
+    stderr: Pipe<proc::Stderr>,
     order: Order,
     stderr_first: bool,
     buffer: Vec<u8>,
@@ -89,8 +90,8 @@ impl Pipes {
     /// The pipes of `child`, read up to `size` bytes at once.
     pub fn of(child: &mut proc::Child, size: usize, order: Order) -> Pipes {
         Pipes {
-            stdout: child.stdout.take(),
-            stderr: child.stderr.take(),
+            stdout: Pipe::new(child.stdout.take()),
+            stderr: Pipe::new(child.stderr.take()),
             order,
             stderr_first: false,
             buffer: Vec::with_capacity(size),
@@ -98,7 +99,7 @@ impl Pipes {
     }
 
     pub fn are_closed(&self) -> bool {
-        self.stdout.is_none() && self.stderr.is_none()
+        self.stdout.reader.is_none() && self.stderr.reader.is_none()
     }
 
     /// The next bytes of either pipe. `None` once both are closed. Cancel-safe.
@@ -106,9 +107,9 @@ impl Pipes {
         self.buffer.clear();
         poll_fn(|cx| {
             let buffer = &mut self.buffer;
-            let found = (self.stderr_first && poll_pipe(&mut self.stderr, cx, buffer))
-                || poll_pipe(&mut self.stdout, cx, buffer)
-                || poll_pipe(&mut self.stderr, cx, buffer);
+            let found = (self.stderr_first && self.stderr.poll(cx, buffer))
+                || self.stdout.poll(cx, buffer)
+                || self.stderr.poll(cx, buffer);
             match found || self.are_closed() {
                 true => Poll::Ready(()),
                 false => Poll::Pending,
@@ -120,23 +121,61 @@ impl Pipes {
     }
 }
 
-/// Whether `pipe` gave bytes for the empty `buffer`. Drops it at its end or on an error.
-fn poll_pipe(
-    pipe: &mut Option<impl AsyncRead + Unpin>,
-    cx: &mut Context<'_>,
-    buffer: &mut Vec<u8>,
-) -> bool {
-    let Some(open) = pipe else {
-        return false;
-    };
-    match pin!(open.read_buf(buffer)).poll(cx) {
-        Poll::Ready(Ok(read)) if read > 0 => true,
-        Poll::Ready(_) => {
-            *pipe = None;
-            false
+/// Keep an unfinished UTF-8 character out of the other pipe's output.
+struct Pipe<R> {
+    reader: Option<R>,
+    pending: [u8; 3],
+    len: usize,
+}
+
+impl<R: AsyncRead + Unpin> Pipe<R> {
+    fn new(reader: Option<R>) -> Self {
+        Self {
+            reader,
+            pending: [0; 3],
+            len: 0,
         }
-        Poll::Pending => false,
     }
+
+    fn poll(&mut self, cx: &mut Context<'_>, buffer: &mut Vec<u8>) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        loop {
+            buffer.extend_from_slice(&self.pending[..self.len]);
+            match pin!(reader.read_buf(buffer)).poll(cx) {
+                Poll::Pending => {
+                    buffer.clear();
+                    return false;
+                }
+                Poll::Ready(Ok(0) | Err(_)) => {
+                    self.reader = None;
+                    return !buffer.is_empty();
+                }
+                Poll::Ready(Ok(_)) => {}
+            }
+            self.len = incomplete_suffix(buffer);
+            let end = buffer.len() - self.len;
+            self.pending[..self.len].copy_from_slice(&buffer[end..]);
+            buffer.truncate(end);
+            if end != 0 {
+                return true;
+            }
+        }
+    }
+}
+
+fn incomplete_suffix(bytes: &[u8]) -> usize {
+    for len in 1..=bytes.len().min(3) {
+        let suffix = &bytes[bytes.len() - len..];
+        if !matches!(suffix[0], 0x80..=0xbf) {
+            return match std::str::from_utf8(suffix) {
+                Err(error) if error.error_len().is_none() => len,
+                _ => 0,
+            };
+        }
+    }
+    0
 }
 
 /// Adds `bytes` to the end of an output kept in memory, of which it keeps `TAIL_BYTES`.
@@ -212,11 +251,18 @@ impl Counts {
         let cut = truncate::tail(&decoded, TOOL_RESULT_MAX_LINES, TOOL_RESULT_MAX_BYTES);
         let total_lines = self.newlines + u64::from(self.total > 0 && !self.ends_with_newline);
 
-        let mut text = cut.text.strip_suffix('\n').unwrap_or(cut.text).to_owned();
+        let mut text = match cut.truncated {
+            true => cut.text,
+            false => cut.text.strip_suffix('\n').unwrap_or(cut.text),
+        }
+        .to_owned();
         if !cut.truncated && !lost_front {
             return (text, false);
         }
         let rest = match path {
+            Some(path) if self.total > COMMAND_OUTPUT_MAX_BYTES => {
+                format!("Saved output: {}", path.display())
+            }
             Some(path) => format!("Full output: {}", path.display()),
             None => "The rest could not be saved.".to_owned(),
         };
@@ -227,11 +273,17 @@ impl Counts {
             } else {
                 self.open_line
             };
-            format!(
-                "[Showing last {} of line {total_lines} (line is {}). {rest}]",
-                format_size(cut.text.len()),
-                format_size(line as usize)
-            )
+            let size = format_size(line as usize);
+            if matches!(decoded, std::borrow::Cow::Owned(_)) {
+                format!(
+                    "[Showing the end of line {total_lines} ({size} before UTF-8 replacement). {rest}]"
+                )
+            } else {
+                format!(
+                    "[Showing last {} of line {total_lines} (line is {size}). {rest}]",
+                    format_size(cut.text.len()),
+                )
+            }
         } else if cut.by_bytes || (lost_front && !cut.truncated) {
             format!(
                 "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). {rest}]",
@@ -272,16 +324,65 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut output = OutputFile {
-                file: file.into(),
-                saved: 0,
-                full: false,
-            };
+            let mut output = OutputFile::new(file, PendingFile(scratch.path("output")));
             for bytes in [b"first", b"later"] {
                 assert_eq!(output.save(bytes).await, bytes);
             }
             assert_eq!(output.saved, 0);
+            assert!(output.failed);
         });
+    }
+
+    #[test]
+    fn a_cut_tail_counts_blank_lines_and_distinguishes_lossy_text() {
+        let bytes = format!("{}\n", "X\n".repeat(2000));
+        let mut counts = Counts::default();
+        counts.add(bytes.as_bytes());
+        let (text, _) = counts.show(bytes.as_bytes(), None);
+        assert_eq!(
+            text,
+            format!(
+                "{}\n\n[Showing lines 2-2001 of 2001. The rest could not be saved.]",
+                "X\n".repeat(1999)
+            )
+        );
+
+        let bytes = vec![0xff; 18_000];
+        let mut counts = Counts::default();
+        counts.add(&bytes);
+        let (text, _) = counts.show(&bytes, None);
+        let (body, notice) = text.split_once("\n\n").unwrap();
+        assert_eq!(body, "�".repeat(TOOL_RESULT_MAX_BYTES / 3));
+        assert!(
+            notice.contains("17.6KB before UTF-8 replacement"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn interleaved_reads_keep_split_characters_and_incomplete_final_bytes() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for size in [16 * 1024, 32 * 1024, 64 * 1024] {
+            for (ch, split) in [("é", 1), ("日", 2), ("🎉", 3)] {
+                let prefix = "a".repeat(size - split);
+                let stdout = format!("{prefix}{ch}");
+                let mut out = Pipe::new(Some(stdout.as_bytes()));
+                let mut err = Pipe::new(Some(&b"E\xf0\x9f"[..]));
+                let mut buffer = Vec::with_capacity(size);
+                let mut merged = Vec::new();
+                for _ in 0..2 {
+                    for pipe in [&mut out, &mut err] {
+                        buffer.clear();
+                        assert!(pipe.poll(&mut cx, &mut buffer));
+                        merged.extend_from_slice(&buffer);
+                    }
+                }
+                assert_eq!(
+                    merged,
+                    [prefix.as_bytes(), b"E", ch.as_bytes(), b"\xf0\x9f"].concat()
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

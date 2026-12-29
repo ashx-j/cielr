@@ -11,8 +11,6 @@ pub struct Cut<'a> {
     pub truncated: bool,
     /// Whether the byte limit (and not the line limit) stopped it.
     pub by_bytes: bool,
-    /// Lines of the whole text.
-    pub total_lines: usize,
     /// Lines in `text`, a partial line included.
     pub output_lines: usize,
     /// `tail` only: the last line alone was over the byte limit and only its end is kept.
@@ -30,29 +28,25 @@ pub fn count_lines(text: &str) -> usize {
 /// Keeps whole lines from the start of `text`. When the first line alone is over `max_bytes`,
 /// nothing is kept and `output_lines` is 0.
 pub fn head(text: &str, max_lines: usize, max_bytes: usize) -> Cut<'_> {
-    let total_lines = count_lines(text);
-    if total_lines <= max_lines && text.len() <= max_bytes {
-        return uncut(text, total_lines);
-    }
-    let (mut pos, mut kept_end, mut lines, mut by_bytes) = (0, 0, 0, false);
-    for piece in text.split_inclusive('\n') {
-        if lines == max_lines {
-            break;
-        }
-        let body_end = pos + piece.strip_suffix('\n').unwrap_or(piece).len();
+    // A newline just past the byte limit can still end a whole line.
+    let prefix = &text.as_bytes()[..text.len().min(max_bytes.saturating_add(1))];
+    let (mut pos, mut kept_end, mut lines) = (0, 0, 0);
+    for piece in prefix.split_inclusive(|&b| b == b'\n').take(max_lines) {
+        let body_end = pos + piece.strip_suffix(b"\n").unwrap_or(piece).len();
         if body_end > max_bytes {
-            by_bytes = true;
             break;
         }
         kept_end = body_end;
         lines += 1;
         pos += piece.len();
     }
+    if pos == text.len() && pos <= max_bytes {
+        return uncut(text, lines);
+    }
     Cut {
         text: &text[..kept_end],
         truncated: true,
-        by_bytes,
-        total_lines,
+        by_bytes: lines < max_lines && pos < text.len(),
         output_lines: lines,
         last_line_partial: false,
     }
@@ -96,7 +90,6 @@ pub fn tail(text: &str, max_lines: usize, max_bytes: usize) -> Cut<'_> {
         text: &body[kept_start..],
         truncated: true,
         by_bytes,
-        total_lines,
         output_lines: lines,
         last_line_partial,
     }
@@ -107,7 +100,6 @@ fn uncut(text: &str, total_lines: usize) -> Cut<'_> {
         text,
         truncated: false,
         by_bytes: false,
-        total_lines,
         output_lines: total_lines,
         last_line_partial: false,
     }
@@ -120,5 +112,28 @@ pub fn format_size(bytes: usize) -> String {
         b if b < 1024 => format!("{b}B"),
         b if b < 1024 * 1024 => format!("{:.1}KB", b as f64 / KIB),
         b => format!("{:.1}MB", b as f64 / (KIB * KIB)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_keeps_only_whole_lines_in_both_limits() {
+        let dense = "x\n".repeat(2001);
+        let cut = head(&dense, 2000, 50 * 1024);
+        assert_eq!(
+            (cut.output_lines, cut.text.len(), cut.by_bytes),
+            (2000, 3999, false)
+        );
+        assert!(!head("x\ny\n", 2, 4).truncated);
+        let cut = head("x\ny\nmore", 3, 3);
+        assert_eq!((cut.text, cut.by_bytes), ("x\ny", true));
+        let cut = head(&dense, 2000, 4);
+        assert_eq!((cut.text, cut.by_bytes), ("x\nx", true));
+        let long = "日".repeat(100_000);
+        let cut = head(&long, 2000, 50 * 1024);
+        assert_eq!((cut.text, cut.output_lines, cut.by_bytes), ("", 0, true));
     }
 }

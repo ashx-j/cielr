@@ -120,6 +120,7 @@ pub struct Exit {
 #[derive(Debug, Clone, Default)]
 struct Written {
     counts: Counts,
+    failed: bool,
     /// Bytes in the output file.
     saved: u64,
     /// The end of what the file no longer took.
@@ -165,13 +166,14 @@ impl Commands {
         self.check_room()?;
         let path = output_path(&ctx.output_dir, call_id);
         let (command, command_file) = bash::command(script, ctx, &path).await?;
-        let file = OutputFile::open(&ctx.output_dir, &path).await?;
+        let mut file = OutputFile::open(&path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
         let child = match proc::spawn(command) {
             Ok(child) => child,
             Err(error) => return Err(bash::could_not_start(error, &ctx.cwd).await),
         };
+        let path = file.path.keep();
         let task_id = new_task_id();
         let (written, stop) = (Arc::default(), CancelSignal::default());
         let notice = match self.t3_code() {
@@ -256,8 +258,12 @@ impl Commands {
             (lock(&command.written).clone(), command.path.clone())
         })?;
         let counts = written.counts.clone();
+        let failed = written.failed;
         let tail = written.last(path.clone(), TAIL_BYTES).await;
-        let (mut text, _) = counts.show(&tail, Some(&path));
+        let (mut text, cut) = counts.show(&tail, (!failed).then_some(&path));
+        if failed && !cut {
+            text.push_str("\n\n[The output file is incomplete.]");
+        }
         let Some(exit) = self.exit(&args.task_id) else {
             if text.is_empty() {
                 text.push_str("(no output yet)");
@@ -573,6 +579,7 @@ async fn save(file: &mut OutputFile, written: &Mutex<Written>, bytes: &[u8]) {
     let mut written = lock(written);
     written.counts.add(bytes);
     written.saved = file.saved;
+    written.failed = file.failed;
     push_tail(&mut written.unsaved, rest);
 }
 
