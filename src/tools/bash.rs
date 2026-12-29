@@ -1,7 +1,7 @@
 //! `bash`: one shell command, contained by `proc.rs`.
 //!
 //! The result is the last `TOOL_RESULT_MAX_LINES` lines or `TOOL_RESULT_MAX_BYTES` of the output,
-//! with non-UTF-8 bytes replaced. When that cuts anything, it names `<output_dir>/<call id>.log`
+//! with non-UTF-8 bytes replaced. When that cuts anything, it names a log under `output_dir`
 //! (mode 0600), which holds the full output up to `limits::COMMAND_OUTPUT_MAX_BYTES`; past that
 //! the output is still read, so the command can finish, and dropped. Memory holds only the last
 //! `TAIL_BYTES`. The file is made when they no longer hold all of the output, or at the end of a
@@ -77,13 +77,15 @@ pub async fn run(
     }
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);
-    let (command, _command_file) = command(&args.command, ctx, &output_path).await?;
+    let (command, _command_file) = match command(&args.command, ctx, &output_path).await {
+        Ok(command) => command,
+        Err(error) => return Ok(launch_error(error)),
+    };
     let mut child = match proc::spawn(command) {
         Ok(child) => child,
-        Err(error) => return Err(could_not_start(error, &ctx.cwd).await),
+        Err(error) => return Ok(launch_error(could_not_start(error, &ctx.cwd).await)),
     };
     let mut sink = Sink {
-        dir: &ctx.output_dir,
         path: &output_path,
         file: Saved::NotYet,
         tail: VecDeque::new(),
@@ -201,10 +203,15 @@ pub async fn could_not_start(error: std::io::Error, cwd: &Path) -> String {
     )
 }
 
-/// Where a command's output goes: the tail kept for the result, and the file at `path` in `dir`
-/// for an output that is cut.
+fn launch_error(message: String) -> ToolOutput {
+    ToolOutput {
+        raw_output: Some(serde_json::json!({ "exitCode": null })),
+        ..super::failure(message)
+    }
+}
+
+/// The tail kept for the result, and a file for an output that is cut.
 struct Sink<'a> {
-    dir: &'a Path,
     path: &'a Path,
     file: Saved,
     tail: VecDeque<u8>,
@@ -216,7 +223,7 @@ struct Sink<'a> {
 enum Saved {
     NotYet,
     In(OutputFile),
-    /// The file could not be made.
+    /// The file could not be made or written.
     Nowhere,
 }
 
@@ -233,12 +240,15 @@ impl Sink<'_> {
     /// Writes what the file doesn't have.
     async fn save(&mut self) {
         if let Saved::NotYet = self.file {
-            let opened = OutputFile::open(self.dir, self.path).await;
+            let opened = OutputFile::open(self.path).await;
             self.file = opened.map_or(Saved::Nowhere, Saved::In);
         }
         if let Saved::In(file) = &mut self.file {
             let tail = self.tail.make_contiguous();
             file.save(&tail[tail.len() - self.unsaved..]).await;
+            if file.failed {
+                self.file = Saved::Nowhere;
+            }
         }
         self.unsaved = 0;
     }
@@ -255,14 +265,20 @@ impl Sink<'_> {
     /// Builds the result. `exited` is the shell's status, `None` when it was killed; `stop` is
     /// what cut the reading short.
     async fn finish(mut self, exited: Option<ExitStatus>, stop: Option<Stop>) -> ToolOutput {
-        let path = self.path;
-        let (mut text, cut) = (self.counts).show(self.tail.make_contiguous(), Some(path));
+        let (mut text, cut) = self
+            .counts
+            .show(self.tail.make_contiguous(), Some(self.path));
         if cut {
             self.save().await;
         }
-        let nowhere = matches!(self.file, Saved::Nowhere);
-        if nowhere {
-            (text, _) = self.counts.show(self.tail.make_contiguous(), None);
+        let path = match &mut self.file {
+            Saved::In(file) if cut => Some(file.path.keep()),
+            _ => None,
+        };
+        if cut && path.as_deref() != Some(self.path) {
+            (text, _) = self
+                .counts
+                .show(self.tail.make_contiguous(), path.as_deref());
         }
 
         let (exit_code, status) = match exited {
@@ -299,7 +315,7 @@ impl Sink<'_> {
             text = "(no output)".into();
         }
         let mut raw_output = serde_json::json!({ "exitCode": exit_code });
-        if cut && !nowhere {
+        if let Some(path) = path {
             raw_output["outputPath"] = path.display().to_string().into();
         }
         ToolOutput {
@@ -628,6 +644,59 @@ mod tests {
     }
 
     #[test]
+    fn stderr_cannot_split_a_character_in_the_result_or_file() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            for width in [32767, super::READ_BYTES - 1] {
+                let command = format!(r"printf '%0{width}d\303' 0; printf E >&2; printf '\251'");
+                let out = call("bash", json!({ "command": command }), &ctx).await;
+                assert!(text(&out).contains('é'));
+                let file = out.raw_output.as_ref().unwrap()["outputPath"].as_str();
+                let all = match file {
+                    Some(path) => std::fs::read_to_string(path).unwrap(),
+                    None => text(&out).to_owned(),
+                };
+                assert_eq!(all.len(), width + 3);
+                assert_eq!(all.replace('E', ""), format!("{}é", "0".repeat(width)));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_writes_keep_the_command_result_without_advertising_a_log() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let path = scratch.path("output.log");
+            for fail_early in [false, true] {
+                let (_, pending) = crate::tools::saved::create(&path).unwrap();
+                let read_only = std::fs::File::open(&path).unwrap();
+                let file = super::OutputFile::new(read_only, pending);
+                let mut sink = super::Sink {
+                    path: &path,
+                    file: super::Saved::In(file),
+                    tail: Default::default(),
+                    unsaved: 0,
+                    counts: Default::default(),
+                };
+                sink.push(&vec![b'\n'; 2001]).await;
+                if fail_early {
+                    sink.save().await;
+                }
+                sink.push(b"last").await;
+                let out = sink
+                    .finish(Some(std::process::ExitStatus::default()), None)
+                    .await;
+                assert!(!out.is_error);
+                assert_eq!(out.raw_output, Some(json!({ "exitCode": 0 })));
+                assert!(text(&out).contains("last\n\n[Showing"));
+                assert!(text(&out).ends_with("The rest could not be saved.]"));
+                assert!(!path.exists());
+            }
+        });
+    }
+
+    #[test]
     fn a_cut_result_without_a_file_says_so() {
         run_test(Duration::from_secs(10), async {
             for (lines, notice) in [
@@ -657,6 +726,16 @@ mod tests {
                 let args = json!({ "command": "true", "background": background });
                 let out = call("bash", args, &ctx).await;
                 assert!(out.is_error);
+                if !background {
+                    assert_eq!(out.raw_output, Some(json!({ "exitCode": null })));
+                }
+                assert_eq!(
+                    std::fs::read_dir(&ctx.output_dir)
+                        .into_iter()
+                        .flatten()
+                        .count(),
+                    0
+                );
                 assert_eq!(
                     text(&out),
                     format!(

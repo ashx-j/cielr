@@ -50,11 +50,9 @@ pub async fn command(text: &str, output_path: &Path) -> Result<(Command, Command
     }
     let fail = |e: std::io::Error| format!("Could not save the command for bash: {e}");
     let file = output_path.with_extension(COMMAND_FILE_EXTENSION);
-    let file = CommandFile(std::path::absolute(file).map_err(fail)?);
-    if let Some(folder) = file.0.parent() {
-        tokio::fs::create_dir_all(folder).await.map_err(fail)?;
-    }
-    tokio::fs::write(&file.0, text).await.map_err(fail)?;
+    let file = super::saved::write(file, text.to_owned())
+        .await
+        .map_err(fail)?;
     let name = file.0.to_string_lossy();
     let name = name.replace('\\', "/").replace('\'', r"'\''");
     let named = std::env::var_os(BASH_PATH_ENV).is_some_and(|set| !set.is_empty());
@@ -76,17 +74,10 @@ const COMMAND_FILE_EXTENSION: &str = "command";
 
 /// The file a shell reads its command from, removed on drop. Only Windows needs one.
 #[cfg(windows)]
-pub struct CommandFile(PathBuf);
+pub use super::saved::PendingFile as CommandFile;
 
 #[cfg(not(windows))]
 pub struct CommandFile;
-
-#[cfg(windows)]
-impl Drop for CommandFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 /// Removes the command files a killed cielR left in a thread's output folder. Call it only while
 /// the thread runs no command.
