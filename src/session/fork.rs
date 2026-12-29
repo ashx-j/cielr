@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 
 use super::history::{History, InterruptedResult, LogReader, write_new_log};
 use super::record::{Body, Header, Kind, Line, Record};
-use super::{Error, Paths, ignore_missing, private_dir, prune, sync_dir};
+use super::{Error, Paths, ignore_missing, private_dir, private_file, prune, sync_dir};
 
 /// Where a fork may start, and what becomes of the `config` lines after that turn.
 pub enum ForkCopy<'a> {
@@ -213,7 +213,7 @@ fn copy_lines(
         }
         out.write_all(reader.line())?;
         written += reader.line().len() as u64;
-        unfinished.extend(images_in(reader.line()));
+        reader.visit_images(|name| unfinished.push(name))?;
         match peek.kind {
             Kind::Compaction => compacted = true,
             Kind::TurnEnd => {
@@ -254,14 +254,6 @@ fn copy_lines(
     Ok((kept.unwrap_or(0), after))
 }
 
-/// The image files a line of a log names. A text that holds the same has its quotes escaped.
-fn images_in(line: &[u8]) -> Vec<String> {
-    let line = str::from_utf8(line).unwrap_or_default();
-    let after = line.split("\"blob\":\"").skip(1);
-    let names = after.filter_map(|rest| rest.split_once('"'));
-    names.map(|(name, _)| name.to_owned()).collect()
-}
-
 /// Hard-links the `images` of `from` into the folder of `to`, or copies it where the file
 /// system cannot link, then syncs the folder.
 fn link_blobs(from: &Paths, to: &Paths, images: &HashSet<String>) -> Result<(), Error> {
@@ -272,25 +264,21 @@ fn link_blobs(from: &Paths, to: &Paths, images: &HashSet<String>) -> Result<(), 
     let failed = |path: &Path, error: io::Error| {
         Error::Missing(format!("cannot link image {}: {error}", path.display()))
     };
-    let entries = match fs::read_dir(&source) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other.map_err(|error| failed(&source, error))?,
-    };
-    private_dir(&to.blobs()).map_err(|error| failed(&to.blobs(), error))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| failed(&source, error))?;
-        if !(entry.file_name().to_str()).is_some_and(|name| images.contains(name)) {
-            continue;
-        }
-        let path = entry.path();
-        let target = to.blobs().join(entry.file_name());
+    let destination = to.blobs();
+    private_dir(&destination).map_err(|error| failed(&destination, error))?;
+    for name in images {
+        let mut image = from.image(name)?;
+        let path = source.join(name);
+        let target = destination.join(name);
         let linked = ignore_missing(fs::remove_file(&target)).and_then(|()| {
             if fs::hard_link(&path, &target).is_err() {
-                fs::copy(&path, &target)?;
+                let mut copy = private_file().write(true).create_new(true).open(&target)?;
+                io::copy(&mut image, &mut copy)?;
+                copy.sync_data()?;
             }
             Ok(())
         });
         linked.map_err(|error| failed(&path, error))?;
     }
-    sync_dir(&to.blobs()).map_err(|error| failed(&to.blobs(), error))
+    sync_dir(&destination).map_err(|error| failed(&destination, error))
 }

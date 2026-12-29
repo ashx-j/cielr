@@ -11,6 +11,7 @@ use super::{Entry, History, Turn, lock, log_failure};
 use crate::engine::{Failure, Sink};
 use crate::limits::{HISTORY_IMAGES_KEEP_BYTES, HISTORY_IMAGES_MAX_BYTES};
 use crate::model::Credentials;
+use crate::session;
 use crate::session::record::{Record, image_names};
 
 /// What a request holds in place of an image it leaves out.
@@ -42,6 +43,18 @@ pub(super) fn images_of(entry: &Entry) -> &[String] {
 
 pub(super) fn history_has_images(history: &History) -> bool {
     (history.entries().iter()).any(|entry| !images_of(entry).is_empty())
+}
+
+/// A resume needs only the images the next request will send.
+pub(super) fn check_required(history: &History) -> Result<(), session::Error> {
+    let entries = history.entries();
+    let omitted = left_out(entries);
+    for name in entries.iter().flat_map(images_of) {
+        if !omitted.contains(name) {
+            history.paths().image(name)?;
+        }
+    }
+    Ok(())
 }
 
 /// The images to leave out besides those left out already, oldest first. `size` gives the bytes

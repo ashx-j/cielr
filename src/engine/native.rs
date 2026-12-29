@@ -147,6 +147,22 @@ pub(super) type History = history::History<LogItem>;
 pub(super) type Entry = record::Entry<LogItem>;
 type Log = log::Log<LogItem>;
 
+impl Log {
+    fn lock_native(&mut self) -> Result<(), session::Error> {
+        if self.writer.is_none() {
+            self.lock()?;
+            self.recover_images();
+        }
+        Ok(())
+    }
+
+    fn recover_images(&self) {
+        if let Some(writer) = &self.writer {
+            let _ = writer.recover_images(&self.history);
+        }
+    }
+}
+
 /// What a block says when the review's log line could not be written.
 const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
 
@@ -318,6 +334,12 @@ impl<C: Credentials> Engine for Native<C> {
     }
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
+        let thread = self.load(id, fallback).await?;
+        thread.check_images().await?;
+        Ok(thread)
+    }
+
+    async fn load(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
         let api = self.shared.config.api;
         let opened = blocking(move || {
@@ -845,7 +867,7 @@ impl<C: Credentials> NativeThread<C> {
                 if resumed {
                     log.read_again()?;
                 }
-                log.lock()?;
+                log.lock_native()?;
                 let history = &log.history;
                 Ok::<_, Failure>((
                     Logged::read(history, known).map_err(read_failure)?,
@@ -1159,6 +1181,24 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.resumed.set(true);
     }
 
+    async fn check_images(&self) -> Result<(), Failure> {
+        let history = self.log.try_lock().ok().map(|log| log.history.clone());
+        if let Some(history) = history {
+            if !images::history_has_images(&history) {
+                return Ok(());
+            }
+            return blocking(move || images::check_required(&history)).await;
+        }
+        // A settings change may be waiting for another process's lock.
+        let home = self.shared.config.home.clone();
+        let id = self.id().to_owned();
+        blocking(move || {
+            let history = History::load(&home, &id, interrupted_result)?;
+            images::check_required(&history)
+        })
+        .await
+    }
+
     fn set_mcp_servers(&self, servers: Servers) {
         self.mcp.activate(servers);
         self.mcp.use_folders(mcp::user::Folders {
@@ -1202,7 +1242,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 }
                 let (mut logged, mut changes) = changed(&log.history)?;
                 if !changes.is_empty() && log.writer.is_none() {
-                    log.lock()?;
+                    log.lock_native()?;
                     (logged, changes) = changed(&log.history)?;
                 }
                 if !changes.is_empty() {
@@ -1963,8 +2003,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
     /// user asked for in it. A block the repeat check dropped goes back in when the thread and the
     /// input staged before it do not hold it as the latest of its name. Its images are written to
-    /// the session's image folder now. An unsent image file costs disk only. Of the
-    /// messages other agents sent only the thread's first keeps its `Asked::opening`.
+    /// the session's image folder now. Of the messages other agents sent only the thread's first
+    /// keeps its `Asked::opening`.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let mut latest = self.thread.latest();
         for pending in &*self.pending.borrow() {
@@ -2309,9 +2349,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
-        match last {
-            Some(used) => self.append_last(records, used).await?,
-            None => self.append(records, sync).await?,
+        let written = match last {
+            Some(used) => self.append_last(records, used).await,
+            None => self.append(records, sync).await,
+        };
+        if let Err(failure) = written {
+            // A failed sync can leave the entire message in the log.
+            self.thread.with_log(|log| log.recover_images()).await;
+            return Err(failure);
         }
         self.thread.state.borrow_mut().latest.extend(held);
         for command in told {

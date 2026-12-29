@@ -800,6 +800,78 @@ fn size_image(scratch: &Scratch, thread: &str, name: &str, mib: u64) {
 }
 
 #[test]
+fn a_resume_requires_only_the_images_still_sent_to_the_model() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer("Seen.", 100), answer("Again.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::new(0);
+        assert_eq!(
+            turn_with(&thread, image_prompt("look"), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        thread.close().await.unwrap();
+        let path = log_path(&scratch, &id)
+            .with_extension("blobs")
+            .join("1.png");
+        fs::remove_file(&path).unwrap();
+        let replay = engine.load(&id, settings(None)).await.unwrap();
+        assert_eq!(
+            replay.check_images().await.unwrap_err().class,
+            ErrorClass::SessionMissing
+        );
+        replay.close().await.unwrap();
+        let Err(failure) = engine.resume(&id, settings(None)).await else {
+            panic!("resumed without a required image");
+        };
+        assert_eq!(failure.class, ErrorClass::SessionMissing);
+        assert!(
+            failure.message.contains(&path.display().to_string()),
+            "{failure:?}"
+        );
+
+        append_records(&scratch, &id, &[("images_left_out", json!(["1.png"]))]);
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&resumed, "next", &sink).await, Ok(Stop::EndTurn));
+        assert!(!text_of(&server, 1).contains("input_image"));
+    });
+}
+
+#[test]
+fn a_prompt_image_survives_a_failed_sync_but_not_a_failed_append() {
+    for sync in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let reply = Reply::sse(&[
+                CREATED,
+                &super::delta("ok"),
+                &done(&message("ok")),
+                super::COMPLETED,
+            ]);
+            let server = FakeServer::start(vec![reply]).await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::with(0, |event| {
+                if let Event::Text(_) = event {
+                    if sync {
+                        thread.fail_next_sync();
+                    } else {
+                        thread.break_log_after(0);
+                    }
+                }
+            });
+            let ended = thread.turn(image_prompt("look"), &sink).await;
+            assert_eq!(ended.result.unwrap_err().class, ErrorClass::Internal);
+            let log = log_path(&scratch, thread.id());
+            assert_eq!(fs::read_to_string(&log).unwrap().contains("1.png"), sync);
+            assert_eq!(log.with_extension("blobs").join("1.png").exists(), sync);
+        });
+    }
+}
+
+#[test]
 fn images_past_the_limit_stay_left_out_after_a_resume_a_fork_and_a_compaction() {
     let scratch = Scratch::new();
     run(LIMIT, async {

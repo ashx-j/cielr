@@ -4098,11 +4098,15 @@ fn a_fork_after_the_newest_session_had_a_prompt_drops_none() {
 fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Again.")]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let src = acp.new_session(&scratch).await;
         acp.set_option(1073741826, &src, "mode", "full").await;
         acp.prompt(1073741827, &src, "Hello.").await;
+        acp.set_option(1073741828, &src, "model", "gpt-6-luna")
+            .await;
+        acp.set_option(1073741829, &src, "reasoningEffort", "low")
+            .await;
         acp.end().await;
 
         let mut acp = Acp::start(&scratch, &server).await;
@@ -4121,13 +4125,21 @@ fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
 
         let mut acp = Acp::start(&scratch, &server).await;
         let resumed = acp.resume(1073741825, &fork).await;
-        let options = resumed["result"]["configOptions"].as_array().unwrap();
-        let mode = options
-            .iter()
-            .find(|option| option["id"] == "mode")
-            .unwrap();
-        assert_eq!(mode["currentValue"], "ask", "{resumed}");
+        for reply in [&answer, &resumed] {
+            let options = reply["result"]["configOptions"].as_array().unwrap();
+            let current = |id: &str| {
+                let option = options.iter().find(|option| option["id"] == id).unwrap();
+                &option["currentValue"]
+            };
+            assert_eq!(current("mode"), "ask");
+            assert_eq!(current("model"), "gpt-6-luna");
+            assert_eq!(current("reasoningEffort"), "low");
+        }
+        acp.prompt(1073741826, &fork, "Continue.").await;
         acp.end().await;
+        let request: Value = serde_json::from_slice(&server.seen()[1].body).unwrap();
+        assert_eq!(request["model"], "gpt-6-luna");
+        assert_eq!(request["reasoning"]["effort"], "low");
     });
 }
 
