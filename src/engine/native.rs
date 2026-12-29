@@ -86,10 +86,11 @@ use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
+pub(super) use self::bodies::LOG_FORMAT;
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front, extension,
-    interrupted_result, logged_offers, message_body, output_record, prefix_body, result_record,
-    stored_offers, tools_offered,
+    logged_offers, message_body, output_record, prefix_body, result_record, stored_offers,
+    tools_offered,
 };
 use self::compact::{Fit, Room};
 use super::changed::{Changes, Granted, Writes};
@@ -309,7 +310,7 @@ impl<C: Credentials> Engine for Native<C> {
                 parent: None,
                 cache_session: None,
             };
-            let history = History::create(&home, header, interrupted_result)?;
+            let history = History::create(&home, header, LOG_FORMAT)?;
             let opened = Opened::read(history, api, |_| thread.settings)?;
             Ok((Some(opened), read))
         })
@@ -326,7 +327,7 @@ impl<C: Credentials> Engine for Native<C> {
                 api.route().id(),
                 "resume",
             )?;
-            let history = History::load(&home, &id, interrupted_result)?;
+            let history = History::load(&home, &id, LOG_FORMAT)?;
             Opened::read(history, api, |logged| match logged.model.clone() {
                 Some(model) => Settings {
                     model,
@@ -376,7 +377,7 @@ impl<C: Credentials> Engine for Native<C> {
                 header,
                 turn.as_deref(),
                 ForkCopy::History,
-                interrupted_result,
+                LOG_FORMAT,
             )?;
             let records = fork_records(&history, settings.mode, &homes, t3_code);
             let history = fork::finish(&home, history, records)?;
@@ -1804,7 +1805,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let turn_id = self.id.clone();
         let append = move |log: &mut Log| {
-            let used_seq = log.history.next_seq() + records.len() as u64 - 1;
+            let used_seq = log.history.seq_after(records.len())? - 1;
             records.push(turn_end(turn_id, used, used_seq));
             log.append(records, true).map(|()| used_seq)
         };

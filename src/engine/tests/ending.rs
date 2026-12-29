@@ -45,6 +45,40 @@ fn the_last_answer_and_the_end_of_the_turn_are_1_write() {
 }
 
 #[test]
+fn a_failed_sync_leaves_a_write_unexecuted_and_recovery_only_interrupts_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = call("c1", "write", json!({"path":"a.txt","content":"x"}));
+        let answer = Reply::sse(&[CREATED, &delta("ok"), &done(&write), COMPLETED]);
+        let server = FakeServer::start(vec![answer, text_answer()]).await;
+        let engine = engine(&scratch, &server);
+        let mut want = settings(None);
+        want.mode = Mode::Full;
+        let thread = new_thread_with(&engine, &scratch, None, want).await;
+        let id = thread.id().to_owned();
+        let seen = RefCell::new(Vec::new());
+        let sink = Listen::new(|event| {
+            if let Event::Text(_) = event {
+                thread.fail_next_sync();
+            }
+            record(&seen, &event);
+        });
+        let failure = thread
+            .turn(prompt(1, "write"), &sink)
+            .await
+            .result
+            .unwrap_err();
+        assert_eq!(failure.class, ErrorClass::Internal);
+        assert_eq!(seen.into_inner()[1..], [Seen::Text("ok".to_owned())]);
+        drop(thread);
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&resumed, "continue").await.0, Ok(Stop::EndTurn));
+        assert_eq!(output_of(&input(&server, 1), "c1")["output"], INTERRUPTED);
+        assert!(!scratch.file("a.txt").exists());
+    });
+}
+
+#[test]
 fn a_prompt_is_not_kept_when_the_sync_of_its_only_answer_fails() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -171,8 +205,7 @@ fn a_kill_in_the_last_write_leaves_the_answer_whole_or_not_at_all() {
         };
         for len in prompt..log.len() {
             fs::write(&path, &log[..len]).unwrap();
-            let history: History =
-                History::load(&scratch.home(), &id, |_| unreachable!("no calls")).unwrap();
+            let history: History = History::load(&scratch.home(), &id, LOG_FORMAT).unwrap();
             let last = &history.entries().last().unwrap().record;
             let is_answer = matches!(last, Record::Assistant(_));
             assert_eq!(is_answer, len >= answer, "{len}");
