@@ -3994,6 +3994,39 @@ fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
 }
 
 #[test]
+fn a_fork_keeps_a_session_another_process_prompted_and_closed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Saved.")]).await;
+        let mut creator = Acp::start(&scratch, &server).await;
+        let src = creator.new_session(&scratch).await;
+        creator.prompt(1, &src, "Hello.").await;
+        creator.close_session(2, &src).await;
+        let used = creator.new_session(&scratch).await;
+        let mut other = Acp::start(&scratch, &server).await;
+        assert!(other.resume(1, &used).await["result"].is_object());
+        let answer = other.prompt(2, &used, "Remember teal.").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        other.close_session(3, &used).await;
+        let log = scratch.home().join(format!("sessions/{used}.jsonl"));
+        let saved = fs::read(&log).unwrap();
+        creator
+            .send(
+                &[json!({"jsonrpc": "2.0", "id": 3, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}})],
+            )
+            .await;
+        let answer = creator.next().await;
+        assert!(answer["result"].is_object(), "{answer}");
+        creator.next().await;
+        assert_eq!(fs::read(log).unwrap(), saved);
+        assert!(other.resume(4, &used).await["result"].is_object());
+        other.end().await;
+        creator.end().await;
+    });
+}
+
+#[test]
 fn only_a_fork_that_worked_drops_the_unprompted_session() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -4011,6 +4044,17 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
         // A failed fork leaves the session Ciel falls back to.
         let mut acp = Acp::start(&scratch, &server).await;
         let kept = acp.new_session(&scratch).await;
+        let source = scratch.home().join(format!("sessions/{src}.jsonl"));
+        let now = SystemTime::now();
+        let cutoff = now - crate::limits::SESSION_MAX_IDLE + Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(cutoff)
+            .unwrap();
+        let modified = || fs::metadata(&source).unwrap().modified().unwrap();
+        let before = modified();
         acp.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
             "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": [],
@@ -4022,6 +4066,7 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
             answer["error"]["data"]["class"], "session_missing",
             "{answer}"
         );
+        assert_eq!(modified(), before);
         let prompt = acp.prompt(1073741827, &kept, "Hello?").await;
         assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
 
@@ -4036,6 +4081,8 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
         .await;
         let answer = acp.next_where(|line| line["id"] == 1073741828).await;
         assert!(answer.get("result").is_some(), "{answer}");
+        crate::session::prune::prune(&scratch.home(), now + Duration::from_secs(120)).unwrap();
+        assert!(source.exists());
         let prompt = acp.prompt(1073741829, &dropped, "Hello?").await;
         assert_eq!(prompt["error"]["data"]["class"], "internal", "{prompt}");
         let prompt = acp.prompt(1073741830, &older, "And you?").await;

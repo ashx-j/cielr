@@ -5,7 +5,7 @@ use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1127,7 +1127,7 @@ fn the_first_prompt_of_a_fork_does_not_read_its_log_again() {
         drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
         let copy = ForkCopy::History;
         let forked = fork(&home, "src", header("fk"), None, copy, interrupted).unwrap();
-        let mut forked = fork::finish(&home, forked, Ok(vec![user("own")])).unwrap();
+        let mut forked = fork::finish(&home, "src", forked, Ok(vec![user("own")]), Ok).unwrap();
         let read = forked.entries().as_ptr();
         let mut writer = forked.lock().unwrap();
         assert_eq!(forked.entries().as_ptr(), read, "it made new entries");
@@ -1188,13 +1188,71 @@ fn load_marks_the_session_used() {
             limits::SESSION_MAX_IDLE + Duration::from_secs(60),
         );
 
-        drop(load(&home, "s1").unwrap());
+        let mut loaded = load(&home, "s1").unwrap();
         let log = Paths::new(&home, "s1").unwrap().log();
         let modified = fs::metadata(log).unwrap().modified().unwrap();
         let idle = SystemTime::now()
             .duration_since(modified)
             .unwrap_or_default();
         assert!(idle < Duration::from_secs(60), "idle for {idle:?}");
+        assert!(prune(&home, SystemTime::now()).unwrap().deleted.is_empty());
+        loaded.lock().unwrap();
+    });
+}
+
+#[test]
+fn pruning_during_resume_reports_a_missing_session_before_the_first_prompt() {
+    static READING: Barrier = Barrier::new(2);
+    static DELETED: Barrier = Barrier::new(2);
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![write_call("pending")]));
+        age(&home, "s1", limits::SESSION_MAX_IDLE);
+        thread::scope(|scope| {
+            let loading = scope.spawn(|| {
+                History::<LogItem>::load(&home, "s1", |call| {
+                    READING.wait();
+                    DELETED.wait();
+                    interrupted(call)
+                })
+            });
+            READING.wait();
+            let pruned = prune(&home, SystemTime::now());
+            DELETED.wait();
+            assert_eq!(pruned.unwrap().deleted, ["s1"]);
+            assert!(matches!(loading.join().unwrap(), Err(Error::Missing(_))));
+        });
+    });
+}
+
+#[test]
+fn a_fork_undone_after_copying_does_not_refresh_its_source() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![turn_end("t1")]));
+        age(&home, "src", limits::SESSION_MAX_IDLE);
+        let copy = || {
+            fork(
+                &home,
+                "src",
+                header("fk"),
+                None,
+                ForkCopy::History,
+                interrupted,
+            )
+            .unwrap()
+        };
+        let failed = fork::finish(&home, "src", copy(), Ok(vec![]), |_| {
+            Err::<(), _>(Error::Missing("invalid settings".into()))
+        });
+        assert!(failed.is_err());
+        let log = Paths::new(&home, "fk").unwrap().log();
+        assert!(!log.exists());
+        let copied = copy();
+        assert_eq!(prune(&home, SystemTime::now()).unwrap().deleted, ["src"]);
+        let lost = fork::finish(&home, "src", copied, Ok(vec![]), Ok);
+        assert!(matches!(lost, Err(Error::Missing(_))));
+        assert!(!log.exists());
     });
 }
 
@@ -1609,18 +1667,64 @@ fn pruning_keeps_newer_and_locked_sessions() {
 }
 
 #[test]
+fn pruning_reports_errors_after_removing_the_other_idle_sessions() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        for id in ["first", "last"] {
+            drop(session(&home, id, vec![]));
+            age(&home, id, limits::SESSION_MAX_IDLE);
+        }
+        let first = Paths::new(&home, "first").unwrap();
+        fs::write(first.blobs(), b"not a folder").unwrap();
+        assert!(prune_if_due(&home, SystemTime::now()).is_err());
+        assert!(first.blobs().exists());
+        assert!(!Paths::new(&home, "last").unwrap().log().exists());
+    });
+}
+
+#[test]
 fn pruning_runs_at_most_once_a_day() {
     within(LIMIT, || {
         let home = TempHome::new();
         let now = SystemTime::now();
-        assert!(prune_if_due(&home, now).unwrap().is_some());
+        let compete = |at| {
+            let start = Barrier::new(2);
+            let run = || {
+                start.wait();
+                prune_if_due(&home, at).unwrap().is_some()
+            };
+            thread::scope(|scope| {
+                let other = scope.spawn(run);
+                assert_ne!(run(), other.join().unwrap());
+            });
+        };
+        compete(now);
         assert!(
             prune_if_due(&home, now + Duration::from_secs(60))
                 .unwrap()
                 .is_none()
         );
         let next_day = now + limits::SESSION_PRUNE_EVERY;
-        assert!(prune_if_due(&home, next_day).unwrap().is_some());
+        compete(next_day);
+    });
+}
+
+#[test]
+fn placeholder_cleanup_keeps_busy_mismatched_and_partial_logs() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (history, writer) = session(&home, "new", vec![]);
+        let log = history.paths().log();
+        let cleanup = || super::prune::delete_placeholder(&home, "new");
+        assert!(matches!(cleanup(), Err(Error::Busy)));
+        drop((history, writer));
+        append_raw(&log, b"{");
+        cleanup().unwrap();
+        assert!(log.exists());
+        let other = Line::header(&header("other"));
+        fs::write(&log, &other.0).unwrap();
+        let _ = cleanup();
+        assert_eq!(fs::read(&log).unwrap(), other.0);
     });
 }
 

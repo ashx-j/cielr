@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::value::RawValue;
 
-use super::history::{History, InterruptedResult, LogReader, write_new_log};
+use super::history::{History, InterruptedResult, LogReader, mark_used, write_new_log};
 use super::record::{Body, Header, Kind, Line, Record};
 use super::{Error, Paths, ignore_missing, private_dir, prune, sync_dir};
 
@@ -35,8 +35,7 @@ pub enum ForkCopy<'a> {
 /// Fails with `NoTurn` when the source has no turn `turn`, or with `ForkCopy::SinceCompaction` when a
 /// compaction follows the turn. Fails with `Missing` when the source has no readable log, or a
 /// file cannot be read, linked or written. Both name the file. A failed fork leaves no files behind and the source
-/// unchanged. The engine deletes the header-only log of the `session/new` the fork replaces,
-/// with `prune::delete`.
+/// unchanged. Only `finish` marks the source as used.
 pub fn fork<B: Body>(
     home: &Path,
     source: &str,
@@ -93,35 +92,30 @@ fn unwritten(to: &Paths, error: Error) -> Error {
     }
 }
 
-/// Appends the engine's own `records` to the fork `history`, which `fork` just made. When that
-/// fails, or they already did, no file of the fork stays.
-pub fn finish<B: Body>(
+/// Mark the source used only once the engine can open the fork. Undo the copy on failure.
+pub fn finish<B: Body, T>(
     home: &Path,
+    source: &str,
     mut history: History<B>,
     records: Result<Vec<Record>, Error>,
-) -> Result<History<B>, Error> {
-    let written = records.and_then(|records| {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut writer = history.lock()?;
-        writer.append_all(&mut history, records)?;
-        writer.sync()?;
-        history.unlock(writer);
-        Ok(())
-    });
-    let Err(error) = written else {
-        return Ok(history);
-    };
+    open: impl FnOnce(History<B>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let paths = history.paths().clone();
-    drop(history);
-    undo(home, paths.id());
-    Err(unwritten(&paths, error))
-}
-
-/// Deletes the files of a fork that failed. Nothing may have its log open.
-pub fn undo(home: &Path, id: &str) {
-    let _ = prune::delete(home, id);
+    let finished = records.and_then(|records| {
+        if !records.is_empty() {
+            let mut writer = history.lock()?;
+            writer.append_all(&mut history, records)?;
+            writer.sync()?;
+            history.unlock(writer);
+        }
+        let opened = open(history)?;
+        mark_used(&Paths::new(home, source)?)?;
+        Ok(opened)
+    });
+    finished.map_err(|error| {
+        let _ = prune::delete(home, paths.id());
+        unwritten(&paths, error)
+    })
 }
 
 /// Whether a thread that `history` was forked from was compacted after the last turn they share.

@@ -300,7 +300,7 @@ impl Engine for ClaudeCode {
             )?;
             let mut own = background::forked(history.entries());
             own.extend(record::forked(&history, &later, turn.is_none(), mode));
-            fork::finish(&home, history, Ok(own))
+            fork::finish(&home, &source, history, Ok(own), Ok)
         })
         .await?;
         Ok(self.reopen(history, settings))

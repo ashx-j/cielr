@@ -362,7 +362,7 @@ impl<C: Credentials> Engine for Native<C> {
             of_route(&from, api.route().id(), "fork")?;
             let header = Header {
                 version: LOG_VERSION,
-                session_id: id.clone(),
+                session_id: id,
                 cwd,
                 route: api.route().id().to_owned(),
                 cache_session: Some(from.cache_session().to_owned()),
@@ -379,16 +379,16 @@ impl<C: Credentials> Engine for Native<C> {
                 interrupted_result,
             )?;
             let records = fork_records(&history, settings.mode, &homes, t3_code);
-            let history = fork::finish(&home, history, records)?;
-            Opened::read(history, api, |logged| match logged.model.clone() {
-                Some(model) => Settings {
-                    model,
-                    effort: logged.effort.clone(),
-                    ..settings
-                },
-                None => settings,
+            fork::finish(&home, &source, history, records, |history| {
+                Opened::read(history, api, |logged| match logged.model.clone() {
+                    Some(model) => Settings {
+                        model,
+                        effort: logged.effort.clone(),
+                        ..settings
+                    },
+                    None => settings,
+                })
             })
-            .inspect_err(|_| fork::undo(&home, &id))
         })
         .await?;
         Ok(self.open(opened))
