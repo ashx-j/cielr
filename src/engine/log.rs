@@ -29,8 +29,8 @@ pub(super) struct Log<B = Box<RawValue>> {
 impl<B: Body> Log<B> {
     /// Takes the session lock, unless this process holds it.
     pub(super) fn lock(&mut self) -> Result<(), session::Error> {
-        match self.writer {
-            Some(_) => Ok(()),
+        match &mut self.writer {
+            Some(writer) => Ok(writer.retry_end(&mut self.history)?),
             None => {
                 self.lock_with(History::lock)?;
                 // Later a command of this process may run from its file.
@@ -44,6 +44,9 @@ impl<B: Body> Log<B> {
     /// Reads the log again and keeps the session lock meanwhile, for a thread that is resumed while it
     /// is open. Without the lock there is nothing to do, `lock` sees by itself when it has to read.
     pub(super) fn read_again(&mut self) -> Result<(), session::Error> {
+        if let Some(writer) = &mut self.writer {
+            writer.retry_end(&mut self.history)?;
+        }
         match self.writer.take() {
             Some(writer) => self.lock_with(|history| history.read_again(writer)),
             None => Ok(()),
@@ -69,7 +72,10 @@ impl<B: Body> Log<B> {
     /// Syncs the log and releases its lock. A second call gives the result of the first one too.
     pub(super) fn close(&mut self) -> Result<(), Failure> {
         if let Some(mut writer) = self.writer.take() {
-            let synced = writer.sync().map_err(log_failure);
+            let synced = writer
+                .retry_end(&mut self.history)
+                .and_then(|()| writer.sync())
+                .map_err(log_failure);
             self.closed = self.closed.clone().and(synced);
         }
         self.closed.clone()

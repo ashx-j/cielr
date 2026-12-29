@@ -13,11 +13,10 @@ use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
 
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::native::{Config, Native, NativeThread};
+use super::native::{Config, LOG_FORMAT, Native, NativeThread};
 use super::{
     Engine, Event, Failure, Listen, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolSet,
@@ -30,8 +29,8 @@ use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
 use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 use crate::prompt::instructions::Homes;
-use crate::session::history::History;
-use crate::session::record::{INTERRUPTED, Record, ToolCall};
+use crate::session::history::{History, LogFormat};
+use crate::session::record::{INTERRUPTED, Record};
 use crate::tools::Content;
 use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
@@ -452,10 +451,11 @@ fn open(body: &[u8]) -> &[u8] {
 
 /// The kind of each record of a thread's history, read from its log.
 fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
-    let history = <History>::load(&scratch.home(), thread, |call: &ToolCall| {
-        panic!("call {} has no result", call.call_id)
-    })
-    .unwrap();
+    const COMPLETE: &LogFormat = &LogFormat {
+        interrupted: |call| panic!("call {} has no result", call.call_id),
+        ..*LOG_FORMAT
+    };
+    let history = <History>::load(&scratch.home(), thread, COMPLETE).unwrap();
     history
         .entries()
         .iter()
@@ -1251,10 +1251,7 @@ fn cut_off(items: &[String], reason: &str) -> Reply {
 /// The ids of the calls whose results are in the thread's log on disk now. Reads without the
 /// lock, as a fork does.
 fn results_on_disk(scratch: &Scratch, thread: &str) -> Vec<String> {
-    let history = <History>::load(&scratch.home(), thread, |_| {
-        RawValue::from_string("null".to_owned()).unwrap()
-    })
-    .unwrap();
+    let history = <History>::load(&scratch.home(), thread, LOG_FORMAT).unwrap();
     history
         .entries()
         .iter()
@@ -2329,7 +2326,7 @@ fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order()
         });
         // The steering message arrived first and is logged last.
         thread.turn(waiting, &sink).await.result.unwrap();
-        let history = <History>::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
+        let history = <History>::load(&scratch.home(), &id, LOG_FORMAT).unwrap();
         let mut asked: Vec<_> = (history.entries().iter())
             .filter_map(|entry| match &entry.record {
                 Record::Asked(asked) => Some((asked.order, asked.typed.as_deref().unwrap())),

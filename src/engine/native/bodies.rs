@@ -23,7 +23,7 @@ use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::prompt::SystemPrompt;
-use crate::session::history::LogSlice;
+use crate::session::history::{LogFormat, LogSlice};
 use crate::session::record::{self, IMAGE_KEY, LogItem, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
@@ -447,8 +447,18 @@ pub(super) fn extension(mime: &str) -> &str {
     mime.strip_prefix("image/").unwrap_or("bin")
 }
 
+pub(in crate::engine) const LOG_FORMAT: &LogFormat = &LogFormat {
+    interrupted: interrupted_result,
+    valid_prefix: |body| {
+        body.get().starts_with('{') && serde_json::from_str::<PrefixBody>(body.get()).is_ok()
+    },
+    valid_config: |body| {
+        body.get().starts_with('{') && serde_json::from_str::<ConfigBody>(body.get()).is_ok()
+    },
+};
+
 /// The result loading gives a call the log holds no result for (`History::load`).
-pub(super) fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
+fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
     let namespace = match responses::view(&call.item) {
         Ok(ItemView::FunctionCall { namespace, .. }) => namespace.map(Cow::into_owned),
         _ => None,
@@ -1019,7 +1029,7 @@ mod tests {
             let mut random = Random(seed << 32 | 0x9e37_79b9);
             let home = TempHome::new();
             run(Duration::from_secs(60), async {
-                let mut history = History::create(&home, header("s1"), interrupted_result).unwrap();
+                let mut history = History::create(&home, header("s1"), LOG_FORMAT).unwrap();
                 let mut writer = history.lock().unwrap();
                 // What a history that keeps every body holds, now and at each turn's end.
                 let mut memory: Vec<Record> = Vec::new();
@@ -1074,14 +1084,7 @@ mod tests {
                 let end = random.below(turns.len() as u64) as usize;
                 let turn = format!("t{end}");
                 let copy = ForkCopy::History;
-                let forked = fork(
-                    &home,
-                    "s1",
-                    header("fk"),
-                    Some(&turn),
-                    copy,
-                    interrupted_result,
-                );
+                let forked = fork(&home, "s1", header("fk"), Some(&turn), copy, LOG_FORMAT);
                 let case = format!("seed {seed}, forked from {turn}");
                 let mut forked = forked.unwrap();
                 let _lock = forked.lock().unwrap();
@@ -1109,7 +1112,7 @@ mod tests {
                 }));
                 writer.append(&mut history, Record::ToolCall(open)).unwrap();
                 drop(writer);
-                let mut loaded = History::load(&home, "s1", interrupted_result).unwrap();
+                let mut loaded = History::load(&home, "s1", LOG_FORMAT).unwrap();
                 let _writer = loaded.lock().unwrap();
                 check(&loaded, &memory, api, &format!("seed {seed}, loaded")).await;
             });

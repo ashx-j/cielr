@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::value::RawValue;
 
-use super::history::{History, InterruptedResult, LogReader, write_new_log};
+use super::history::{History, LogFormat, LogReader, write_new_log};
 use super::record::{Body, Header, Kind, Line, Record};
 use super::{Error, Paths, ignore_missing, private_dir, prune, sync_dir};
 
@@ -43,15 +43,13 @@ pub fn fork<B: Body>(
     header: Header,
     turn: Option<&str>,
     copy: ForkCopy<'_>,
-    interrupted: InterruptedResult,
+    format: &'static LogFormat,
 ) -> Result<History<B>, Error> {
     let from = Paths::new(home, source)?;
     let to = Paths::new(home, &header.session_id)?;
     let (reader, _) = LogReader::open(&from)?;
-    // A failed `write_new_log` leaves no log. A load can fail on a copied line that the
-    // source's own load skipped, one before the source's last compaction.
     let forked = write_fork(reader, &from, &to, &header, turn, copy).and_then(|()| {
-        History::load(home, &header.session_id, interrupted).inspect_err(|_| {
+        History::load(home, &header.session_id, format).inspect_err(|_| {
             let _ = fs::remove_file(to.log());
         })
     });

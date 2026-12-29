@@ -1,6 +1,7 @@
 //! A thread's history, read from its log, and the `LogWriter` that appends to it. Memory holds what
 //! the engine looks at between requests. The request items of a native thread stay in the log.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::mem;
@@ -17,7 +18,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, Lines, LogItem, NewLines, Peek, Record, ToolCall,
-    ToolResult, ended_at, is_known_kind, start_kind,
+    ToolResult, TurnEnd, ended_at, is_known_kind, start_kind,
 };
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
@@ -25,10 +26,12 @@ use crate::auth::store::rename_retrying;
 use crate::cached;
 use crate::limits::{self, LOG_READ_BYTES};
 
-/// Builds the provider's result item for a call the log holds no result for, with the text
-/// `INTERRUPTED`. The engine passes it to `load`, which has to make that item in the
-/// provider's shape.
-pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
+/// How a route reads its settings and answers a call left open by a crash.
+pub struct LogFormat {
+    pub valid_prefix: fn(&RawValue) -> bool,
+    pub valid_config: fn(&RawValue) -> bool,
+    pub interrupted: fn(&ToolCall) -> Box<RawValue>,
+}
 
 /// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. The
 /// process with the session lock never changes the bytes its own `LogItem`s name: the log only grows,
@@ -271,18 +274,14 @@ pub struct History<B = Box<RawValue>> {
     unwritten: Vec<u8>,
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
-    interrupted: InterruptedResult,
+    format: &'static LogFormat,
     parent_outputs: Vec<PathBuf>,
 }
 
 impl<B: Body> History<B> {
     /// Writes the log of a new session with only its header, through a temp file. For
     /// `session/new`. Takes no lock: the id is new.
-    pub fn create(
-        home: &Path,
-        header: Header,
-        interrupted: InterruptedResult,
-    ) -> Result<Self, Error> {
+    pub fn create(home: &Path, header: Header, format: &'static LogFormat) -> Result<Self, Error> {
         let paths = Paths::new(home, &header.session_id)?;
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
@@ -295,7 +294,7 @@ impl<B: Body> History<B> {
             next_seq: 1,
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
-            interrupted,
+            format,
             parent_outputs: Vec::new(),
         })
     }
@@ -306,13 +305,13 @@ impl<B: Body> History<B> {
     ///
     /// Reasoning items whose answer was cut off after them are left out.
     ///
-    /// A tool call without a result gets one made by `interrupted`, which `lock` writes to
+    /// A tool call without a result gets one made by `format.interrupted`, which `lock` writes to
     /// the log. These results go at the end of the history, after any items that followed the
     /// call. The Responses API pairs a result with its call by id, and the
     /// Anthropic key route moves it right after its call when it writes the request.
-    pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<Self, Error> {
+    pub fn load(home: &Path, id: &str, format: &'static LogFormat) -> Result<Self, Error> {
         let paths = Paths::new(home, id)?;
-        let read = || Self::read_all(paths.clone(), LogReader::open(&paths)?, interrupted);
+        let read = || Self::read_all(paths.clone(), LogReader::open(&paths)?, format);
         // Another process may have cut a partial last line off between 2 reads of the first try.
         let mut history = read().or_else(|_| read())?;
         history.log = None;
@@ -324,7 +323,7 @@ impl<B: Body> History<B> {
     fn read_all(
         paths: Paths,
         (mut reader, header): (LogReader, Header),
-        interrupted: InterruptedResult,
+        format: &'static LogFormat,
     ) -> Result<Self, Error> {
         // To look for a later compaction reads the rest of the log once more. So a native thread looks
         // when it finds one, or once its history takes more memory than it may take in vain.
@@ -335,7 +334,7 @@ impl<B: Body> History<B> {
         loop {
             if !looked && (look || entries.len() >= limits::LOG_ENTRIES_IN_VAIN) {
                 looked = true;
-                if reader.skip_compacted()? {
+                if reader.skip_compacted(format)? {
                     (entries, unreadable_record) = (Vec::new(), None);
                 }
             }
@@ -346,8 +345,11 @@ impl<B: Body> History<B> {
                 scanned => scanned,
             };
             if let Some(entry) = scanned {
-                if entry.seq > reader.next.last_seq {
-                    reader.next.last_seq = entry.seq;
+                if reader
+                    .next
+                    .accept(entry.seq, &mut reader.gaps)
+                    .ok_or_else(|| reader.bad_line())?
+                {
                     entries.push(entry);
                 }
                 continue;
@@ -366,28 +368,29 @@ impl<B: Body> History<B> {
                     (peek.seq, peek.kind == Kind::Compaction)
                 }
             };
-            if seq <= reader.next.last_seq {
+            if !reader
+                .next
+                .accept(seq, &mut reader.gaps)
+                .ok_or_else(|| reader.bad_line())?
+            {
                 continue;
             }
-            reader.next.last_seq = seq;
             if compacts {
                 look = true;
                 unreadable_record = None;
             }
             match entry {
                 Some(entry) => {
-                    let mut has_lines = true;
+                    if !valid_record(&entry.record, format) {
+                        return Err(reader.bad_line());
+                    }
                     add(&mut entries, seq, entry.record, |record| {
-                        has_lines &= has_readable_lines(&record);
                         B::loaded(record, line, at)
                     });
-                    if !has_lines {
-                        unreadable_record.get_or_insert(reader.bad_line());
-                    }
                 }
                 None => {
                     let error = match is_known_kind(line) {
-                        true => reader.bad_line(),
+                        true => return Err(reader.bad_line()),
                         false => bad(&reader.path, "was written by a newer cielR"),
                     };
                     unreadable_record.get_or_insert(error);
@@ -410,10 +413,13 @@ impl<B: Body> History<B> {
             log: Some(Arc::new(LogFile::new(paths.log(), reader.file))),
             seen: None,
             paths,
-            interrupted,
+            format,
         };
         let results = history.interrupted_results();
         let mut results = results.map_err(|error| unreadable(&history.paths.log(), &error))?;
+        history
+            .seq_after(results.len())
+            .map_err(|error| unreadable(&history.paths.log(), &error))?;
         let lines = encode(history.next_seq, &mut results);
         history.push(results, &lines, history.whole_len);
         history.unwritten = lines;
@@ -425,6 +431,13 @@ impl<B: Body> History<B> {
             history.seen = stamp(&file).ok();
         }
         Ok(history)
+    }
+
+    /// The next number after appending `count` more records.
+    pub fn seq_after(&self, count: usize) -> io::Result<u64> {
+        self.next_seq
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("the session log ran out of sequence numbers"))
     }
 
     /// Adds `records`, which `encode` made `lines` from. The lines start at `at` in the log.
@@ -461,32 +474,49 @@ impl<B: Body> History<B> {
     }
 
     pub fn has_open_calls(&self) -> bool {
-        !self.open_calls().is_empty()
+        self.open_calls().next().is_some()
     }
 
     /// The tool calls without a result.
-    fn open_calls(&self) -> Vec<&ToolCall<B>> {
-        let mut open: Vec<&ToolCall<B>> = Vec::new();
-        for entry in self.entries.iter() {
+    fn open_calls(&self) -> impl Iterator<Item = &ToolCall<B>> {
+        let mut open = HashMap::new();
+        for (index, entry) in self.entries.iter().enumerate() {
             match &entry.record {
-                Record::ToolCall(call) => open.push(call),
-                Record::ToolResult(result) => open.retain(|call| call.call_id != result.call_id),
+                Record::ToolCall(call) => {
+                    open.entry(&call.call_id).or_insert(index);
+                }
+                Record::ToolResult(result) => {
+                    open.remove(&result.call_id);
+                }
                 _ => {}
             }
         }
-        open
+        let first = open.values().copied().min().unwrap_or(self.entries.len());
+        // A provider can reuse an id after its earlier call got a result.
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter_map(move |(index, entry)| {
+                let Record::ToolCall(call) = &entry.record else {
+                    return None;
+                };
+                open.get(&call.call_id)
+                    .is_some_and(|&start| index >= start)
+                    .then_some(call)
+            })
     }
 
     /// The result "interrupted" for each tool call that has none.
     pub fn interrupted_results(&self) -> io::Result<Vec<Record>> {
-        let results = self.open_calls().into_iter().map(|call| {
+        let results = self.open_calls().map(|call| {
             let call = ToolCall {
                 call_id: call.call_id.clone(),
                 name: call.name.clone(),
                 item: self.read(&call.item)?,
             };
             Ok(Record::ToolResult(ToolResult {
-                item: (self.interrupted)(&call),
+                item: (self.format.interrupted)(&call),
                 call_id: call.call_id,
                 interrupted: true,
                 failed: None,
@@ -578,7 +608,7 @@ impl<B: Body> History<B> {
             return Ok(writer);
         }
         let read = LogReader::open(&self.paths)
-            .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
+            .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.format));
         match read {
             Ok(history) if history.next_seq < self.next_seq && self.is_whole(&writer)? => {
                 writer.cut();
@@ -657,8 +687,8 @@ impl<B: Body> History<B> {
         let replaced = self.seen != Some(stamp(&file)?);
         if replaced || once_unlocked(|| appended_since(&mut file, self.whole_len))? {
             file.rewind()?;
-            let reader = LogReader::over(path, file)?;
-            *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
+            let reader = LogReader::over(&self.paths, file)?;
+            *self = Self::read_all(self.paths.clone(), reader, self.format)?;
         } else {
             self.log = Some(Arc::new(LogFile::new(path, file)));
         }
@@ -686,6 +716,7 @@ impl<B: Body> History<B> {
                 next: Mutex::default(),
             }),
             broken: false,
+            unwritten_end: None,
             #[cfg(test)]
             fail_sync: false,
             #[cfg(test)]
@@ -791,11 +822,15 @@ fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
     lines
 }
 
-/// Whether a `changed` record has line hashes, where it has any. A review needs them, and nothing
-/// but the log has them.
-fn has_readable_lines(record: &Record<&RawValue>) -> bool {
+fn valid_record(record: &Record<&RawValue>, format: &LogFormat) -> bool {
     match record {
         Record::Changed(changed) => (changed.before()).is_none_or(|l| Lines::from_json(l).is_ok()),
+        Record::Compaction(compaction) => compaction
+            .start
+            .iter()
+            .all(|record| valid_record(record, format)),
+        Record::Prefix(body) => (format.valid_prefix)(body),
+        Record::Config(body) => (format.valid_config)(body),
         _ => true,
     }
 }
@@ -872,6 +907,8 @@ pub struct LogWriter {
     /// log, where it fails every load, so every later `append_all` fails. As the last line,
     /// loading ignores it.
     broken: bool,
+    /// A standalone turn end whose write failed after the turn's earlier records were committed.
+    unwritten_end: Option<Box<TurnEnd>>,
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
@@ -905,7 +942,18 @@ impl LogWriter {
         history: &mut History<B>,
         records: Vec<Record>,
     ) -> io::Result<()> {
+        self.retry_end(history)?;
         self.append_with(history, records, LogFile::write_all_at)
+    }
+
+    /// A later turn must not enter the earlier turn's fork.
+    pub fn retry_end<B: Body>(&mut self, history: &mut History<B>) -> io::Result<()> {
+        if let Some(end) = self.unwritten_end.as_deref().cloned() {
+            self.append_with(history, vec![Record::TurnEnd(end)], LogFile::write_all_at)?;
+            self.unwritten_end = None;
+            self.sync()?;
+        }
+        Ok(())
     }
 
     /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
@@ -957,12 +1005,18 @@ impl LogWriter {
         if !self.has_place(len)? {
             return Err(self.log.has_changed());
         }
+        history.seq_after(records.len())?;
         let lines = encode(history.next_seq, &mut records);
         if lines.len() > limits::LOG_LINE_MAX_BYTES {
             return Err(io::Error::other("the new lines are too long"));
         }
         if let Err(error) = write(&self.log, &lines, self.committed) {
             self.broken = self.log.file.set_len(self.committed).is_err();
+            if !self.broken
+                && let [Record::TurnEnd(end)] = records.as_slice()
+            {
+                self.unwritten_end = Some(Box::new(end.clone()));
+            }
             return Err(error);
         }
         history.push(records, &lines, self.committed);
@@ -1112,6 +1166,28 @@ struct Position {
     last_seq: u64,
 }
 
+impl Position {
+    /// Skips repeats, but a number in an earlier gap is a new record out of order.
+    fn accept(&mut self, seq: u64, gaps: &mut Vec<Range<u64>>) -> Option<bool> {
+        let last = self.last_seq;
+        if seq == 0 || seq == u64::MAX {
+            return None;
+        }
+        if seq <= last {
+            let at = gaps.partition_point(|gap| gap.end <= seq);
+            if gaps.get(at).is_some_and(|gap| gap.contains(&seq)) {
+                return None;
+            }
+            return Some(false);
+        }
+        if seq > last + 1 {
+            gaps.push(last + 1..seq);
+        }
+        self.last_seq = seq;
+        Some(true)
+    }
+}
+
 /// Reads a log one line at a time, for `load` and `fork`, which read it without the lock while
 /// another process may append. Holds 1 piece of it, with the current line. Every failure is
 /// `Missing` and names the file.
@@ -1129,6 +1205,8 @@ pub(super) struct LogReader {
     start: Position,
     /// Where the next line starts.
     next: Position,
+    /// Numbers skipped between records. A contiguous log needs no allocation.
+    gaps: Vec<Range<u64>>,
     /// Where a partial last line starts, which stays unread for good.
     limit: u64,
 }
@@ -1143,13 +1221,13 @@ impl LogReader {
             }
             other => other.map_err(|error| unreadable(&path, &error))?,
         };
-        LogReader::over(path, file)
+        LogReader::over(paths, file)
     }
 
-    /// Reads the header of the log at `path`, which `file` is at the start of.
-    fn over(path: PathBuf, file: File) -> Result<(LogReader, Header), Error> {
+    /// Reads the header at the start of `file`.
+    fn over(paths: &Paths, file: File) -> Result<(LogReader, Header), Error> {
         let mut reader = LogReader {
-            path,
+            path: paths.log(),
             file,
             buffer: Vec::new(),
             filled: 0,
@@ -1157,6 +1235,7 @@ impl LogReader {
             line: 0..0,
             start: Position::default(),
             next: Position::default(),
+            gaps: Vec::new(),
             limit: u64::MAX,
         };
         let header = match reader.read_line()? {
@@ -1172,13 +1251,16 @@ impl LogReader {
                 &format!("has log format version {}", header.version),
             ));
         }
+        if header.session_id != paths.id() {
+            return Err(bad(
+                &reader.path,
+                "has a different session id in its header",
+            ));
+        }
         Ok((reader, header))
     }
 
-    /// Reads the next whole line whose sequence number is higher than every earlier one, and
-    /// says what it is. Drops a line whose number is not higher than every earlier one. `None`
-    /// at the end of the whole lines: a partial last line is never read. Fails on a line that
-    /// does not read.
+    /// Reads the next whole line with a new number, ignoring a partial last line.
     pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
         loop {
             let peek = match self.peeked() {
@@ -1186,8 +1268,11 @@ impl LogReader {
                 None => self.peek()?,
                 Some(peek) => peek,
             };
-            if peek.seq > self.next.last_seq {
-                self.next.last_seq = peek.seq;
+            if self
+                .next
+                .accept(peek.seq, &mut self.gaps)
+                .ok_or_else(|| self.bad_line())?
+            {
                 return Ok(Some(peek));
             }
         }
@@ -1196,7 +1281,7 @@ impl LogReader {
     /// Goes on at the last compaction after here, so loading holds the current history and not every
     /// line of the log. The lines before it only have to be valid. `false` when there is none, and
     /// the next line is the same as before.
-    fn skip_compacted(&mut self) -> Result<bool, Error> {
+    fn skip_compacted(&mut self, format: &LogFormat) -> Result<bool, Error> {
         let first = self.next;
         let start = self
             .last_compaction(first.offset)
@@ -1209,10 +1294,23 @@ impl LogReader {
         let mut last = None;
         while self.next.offset <= start {
             let place = self.next;
-            match self.next()? {
-                Some(line) if line.kind == Kind::Compaction => last = Some(place),
-                Some(_) => {}
-                None => break,
+            let Some(line) = self.next()? else {
+                break;
+            };
+            if line.kind == Kind::Compaction {
+                last = Some(place);
+            }
+            // Peek already checked the JSON of opaque provider items.
+            if matches!(
+                start_kind(self.line()),
+                Some(b"user" | b"assistant" | b"thinking")
+            ) {
+                continue;
+            }
+            match self.entry() {
+                Ok(entry) if valid_record(&entry.record, format) => {}
+                Err(_) if !is_known_kind(self.line()) => {}
+                _ => return Err(self.bad_line()),
             }
         }
         self.rewind(last.unwrap_or(first))?;
@@ -1300,6 +1398,8 @@ impl LogReader {
             .map_err(|error| unreadable(&self.path, &error))?;
         self.buffer.clear();
         self.buffer.shrink_to(LOG_READ_BYTES);
+        self.gaps
+            .truncate(self.gaps.partition_point(|gap| gap.end <= to.last_seq));
         (self.start, self.next, self.limit) = (to, to, u64::MAX);
         (self.filled, self.whole, self.line) = (0, 0, 0..0);
         Ok(())

@@ -3794,6 +3794,37 @@ fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
 }
 
 #[test]
+fn the_turn_end_marker_of_a_cut_off_answer_names_a_readable_fork_point() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let cut = Reply::sse(&[
+            r#"{"type":"response.created","response":{"id":"resp","status":"in_progress"}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"c1","namespace":"cielr","name":"ls","arguments":"{}"}}"#,
+            r#"{"type":"response.incomplete","response":{"id":"resp","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ]);
+        let server = FakeServer::start(vec![cut]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let id = acp.new_session(&scratch).await;
+        let path = scratch.home().join(format!("sessions/{id}.jsonl"));
+        acp.send(&[prompt_request(2, &id, "list")]).await;
+        let marker = acp
+            .next_where(|line| line["params"]["_meta"]["cielr"]["turnEnd"] == true)
+            .await;
+        let turn = &marker["params"]["_meta"]["cielr"]["turnId"];
+        let log = fs::read_to_string(path).unwrap();
+        let mut lines = log
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        assert!(turn.is_string());
+        assert_eq!(lines.next().unwrap()["turn_end"]["turnId"], *turn, "{log}");
+        assert_eq!(lines.next().unwrap()["tool_result"]["callId"], "c1");
+        assert_eq!(acp.next().await["id"], 2);
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_fork_while_the_source_runs_a_turn_in_another_process_holds_its_last_finished_turn() {
     let scratch = Scratch::new();
     scratch.fifo("holds/test");

@@ -244,8 +244,7 @@ impl Engine for ClaudeCode {
             parent: None,
         };
         let home = self.shared.config.home.clone();
-        let history =
-            blocking(move || History::create(&home, header, record::interrupted_result)).await?;
+        let history = blocking(move || History::create(&home, header, record::LOG_FORMAT)).await?;
         Ok(self.open(history, thread.settings, false))
     }
 
@@ -257,7 +256,7 @@ impl Engine for ClaudeCode {
                 Route::Claude.id(),
                 "resume",
             )?;
-            History::load(&home, &id, record::interrupted_result)
+            History::load(&home, &id, record::LOG_FORMAT)
         })
         .await?;
         Ok(self.reopen(history, fallback))
@@ -296,7 +295,7 @@ impl Engine for ClaudeCode {
                 header,
                 turn.as_deref(),
                 ForkCopy::SinceCompaction(&mut later),
-                record::interrupted_result,
+                record::LOG_FORMAT,
             )?;
             let mut own = background::forked(history.entries());
             own.extend(record::forked(&history, &later, turn.is_none(), mode));

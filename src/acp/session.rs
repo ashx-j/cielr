@@ -1293,15 +1293,15 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 turn_end,
             } => {
                 view.usage.set(view.usage.get().add(usage));
-                if turn_end && view.wake {
-                    // `end` sends it, with the error if the turn fails after all.
+                if turn_end {
+                    // A client may fork on the marker. `ended` waits for the turn's last log write.
                     return view.named.set(true);
                 }
                 let update = SessionUpdate::UsageUpdate {
                     used,
                     size: view.size(),
                 };
-                session.send_marked(view, update, turn_end, None);
+                session.update(view, update);
             }
             Event::Window { model, tokens } => {
                 view.window.set(Some(tokens));

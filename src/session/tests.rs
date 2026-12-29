@@ -15,7 +15,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use super::fork::{self, ForkCopy, source_compacted};
 #[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
-use super::history::{History, InterruptedResult, LogReader, LogWriter};
+use super::history::{History, LogFormat, LogReader, LogWriter};
 use super::list::{Cursor, list};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -69,7 +69,12 @@ impl std::ops::Deref for TempHome {
     }
 }
 
-/// The Responses route's result for an interrupted call.
+const FORMAT: &LogFormat = &LogFormat {
+    valid_prefix: |_| true,
+    valid_config: |_| true,
+    interrupted,
+};
+
 fn interrupted(call: &ToolCall) -> Box<RawValue> {
     raw(json!({"type": "function_call_output", "call_id": call.call_id, "output": INTERRUPTED}))
 }
@@ -119,7 +124,7 @@ fn write_call(id: &str) -> Record {
 
 /// A new locked session with `records` written and synced.
 fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) {
-    let mut history = History::create(home, header(id), interrupted).unwrap();
+    let mut history = History::create(home, header(id), FORMAT).unwrap();
     let mut writer = history.lock().unwrap();
     for record in records {
         writer.append(&mut history, record).unwrap();
@@ -134,9 +139,9 @@ fn fork(
     header: Header,
     turn: Option<&str>,
     copy: ForkCopy<'_>,
-    interrupted: InterruptedResult,
+    format: &'static LogFormat,
 ) -> Result<History, Error> {
-    fork::fork(home, source, header, turn, copy, interrupted)
+    fork::fork(home, source, header, turn, copy, format)
 }
 
 /// Loads a session both ways, with its request items in memory and in the log, checks that they hold
@@ -152,8 +157,8 @@ fn load(home: &Path, id: &str) -> Result<History, Error> {
             .map(|entry| format!("{} {:?}", entry.seq, read(entry)))
             .collect()
     }
-    let in_memory = History::load(home, id, interrupted);
-    let in_log = History::<LogItem>::load(home, id, interrupted);
+    let in_memory = History::load(home, id, FORMAT);
+    let in_log = History::<LogItem>::load(home, id, FORMAT);
     match (&in_memory, &in_log) {
         (Ok(in_memory), Ok(in_log)) => assert_eq!(records(in_memory), records(in_log)),
         (Err(in_memory), Err(in_log)) => {
@@ -168,7 +173,7 @@ fn load(home: &Path, id: &str) -> Result<History, Error> {
 pub fn history_of(records: Vec<Record>) -> (TempHome, History<LogItem>) {
     let home = TempHome::new();
     session(&home, "s1", records);
-    let mut history = History::load(&home, "s1", interrupted).unwrap();
+    let mut history = History::load(&home, "s1", FORMAT).unwrap();
     history.lock().unwrap();
     (home, history)
 }
@@ -260,6 +265,39 @@ fn a_call_without_a_result_is_interrupted_and_never_run_again() {
 }
 
 #[test]
+fn interrupted_results_keep_call_order_after_a_batch_and_a_reused_id() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", Vec::new());
+        let missing = [3, 107, 2000];
+        let mut batch: Vec<_> = (0..4096).map(|id| write_call(&id.to_string())).collect();
+        for id in (0..4096).rev().filter(|id| !missing.contains(id)) {
+            batch.push(Record::ToolResult(ToolResult {
+                call_id: id.to_string(),
+                item: raw(json!({})),
+                interrupted: false,
+                failed: None,
+                raw_output: None,
+            }));
+        }
+        batch.push(write_call("100"));
+        writer.append_all(&mut history, batch).unwrap();
+        drop(writer);
+        let loaded = load(&home, "s1").unwrap();
+        let repaired: Vec<_> = loaded
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.record {
+                Record::ToolResult(result) if result.interrupted => Some(result.call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repaired, ["3", "107", "2000", "100"]);
+        assert!(!loaded.has_open_calls());
+    });
+}
+
+#[test]
 fn a_held_lock_fails_session_busy_after_3_s_and_leaves_the_log_untouched() {
     within(limits::SESSION_LOCK_WAIT + LIMIT, || {
         let home = TempHome::new();
@@ -303,7 +341,7 @@ fn a_log_replaced_since_load_is_read_and_written_through_the_new_file() {
             ("s3", false, "six"),
         ] {
             drop(session(&home, id, vec![user("one"), user("two")]));
-            let mut history = History::<LogItem>::load(&home, id, interrupted).unwrap();
+            let mut history = History::<LogItem>::load(&home, id, FORMAT).unwrap();
             let log = Paths::new(&home, id).unwrap().log();
             let copy = log.with_extension("copy");
             let bytes = fs::read_to_string(&log).unwrap().replace("two", second);
@@ -341,7 +379,7 @@ fn an_item_changed_in_the_log_is_never_read() {
             "s1",
             vec![user("one"), user("two"), user("three")],
         ));
-        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let mut history = History::<LogItem>::load(&home, "s1", FORMAT).unwrap();
         let _writer = history.lock().unwrap();
         let log = Paths::new(&home, "s1").unwrap().log();
         let bytes = fs::read_to_string(&log).unwrap().replace("two", "six");
@@ -373,7 +411,7 @@ fn a_log_with_broken_line_hashes_does_not_load_and_ends_an_open_thread() {
                 },
             });
             drop(session(&home, "s1", vec![user("one"), changed]));
-            let load = || History::<LogItem>::load(&home, "s1", interrupted);
+            let load = || History::<LogItem>::load(&home, "s1", FORMAT);
             let mut history = load().unwrap();
             let writer = history.lock().unwrap();
             let log = Paths::new(&home, "s1").unwrap().log();
@@ -394,8 +432,8 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
     within(LIMIT, || {
         let home = TempHome::new();
         drop(session(&home, "s1", vec![user("one")]));
-        let new = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
-        let loaded = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let new = History::<LogItem>::create(&home, header("s2"), FORMAT).unwrap();
+        let loaded = History::<LogItem>::load(&home, "s1", FORMAT).unwrap();
         let (sessions, moved) = (home.join("sessions"), home.join("moved"));
         fs::rename(&sessions, &moved).unwrap();
         fs::rename(&moved, &sessions).unwrap();
@@ -461,7 +499,7 @@ fn a_resume_waits_for_a_program_that_has_the_log_for_itself() {
             })
         };
         let held = held_for_a_while();
-        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let mut history = History::<LogItem>::load(&home, "s1", FORMAT).unwrap();
         held.join().unwrap();
         assert_eq!(history.entries().len(), 2000);
         // As the first prompt after the resume does.
@@ -543,6 +581,65 @@ fn an_environment_item_is_known_by_its_words_and_not_by_their_spelling() {
             "{item}"
         );
     }
+}
+
+#[test]
+fn resume_and_fork_reject_a_log_under_another_sessions_name() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "a", vec![turn_end("t1")]));
+        let a = Paths::new(&home, "a").unwrap().log();
+        let b = Paths::new(&home, "b").unwrap().log();
+        let bytes = fs::read(&a).unwrap();
+        fs::copy(&a, &b).unwrap();
+        for result in [
+            load(&home, "b"),
+            fork(
+                &home,
+                "b",
+                header("fk"),
+                Some("t1"),
+                ForkCopy::History,
+                FORMAT,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(Error::Missing(message)) if message.contains(&b.display().to_string()))
+            );
+        }
+        assert_eq!(fs::read(a).unwrap(), bytes);
+        assert_eq!(fs::read(b).unwrap(), bytes);
+        assert!(!Paths::new(&home, "fk").unwrap().log().exists());
+    });
+}
+
+#[test]
+fn only_seen_numbers_can_repeat_across_a_compaction() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![user("one")]));
+        let log = Paths::new(&home, "src").unwrap().log();
+        for (seq, mut record) in [
+            (3, compaction(vec![user("summary")])),
+            (4, turn_end("t1")),
+            (1, user("duplicate")),
+            (3, user("another duplicate")),
+        ] {
+            append_raw(&log, &Line::encode(seq, &mut record).0);
+        }
+        assert_eq!(summary(&load(&home, "src").unwrap()), ["summary", "end t1"]);
+        append_raw(&log, &Line::encode(2, &mut user("unseen")).0);
+        let copy = |turn| fork(&home, "src", header("fk"), turn, ForkCopy::History, FORMAT);
+        for result in [load(&home, "src"), copy(None), copy(Some("t1"))] {
+            let Err(Error::Missing(message)) = result else {
+                panic!("an unseen lower number was silently dropped");
+            };
+            assert!(
+                message.contains("line 7 ") && message.contains(&log.display().to_string()),
+                "{message}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -693,20 +790,29 @@ fn a_kill_while_the_compaction_line_is_written_keeps_the_old_history() {
 }
 
 #[test]
-fn load_reads_no_record_before_the_last_compaction() {
+fn a_malformed_record_fails_on_either_side_of_a_compaction() {
     within(LIMIT, || {
         let home = TempHome::new();
-        drop(session(&home, "s1", vec![user("one")]));
-        let log = Paths::new(&home, "s1").unwrap().log();
-        // Valid JSON, but no tool call: only a load that reads this record whole fails on it.
-        append_raw(&log, b"{\"seq\":2,\"tool_call\":{}}\n");
-        append_raw(
-            &log,
-            &Line::encode(3, &mut compaction(vec![user("summary")])).0,
-        );
-
-        let history = load(&home, "s1").unwrap();
-        assert_eq!(summary(&history), ["summary"]);
+        for (id, before) in [("before", true), ("after", false)] {
+            drop(session(&home, id, vec![]));
+            let log = Paths::new(&home, id).unwrap().log();
+            let bad = |seq| format!(r#"{{"seq":{seq},"tool_call":{{}}}}"#) + "\n";
+            let compact = |seq| Line::encode(seq, &mut compaction(vec![user("summary")])).0;
+            if before {
+                append_raw(&log, bad(1).as_bytes());
+                append_raw(&log, &compact(2));
+            } else {
+                append_raw(&log, &compact(1));
+                append_raw(&log, bad(2).as_bytes());
+            }
+            let Err(Error::Missing(message)) = load(&home, id) else {
+                panic!("malformed call loaded");
+            };
+            assert!(
+                message.contains(if before { "line 2 " } else { "line 3 " }),
+                "{message}"
+            );
+        }
     });
 }
 
@@ -739,7 +845,7 @@ fn load_finds_the_last_compaction_wherever_a_piece_starts() {
             let id = format!("s{index}");
             drop(session(&home, &id, records(after)));
 
-            let history = History::load(&home, &id, interrupted).unwrap();
+            let history = History::load(&home, &id, FORMAT).unwrap();
             let sizes: Vec<usize> = summary(&history).iter().map(String::len).collect();
             assert_eq!(sizes, [5 * piece, after]);
         }
@@ -759,7 +865,7 @@ fn a_compaction_line_with_a_repeated_number_is_dropped() {
         );
         append_raw(&log, &Line::encode(4, &mut user("three")).0);
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = History::load(&home, "s1", FORMAT).unwrap();
         assert_eq!(summary(&history), ["first", "two", "three"]);
     });
 }
@@ -890,12 +996,27 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
         assert_eq!(fs::read(&log).unwrap(), before);
         assert_eq!(summary(&history), ["one"]);
 
-        // Torn inside the 2nd line of 2 written together.
-        let failed = vec![user("two"), user("three")];
-        let first = Line::encode(2, &mut user("two")).0.len();
-        assert!(writer.append_torn(&mut history, failed, first + 5).is_err());
-        assert_eq!(fs::read(&log).unwrap(), before);
-        assert_eq!(summary(&history), ["one"]);
+        let mut batch = Vec::new();
+        for text in ["two", "three"] {
+            batch.push(user(text));
+            batch.push(Record::Held(Held { blocks: Vec::new() }));
+            batch.push(Record::Asked(Asked {
+                typed: Some(text.into()),
+                ..Asked::default()
+            }));
+        }
+        batch.push(Record::Assistant(raw(json!({"text":"answer"}))));
+        let mut written = 0;
+        for (seq, mut record) in (2..).zip(batch.clone()) {
+            assert!(
+                writer
+                    .append_torn(&mut history, batch.clone(), written + 5)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&log).unwrap(), before);
+            assert_eq!(history.entries().len(), 1);
+            written += Line::encode(seq, &mut record).0.len();
+        }
 
         writer.append(&mut history, user("three")).unwrap();
         drop(writer);
@@ -905,6 +1026,28 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
         let loaded = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one", "three"]);
         assert_eq!(summary(&loaded), summary(&history));
+    });
+}
+
+#[test]
+fn a_torn_turn_end_is_retried_before_a_later_turn_can_enter_its_fork() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "src", vec![user("one")]);
+        assert!(
+            writer
+                .append_torn(&mut history, vec![turn_end("t1")], 5)
+                .is_err()
+        );
+        writer.append(&mut history, user("two")).unwrap();
+        for (id, turn) in [("head", None), ("named", Some("t1"))] {
+            let forked = fork(&home, "src", header(id), turn, ForkCopy::History, FORMAT).unwrap();
+            assert_eq!(summary(&forked), ["one", "end t1"]);
+        }
+        assert_eq!(
+            summary(&load(&home, "src").unwrap()),
+            ["one", "end t1", "two"]
+        );
     });
 }
 
@@ -1007,7 +1150,7 @@ fn a_log_of_another_format_version_fails_session_missing() {
         let home = TempHome::new();
         let mut newer = header("s1");
         newer.version = LOG_VERSION + 1;
-        drop(<History>::create(&home, newer, interrupted).unwrap());
+        drop(<History>::create(&home, newer, FORMAT).unwrap());
 
         let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a log of another version loaded");
@@ -1063,7 +1206,7 @@ fn memory_holds_the_bytes_the_log_does() {
         assert_eq!(loaded.prefix().unwrap().get(), "{\"a\":  1}");
 
         // A native thread's first request reads it right after the append.
-        let mut native = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let mut native = History::<LogItem>::create(&home, header("s2"), FORMAT).unwrap();
         let mut writer = native.lock().unwrap();
         writer.append(&mut native, Record::Prefix(item)).unwrap();
         assert_eq!(native.read_prefix().unwrap().unwrap().get(), "{\"a\":  1}");
@@ -1082,14 +1225,7 @@ fn a_log_that_cannot_be_read_fails_session_missing_naming_the_file() {
             panic!("an unreadable log loaded");
         };
         assert!(message.contains(&log.display().to_string()), "{message}");
-        let forked = fork(
-            &home,
-            "s1",
-            header("fk"),
-            None,
-            ForkCopy::History,
-            interrupted,
-        );
+        let forked = fork(&home, "s1", header("fk"), None, ForkCopy::History, FORMAT);
         assert!(matches!(forked, Err(Error::Missing(_))));
     });
 }
@@ -1103,14 +1239,7 @@ fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
         // A folder neither links nor copies as a file.
         fs::create_dir_all(&odd).unwrap();
 
-        let forked = fork(
-            &home,
-            "src",
-            header("fk"),
-            None,
-            ForkCopy::History,
-            interrupted,
-        );
+        let forked = fork(&home, "src", header("fk"), None, ForkCopy::History, FORMAT);
         let Err(Error::Missing(message)) = forked else {
             panic!("the fork did not fail session_missing");
         };
@@ -1126,7 +1255,7 @@ fn the_first_prompt_of_a_fork_does_not_read_its_log_again() {
         let home = TempHome::new();
         drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
         let copy = ForkCopy::History;
-        let forked = fork(&home, "src", header("fk"), None, copy, interrupted).unwrap();
+        let forked = fork(&home, "src", header("fk"), None, copy, FORMAT).unwrap();
         let mut forked = fork::finish(&home, forked, Ok(vec![user("own")])).unwrap();
         let read = forked.entries().as_ptr();
         let mut writer = forked.lock().unwrap();
@@ -1153,9 +1282,8 @@ fn a_fork_that_fails_to_load_leaves_no_files() {
         writer.write_blob(b"x", "png").unwrap();
         drop((history, writer));
         let log = Paths::new(&home, "src").unwrap().log();
-        // Valid JSON, but no tool call. The source's load skips it, since the last compaction
-        // follows it. The fork from t1 copies it and no compaction.
-        append_raw(&log, b"{\"seq\":2,\"tool_call\":{}}\n");
+        // The source no longer needs the newer record, but a fork before compaction does.
+        append_raw(&log, b"{\"seq\":2,\"hologram\":{}}\n");
         append_raw(&log, &Line::encode(3, &mut turn_end("t1")).0);
         append_raw(
             &log,
@@ -1169,7 +1297,7 @@ fn a_fork_that_fails_to_load_leaves_no_files() {
             header("fk"),
             Some("t1"),
             ForkCopy::History,
-            interrupted,
+            FORMAT,
         );
         assert!(matches!(forked, Err(Error::Missing(_))));
         let fk = Paths::new(&home, "fk").unwrap();
@@ -1209,15 +1337,7 @@ fn a_fork_of_a_running_source_stops_at_its_last_finished_turn() {
 
         let mut fork_header = header("fk");
         fork_header.parent = Some("src".to_owned());
-        let forked = fork(
-            &home,
-            "src",
-            fork_header,
-            None,
-            ForkCopy::History,
-            interrupted,
-        )
-        .unwrap();
+        let forked = fork(&home, "src", fork_header, None, ForkCopy::History, FORMAT).unwrap();
         assert_eq!(summary(&forked), ["one", "end t1"]);
         assert_eq!(forked.header().parent.as_deref(), Some("src"));
     });
@@ -1240,7 +1360,7 @@ fn a_fork_of_the_whole_thread_has_the_settings_picked_after_its_last_turn() {
         let (_source, _writer) = session(&home, "src", records);
         let models = |id: &str, turn: Option<&str>| {
             let copy = ForkCopy::History;
-            let forked = fork(&home, "src", header(id), turn, copy, interrupted).unwrap();
+            let forked = fork(&home, "src", header(id), turn, copy, FORMAT).unwrap();
             let entries = forked.entries().iter();
             let bodies = entries.filter_map(|entry| match &entry.record {
                 Record::Config(body) => Some(body.get().to_owned()),
@@ -1269,7 +1389,7 @@ fn a_fork_from_an_earlier_turn_stops_at_that_turn() {
             header("fk"),
             Some("t1"),
             ForkCopy::History,
-            interrupted,
+            FORMAT,
         )
         .unwrap();
         assert_eq!(summary(&forked), ["one", "end t1"]);
@@ -1280,7 +1400,7 @@ fn a_fork_from_an_earlier_turn_stops_at_that_turn() {
             header("fk2"),
             Some("t9"),
             ForkCopy::History,
-            interrupted,
+            FORMAT,
         );
         assert!(matches!(gone, Err(Error::NoTurn(_))));
         assert!(!Paths::new(&home, "fk2").unwrap().log().exists());
@@ -1293,15 +1413,7 @@ fn a_fork_of_a_fork_starts_from_an_inherited_turn() {
         let home = TempHome::new();
         let records = vec![user("one"), turn_end("t1"), user("two"), turn_end("t2")];
         drop(session(&home, "src", records));
-        let mut first = fork(
-            &home,
-            "src",
-            header("f1"),
-            None,
-            ForkCopy::History,
-            interrupted,
-        )
-        .unwrap();
+        let mut first = fork(&home, "src", header("f1"), None, ForkCopy::History, FORMAT).unwrap();
         let mut writer = first.lock().unwrap();
         writer.append(&mut first, user("three")).unwrap();
         writer.append(&mut first, turn_end("t3")).unwrap();
@@ -1313,7 +1425,7 @@ fn a_fork_of_a_fork_starts_from_an_inherited_turn() {
             header("f2"),
             Some("t1"),
             ForkCopy::History,
-            interrupted,
+            FORMAT,
         )
         .unwrap();
         assert_eq!(summary(&second), ["one", "end t1"]);
@@ -1339,7 +1451,7 @@ fn a_claude_fork_hands_the_settings_after_its_turn_to_the_engine() {
         let claude_fork = |id: &str, turn: Option<&str>| {
             let mut later = Vec::new();
             let copy = ForkCopy::SinceCompaction(&mut later);
-            let forked = fork(&home, "src", header(id), turn, copy, interrupted).unwrap();
+            let forked = fork(&home, "src", header(id), turn, copy, FORMAT).unwrap();
             let configs = forked.entries().iter();
             let configs = configs.filter(|entry| matches!(entry.record, Record::Config(_)));
             assert_eq!(configs.count(), 1 + usize::from(turn.is_none()));
@@ -1387,7 +1499,7 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
                 header(id),
                 turn,
                 ForkCopy::SinceCompaction(&mut Vec::new()),
-                interrupted,
+                FORMAT,
             )
         };
 
@@ -1432,7 +1544,7 @@ fn a_fork_sees_a_compaction_of_any_thread_it_came_from_after_the_last_turn_they_
                 ..header(id)
             };
             let copy = ForkCopy::SinceCompaction(&mut Vec::new());
-            fork(&home, source, header, None, copy, interrupted).unwrap()
+            fork(&home, source, header, None, copy, FORMAT).unwrap()
         };
         let mut first = claude_fork("src", "f1");
         let own = vec![user("three"), claude_end("t3", "a3")];
@@ -1467,7 +1579,7 @@ fn a_claude_fork_fails_when_a_compaction_follows_the_last_finished_turn() {
             header("fk"),
             None,
             ForkCopy::SinceCompaction(&mut Vec::new()),
-            interrupted,
+            FORMAT,
         );
         assert!(matches!(forked, Err(Error::NoTurn(_))));
         assert!(!Paths::new(&home, "fk").unwrap().log().exists());
@@ -1482,15 +1594,7 @@ fn a_fork_links_the_source_images_and_numbers_new_ones_after_them() {
         let (_source, mut writer) = session(&home, "src", records);
         let name = writer.write_blob(b"png bytes", "png").unwrap();
 
-        let mut forked = fork(
-            &home,
-            "src",
-            header("fk"),
-            None,
-            ForkCopy::History,
-            interrupted,
-        )
-        .unwrap();
+        let mut forked = fork(&home, "src", header("fk"), None, ForkCopy::History, FORMAT).unwrap();
         let linked = forked.paths().blobs().join(&name);
         assert_eq!(fs::read(&linked).unwrap(), b"png bytes");
         #[cfg(unix)]
@@ -1541,7 +1645,7 @@ fn a_fork_links_only_the_images_its_history_names() {
         }
         let images = |id: &str, turn| {
             let (from, to) = ("src", header(id));
-            let forked = fork(&home, from, to, turn, ForkCopy::History, interrupted).unwrap();
+            let forked = fork(&home, from, to, turn, ForkCopy::History, FORMAT).unwrap();
             let files = fs::read_dir(forked.paths().blobs()).unwrap();
             let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
             names.sort();
@@ -1682,7 +1786,7 @@ fn the_list_pages_through_the_threads_with_a_message_by_the_end_of_their_last_tu
                 route,
                 ..header(id)
             };
-            let mut history = History::<LogItem>::create(&home, header, interrupted).unwrap();
+            let mut history = History::<LogItem>::create(&home, header, FORMAT).unwrap();
             let mut writer = history.lock().unwrap();
             writer.append_all(&mut history, records).unwrap();
             let end = at.map(|at| {

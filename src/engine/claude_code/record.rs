@@ -23,7 +23,7 @@ use crate::limits::{
 use crate::mcp::toolbox::Offers;
 use crate::model::Usage;
 use crate::prompt::{self, repeats::Latest};
-use crate::session::history::History;
+use crate::session::history::{History, LogFormat};
 use crate::session::record::{
     ChangeState, Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult,
     ToolsOffered, TurnEnd,
@@ -576,8 +576,18 @@ pub fn tool_result(call_id: &str, is_error: bool) -> Record {
     })
 }
 
+pub const LOG_FORMAT: &LogFormat = &LogFormat {
+    interrupted: interrupted_result,
+    valid_prefix: |body| {
+        body.get().starts_with('{') && serde_json::from_str::<Prefix>(body.get()).is_ok()
+    },
+    valid_config: |body| {
+        body.get().starts_with('{') && serde_json::from_str::<Config>(body.get()).is_ok()
+    },
+};
+
 /// The result loading gives a call the log holds no result for (`History::load`).
-pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
+fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
     raw(&Outcome {
         outcome: INTERRUPTED.into(),
     })

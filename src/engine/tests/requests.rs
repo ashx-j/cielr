@@ -16,7 +16,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
-use crate::engine::native::History;
+use crate::engine::native::{History, LOG_FORMAT};
 use crate::engine::{Engine, Event, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
@@ -145,6 +145,43 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             assert_eq!(server.seen().len(), 1);
         });
     }
+}
+
+#[test]
+fn malformed_settings_fail_resume_before_the_first_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        drop(thread);
+        let path = log_path(&scratch, &id);
+        let header = std::fs::read_to_string(&path).unwrap();
+        for (kind, body) in [
+            ("prefix", json!("oops")),
+            (
+                "prefix",
+                json!({"model":"test","systemPrompt":"ok","tools":[{}]}),
+            ),
+            ("config", json!({"mode":"unknown"})),
+            (
+                "compaction",
+                json!({"info":{}, "start":[{"config":{"mode":"unknown"}}]}),
+            ),
+        ] {
+            std::fs::write(&path, format!("{header}{{\"seq\":1,\"{kind}\":{body}}}\n")).unwrap();
+            let Err(failure) = engine.resume(&id, settings(None)).await else {
+                panic!("resumed with {kind} {body}");
+            };
+            assert_eq!(failure.class, ErrorClass::SessionMissing);
+            assert!(
+                failure.message.contains("line 2 ") && failure.message.contains(&id),
+                "{failure:?}"
+            );
+        }
+        assert!(server.seen().is_empty());
+    });
 }
 
 #[test]
@@ -726,7 +763,7 @@ fn a_turn_connects_only_with_its_log_locked_and_a_usable_sign_in() {
 
         accounts.borrow_mut().insert("1".into(), "token".into());
         let thread = new_thread(&engine, &scratch, Some("1")).await;
-        let other = History::load(&scratch.home(), thread.id(), |_| unreachable!());
+        let other = History::load(&scratch.home(), thread.id(), LOG_FORMAT);
         let lock = other.unwrap().lock().unwrap();
         let busy = failure(&thread).await;
         assert_eq!(busy.class, ErrorClass::SessionBusy);

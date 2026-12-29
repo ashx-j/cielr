@@ -561,7 +561,7 @@ pub fn keep_all(history: &History) -> io::Result<Plan> {
 /// reasoning item and the items it led to, stay together. An environment item is no such start:
 /// a fork into another cwd ends with one, and a tail of only that would lose the last answer.
 fn cut_points(entries: &[Entry]) -> Vec<bool> {
-    let mut open: Vec<&str> = Vec::new();
+    let mut open = HashSet::new();
     let mut after_output = false;
     entries
         .iter()
@@ -576,8 +576,12 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
             };
             let valid = starts && open.is_empty();
             match &entry.record {
-                Record::ToolCall(call) => open.push(&call.call_id),
-                Record::ToolResult(result) => open.retain(|id| *id != result.call_id),
+                Record::ToolCall(call) => {
+                    open.insert(&call.call_id);
+                }
+                Record::ToolResult(result) => {
+                    open.remove(&result.call_id);
+                }
                 _ => {}
             }
             after_output = output;
