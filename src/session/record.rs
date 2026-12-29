@@ -546,6 +546,8 @@ pub enum Recovery {
     /// next, as long as there is one. `request` is a hash of all that sets its answer, and `context` the size of the
     /// thread.
     Summary { request: String, context: u64 },
+    /// A lower context size reported between requests after a failed summary.
+    Lower { context: u64 },
     /// The provider turned that summary request away before it wrote anything, which costs
     /// nothing, so a later turn may send it again.
     Unpaid { request: String },
@@ -554,9 +556,23 @@ pub enum Recovery {
     Refused { request: String },
     /// The summary that request brought for a part of the history, for the next try when a later
     /// part fails.
-    Part { request: String, summary: String },
+    Part {
+        request: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<SummarySpan>,
+    },
     /// Every way to ask was used up, some by a broken connection or a stop. Those count as new.
     StartOver,
+}
+
+/// The groups of a partial summary and the character limit used for a shortened group.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SummarySpan {
+    pub start: usize,
+    pub end: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 /// A record with its sequence number, as `History` keeps it.

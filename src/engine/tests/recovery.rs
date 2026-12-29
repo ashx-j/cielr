@@ -45,6 +45,119 @@ fn rejected() -> Reply {
     Reply::status(400, &[], body)
 }
 
+fn limited() -> Reply {
+    Reply::status(
+        429,
+        &[],
+        r#"{"error":{"code":"usage_limit_reached","message":"limit"}}"#,
+    )
+}
+
+#[test]
+fn an_unpaid_summary_waits_until_the_next_turn_even_after_an_overflow() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 260_000),
+            limited(),
+            overflow(),
+            answer("Summary.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        say(&thread, "one", &sink).await.unwrap();
+        let failure = say(&thread, "two", &sink).await.unwrap_err();
+        assert_eq!(failure.class, ErrorClass::ContextOverflow);
+        assert_eq!(server.seen().len(), 3);
+        thread.close().await.unwrap();
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        thread.compact(None, &sink).await.result.unwrap();
+        assert_eq!(summary_request(&server, 1), summary_request(&server, 3));
+    });
+}
+
+#[test]
+fn the_smallest_overflow_of_each_model_still_compacts_first_after_resume() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 120_000),
+            overflow(),
+            limited(),
+            limited(),
+            overflow(),
+            overflow(),
+            limited(),
+            answer("Summary.", 100),
+            answer("Done.", 200),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        say(&thread, "one", &sink).await.unwrap();
+        for (model, text) in [
+            ("gpt-6.2", "two"),
+            ("gpt-6.2", &"x".repeat(80_000)),
+            ("gpt-other", "two"),
+        ] {
+            thread.set_model(model);
+            let failure = say(&thread, text, &sink).await.unwrap_err();
+            assert_eq!(failure.class, ErrorClass::ContextOverflow);
+        }
+        thread.close().await.unwrap();
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        thread.set_model("gpt-6.2");
+        say(&thread, "two", &sink).await.unwrap();
+        assert!(summary_request(&server, 7).contains("[User]: one"));
+        assert!(text_of(&server, 8).contains("Summary."));
+    });
+}
+
+#[test]
+fn a_paid_prefix_survives_a_larger_cut_and_a_resume() {
+    for changed_focus in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 100),
+                answer("Two.", 100),
+                overflow(),
+                answer("Paid prefix.", 50),
+                broken(),
+                answer("Three.", 100),
+                answer("Done.", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::new(272_000);
+            say(&thread, "first", &sink).await.unwrap();
+            say(&thread, "second", &sink).await.unwrap();
+            assert!(thread.compact(None, &sink).await.result.is_err());
+            say(&thread, "third", &sink).await.unwrap();
+            thread.close().await.unwrap();
+            let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+            let focus = changed_focus.then_some("Keep dates.");
+            thread.compact(focus, &sink).await.result.unwrap();
+            let request = summary_request(&server, 6);
+            assert_eq!(
+                request.contains("Paid prefix."),
+                !changed_focus,
+                "{request}"
+            );
+            assert_eq!(
+                request.contains("[User]: first"),
+                changed_focus,
+                "{request}"
+            );
+            assert!(request.contains("[Assistant]: One.") && request.contains("[User]: third"));
+        });
+    }
+}
+
 #[test]
 fn an_estimate_past_the_window_never_blocks_a_thread() {
     let scratch = Scratch::new();
