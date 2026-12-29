@@ -151,7 +151,7 @@ pub struct Call<'a> {
     pub call_id: &'a str,
     pub namespace: &'a str,
     pub name: &'a str,
-    /// The model's arguments, as text. Empty text counts as no arguments.
+    /// The model's arguments, as text.
     pub arguments: &'a str,
     /// What `Toolbox::find` said when the call was decided on. A call of a tool of Ciel's, which
     /// nobody is asked about, reaches no other server.
@@ -449,6 +449,17 @@ impl Toolbox {
         }
     }
 
+    // A provider can omit the argument text when the tool needs no arguments.
+    pub fn arguments<'a>(&self, namespace: &str, name: &str, text: &'a str) -> &'a str {
+        if text.trim().is_empty()
+            && let Some(tool) = self.offers.borrow().get(namespace, name)
+            && schema::has_no_required_fields(&tool.input_schema)
+        {
+            return "{}";
+        }
+        text
+    }
+
     /// Runs a call of a tool `find` found. A long result is cut, and `output_dir` then holds
     /// the whole of it. A `cancel` tells the server to stop and ends the call at once. The result
     /// then says whether the tool may have run.
@@ -458,10 +469,7 @@ impl Toolbox {
         output_dir: &Path,
         cancel: &CancelSignal,
     ) -> ToolOutput {
-        let arguments = match call.arguments.trim() {
-            "" => "{}",
-            arguments => arguments,
-        };
+        let arguments = self.arguments(call.namespace, call.name, call.arguments);
         let arguments = match serde_json::from_str::<&RawValue>(arguments) {
             Ok(raw) if raw.get().starts_with('{') => raw,
             _ => {

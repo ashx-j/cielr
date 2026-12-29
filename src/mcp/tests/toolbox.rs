@@ -312,7 +312,29 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         let file = dir.path("call_1.log");
         assert!(text.len() < TOOL_RESULT_MAX_BYTES + 500);
         assert!(text.ends_with(&format!("Full output: {}]", file.display())));
-        assert_eq!(std::fs::read_to_string(file).unwrap(), long);
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            format!("{long}\n{{\"n\":1}}")
+        );
+    });
+}
+
+#[test]
+fn structured_output_is_kept_once_even_with_other_text() {
+    run(LIMIT, async {
+        let job = json!({"jobId":"job_123","status":"scheduled"});
+        let duplicate = r#"{ "status": "scheduled", "jobId": "job_123" }"#;
+        for text in ["job scheduled", "", r#"{"status":"scheduled"}"#, duplicate] {
+            let result = serde_json::from_value(json!({
+                "content":[{"type":"text","text":text}],
+                "structuredContent":job
+            }))
+            .unwrap();
+            let output = crate::mcp::output::tool_output(result, "job", Path::new("")).await;
+            let shown = output_text(&output);
+            assert!(shown.contains(text));
+            assert_eq!(shown.matches("job_123").count(), 1);
+        }
     });
 }
 

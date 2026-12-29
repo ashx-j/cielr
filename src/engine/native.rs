@@ -2348,11 +2348,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     arguments,
                 }) => {
                     let tool = named(namespace.as_deref(), &name);
+                    let arguments = self.thread.mcp.arguments(
+                        namespace.as_deref().unwrap_or_default(),
+                        &name,
+                        &arguments,
+                    );
+                    let input = Input::parse(tool, arguments);
                     Kind::Call(Call {
                         call_id: call_id.into_owned(),
                         namespace: namespace.map(Cow::into_owned),
                         name: name.into_owned(),
-                        input: Input::parse(tool, &arguments),
+                        input,
                     })
                 }
                 Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
