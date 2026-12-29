@@ -7,11 +7,9 @@
 //! `TAIL_BYTES`. The file is made when they no longer hold all of the output, or at the end of a
 //! shorter one that is cut.
 //!
-//! A timeout (counted from the start) or a cancel kills the command's process group. When the
-//! shell exits by itself, processes it left running in the background are not killed, and the
-//! result keeps reading their output until it stays quiet for `PIPE_GRACE`, the pipes close, or
-//! the timeout or a cancel comes. A timeout or cancel then keeps the shell's exit code and adds
-//! a line saying the output was cut short.
+//! A timeout or cancel kills the process group, even while reading output after the shell
+//! exits. That reading ends when the pipes close or stay quiet for `PIPE_GRACE`. An interruption
+//! during it keeps the shell's exit code and adds a line saying the output was cut short.
 //!
 //! With `background` the command starts in [`super::background`] and the call returns at once.
 
@@ -73,11 +71,22 @@ pub async fn run(
     if args.background == Some(true) {
         let commands = &ctx.commands;
         // Not a part of the code that every other command runs.
-        return on_heap(commands.start(&args.command, timeout, call_id, ctx)).await;
+        return tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(aborted()),
+            result = on_heap(commands.start(&args.command, timeout, call_id, ctx, cancel)) => result,
+        };
     }
     let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
     let output_path = output_path(&ctx.output_dir, call_id);
-    let (command, _command_file) = command(&args.command, ctx, &output_path).await?;
+    let (command, _command_file) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(aborted()),
+        result = command(&args.command, ctx, &output_path) => result?,
+    };
+    if cancel.is_cancelled() {
+        return Ok(aborted());
+    }
     let mut child = match proc::spawn(command) {
         Ok(child) => child,
         Err(error) => return Err(could_not_start(error, &ctx.cwd).await),
@@ -92,28 +101,33 @@ pub async fn run(
     };
     let group = child.id();
     let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::InTurns);
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = Instant::now() + timeout;
     let show_due = tokio::time::sleep(LIVE_OUTPUT_EVERY);
-    tokio::pin!(deadline, show_due);
-    let mut exited = None;
+    let interrupt = async {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Stop::Cancel,
+            () = tokio::time::sleep_until(deadline) => Stop::Timeout(timeout.as_secs_f64()),
+        }
+    };
+    tokio::pin!(interrupt, show_due);
+    let mut exited = false;
     let mut quiet_since = Instant::now();
     let mut has_new = false;
 
+    let wait_error = |e| format!("Could not wait for bash: {e}");
     let stop = loop {
-        if exited.is_some() && pipes.are_closed() {
+        if exited && pipes.are_closed() {
             break None;
         }
         tokio::select! {
-            bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
-                sink.push(bytes).await;
-                quiet_since = Instant::now();
-                has_new = true;
-            },
-            status = child.wait(), if exited.is_none() => {
-                let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
-                exited = Some(status);
+            biased;
+            result = child.exited(), if !exited => {
+                result.map_err(wait_error)?;
+                exited = true;
                 quiet_since = Instant::now();
             }
+            reason = &mut interrupt => break Some(reason),
             () = &mut show_due, if has_new && show.is_some() => {
                 // The next one replaces it, so a slow client gets fewer.
                 if unread::CLIENT.is_up_to_date() {
@@ -122,30 +136,63 @@ pub async fn run(
                 }
                 show_due.as_mut().reset(Instant::now() + LIVE_OUTPUT_EVERY);
             }
-            () = quiet_until(quiet_since + PIPE_GRACE), if exited.is_some() => break None,
-            () = &mut deadline => break Some(Stop::Timeout(timeout.as_secs_f64())),
-            () = cancel.cancelled() => break Some(Stop::Cancel),
+            bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
+                if let Some(reason) = sink.push(bytes, &mut interrupt).await {
+                    break Some(reason);
+                }
+                quiet_since = Instant::now();
+                has_new = true;
+            },
+            () = wait_until(Some(quiet_since + PIPE_GRACE)), if exited => break None,
         }
     };
-    // Processes the command left running in the background (`&`) differ by platform once the
-    // shell exited by itself. On Linux they are not killed: the shell was reaped, so its group
-    // id may already name another group. They keep running until they next write, when the
-    // closed pipe ends them with SIGPIPE. On Windows dropping `child` closes its job, which ends
-    // them.
-    if exited.is_none() {
+    // Reaping releases the Linux group id, so kill before waiting even if the shell exited.
+    if stop.is_some() {
         child.kill_group();
-        let _ = child.wait().await;
     }
+    let status = child.wait().await.map_err(wait_error)?;
     drop(child);
+    drop(pipes);
     if let Some(group) = group {
         ctx.commands.left(group, &args.command);
     }
-    Ok(sink.finish(exited, stop).await)
+    Ok(sink
+        .finish(exited.then_some(status), stop, cancel, deadline)
+        .await)
+}
+
+pub(super) fn aborted() -> ToolOutput {
+    ToolOutput {
+        raw_output: Some(serde_json::json!({ "exitCode": null })),
+        ..super::failure("Command aborted".into())
+    }
 }
 
 /// Ends at `end`. The timer is made at the first poll, so a wait that is never polled costs none.
-async fn quiet_until(end: Instant) {
-    tokio::time::sleep_until(end).await;
+pub(super) async fn wait_until(end: Option<Instant>) {
+    match end {
+        Some(end) => tokio::time::sleep_until(end).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Give the last output a chance to finish after an interrupt, even if the disk is stalled.
+pub(super) async fn finish_output<T>(
+    work: impl Future<Output = T>,
+    cancel: &CancelSignal,
+    deadline: Option<Instant>,
+) -> Option<T> {
+    let limit = async {
+        tokio::select! {
+            () = cancel.cancelled() => (),
+            () = wait_until(deadline) => (),
+        }
+        tokio::time::sleep(PIPE_GRACE).await;
+    };
+    tokio::select! {
+        result = work => Some(result),
+        () = limit => None,
+    }
 }
 
 /// The call's `timeout`, if it has one.
@@ -221,13 +268,23 @@ enum Saved {
 }
 
 impl Sink<'_> {
-    async fn push(&mut self, bytes: &[u8]) {
-        self.counts.add(bytes);
+    async fn push(&mut self, bytes: &[u8], interrupt: impl Future<Output = Stop>) -> Option<Stop> {
+        let mut stop = None;
         if self.unsaved + bytes.len() > TAIL_BYTES {
-            self.save().await;
+            tokio::select! {
+                () = self.save() => (),
+                reason = interrupt => {
+                    // The write may still finish. Never retry it or advertise that file.
+                    self.file = Saved::Nowhere;
+                    self.unsaved = 0;
+                    stop = Some(reason);
+                }
+            }
         }
+        self.counts.add(bytes);
         push_tail(&mut self.tail, bytes);
         self.unsaved += bytes.len();
+        stop
     }
 
     /// Writes what the file doesn't have.
@@ -254,11 +311,21 @@ impl Sink<'_> {
 
     /// Builds the result. `exited` is the shell's status, `None` when it was killed; `stop` is
     /// what cut the reading short.
-    async fn finish(mut self, exited: Option<ExitStatus>, stop: Option<Stop>) -> ToolOutput {
+    async fn finish(
+        mut self,
+        exited: Option<ExitStatus>,
+        stop: Option<Stop>,
+        cancel: &CancelSignal,
+        deadline: Instant,
+    ) -> ToolOutput {
         let path = self.path;
         let (mut text, cut) = (self.counts).show(self.tail.make_contiguous(), Some(path));
-        if cut {
-            self.save().await;
+        if cut
+            && finish_output(self.save(), cancel, Some(deadline))
+                .await
+                .is_none()
+        {
+            self.file = Saved::Nowhere;
         }
         let nowhere = matches!(self.file, Saved::Nowhere);
         if nowhere {
@@ -336,8 +403,122 @@ mod tests {
     use serde_json::json;
 
     use super::PIPE_GRACE;
-    use crate::tools::test_support::{Scratch, call, dead, in_shell, os_pid, run_test, text};
+    use crate::tools::test_support::{Scratch, call, dead, gone, in_shell, os_pid, run_test, text};
     use crate::tools::{CancelSignal, Input, find, run};
+
+    fn hold_workers() -> Vec<std::sync::mpsc::Sender<()>> {
+        (0..crate::limits::BLOCKING_THREADS)
+            .map(|_| {
+                let (release, wait) = std::sync::mpsc::channel();
+                tokio::task::spawn_blocking(move || wait.recv());
+                release
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_stop_during_command_file_setup_never_starts_bash() {
+        let scratch = Scratch::new();
+        let ctx = scratch.context();
+        run_test(Duration::from_secs(10), async {
+            let held = hold_workers();
+            for background in [false, true] {
+                let cancel = CancelSignal::default();
+                let args = json!({"command": "echo late > marker", "background": background});
+                let input = Input::parse(find("bash"), &args.to_string());
+                let call = run(input, "call_1", &ctx, &cancel);
+                tokio::pin!(call);
+                tokio::select! {
+                    biased;
+                    _ = &mut call => panic!("the command file still waits for a worker"),
+                    () = tokio::task::yield_now() => (),
+                }
+                cancel.cancel();
+                let out = call.await;
+                assert_eq!(text(&out), "Command aborted");
+                assert_eq!(out.raw_output, Some(json!({"exitCode": null})));
+            }
+            drop(held);
+        });
+        assert_eq!(std::fs::read_dir(&ctx.output_dir).unwrap().count(), 0);
+        assert!(!scratch.path("marker").exists());
+        assert!(ctx.commands.running().is_empty());
+    }
+
+    #[test]
+    fn a_stalled_save_cannot_delay_a_stop_or_timeout() {
+        run_test(Duration::from_secs(15), async {
+            for timed_out in [false, true] {
+                let scratch = Scratch::new();
+                let ctx = scratch.context();
+                let cancel = CancelSignal::default();
+                let command = format!(
+                    "echo {} > shell; until [ -e go ]; do sleep 0.01; done; printf '%0102400dmore' 1; echo sent > sent; sleep 30; :",
+                    os_pid("$$")
+                );
+                let args = json!({"command": command, "timeout": if timed_out { 2 } else { 30 }});
+                let input = Input::parse(find("bash"), &args.to_string());
+                let block_save = async {
+                    let shell = pid(&scratch.path("shell")).await;
+                    let held = hold_workers();
+                    std::fs::write(scratch.path("go"), "").unwrap();
+                    while !scratch.path("sent").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if !timed_out {
+                        cancel.cancel();
+                    }
+                    (held, shell)
+                };
+                let (out, (held, shell)) =
+                    tokio::join!(run(input, "call_1", &ctx, &cancel), block_save);
+                assert!(dead(shell));
+                assert!(out.is_error);
+                assert_eq!(out.raw_output, Some(json!({"exitCode": null})));
+                assert!(text(&out).contains("The rest could not be saved."));
+                let end = if timed_out {
+                    "Command timed out after 2 seconds"
+                } else {
+                    "Command aborted"
+                };
+                assert!(text(&out).ends_with(end));
+                drop(held);
+            }
+        });
+    }
+
+    #[test]
+    fn a_stalled_save_cannot_delay_a_background_stop() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let command = format!(
+                "echo {} > shell; until [ -e go ]; do sleep 0.01; done; printf first; echo sent > sent; sleep 30; :",
+                os_pid("$$")
+            );
+            let out = call(
+                "bash",
+                json!({"command": command, "background": true}),
+                &ctx,
+            )
+            .await;
+            let crate::tools::Background::Started { task_id } = out.background.unwrap() else {
+                panic!("expected a background command");
+            };
+            let shell = pid(&scratch.path("shell")).await;
+            let held = hold_workers();
+            std::fs::write(scratch.path("go"), "").unwrap();
+            while !scratch.path("sent").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ctx.commands.stop_for_user(&task_id).await.unwrap();
+            assert!(dead(shell));
+            drop(held);
+        });
+    }
 
     #[test]
     fn an_interrupt_kills_the_whole_process_group() {
@@ -443,13 +624,13 @@ mod tests {
         });
     }
 
-    /// Waits until cielR has reaped the shell that wrote its process id to `file`.
-    async fn shell_exited(file: &Path) {
-        let reaped = |pid: &str| {
-            let pid = pid.trim().parse().unwrap();
-            dead(pid) && !Path::new(&format!("/proc/{pid}")).exists()
-        };
-        while !std::fs::read_to_string(file).is_ok_and(|pid| pid.ends_with('\n') && reaped(&pid)) {
+    async fn pid(file: &Path) -> u32 {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(file)
+                && pid.ends_with('\n')
+            {
+                return pid.trim().parse().unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -467,7 +648,7 @@ mod tests {
                 os_pid("$$")
             );
             let release = async {
-                shell_exited(&scratch.path("shell")).await;
+                gone(pid(&scratch.path("shell")).await).await;
                 tokio::time::sleep(PIPE_GRACE * 2).await;
                 std::fs::write(scratch.path("go"), "").unwrap();
             };
@@ -482,13 +663,18 @@ mod tests {
     fn the_timeout_ends_the_reading_after_the_shell_exited() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
-            let args = json!({ "command": "(while true; do echo tick; done) &", "timeout": 2 });
+            let command = format!(
+                "sleep 30 >/dev/null 2>&1 & echo {} > sleeper; (while true; do echo tick; done) &",
+                os_pid("$!")
+            );
+            let args = json!({ "command": command, "timeout": 2 });
             let out = call("bash", args, &scratch.context()).await;
             assert!(!out.is_error, "{}", text(&out));
             assert!(text(&out).ends_with(
                 "\n\n[The command exited, but a process it started in the background kept writing. Output stopped at the 2 second timeout.]"
             ));
             assert_eq!(out.raw_output.unwrap()["exitCode"], 0);
+            gone(pid(&scratch.path("sleeper")).await).await;
         });
     }
 
@@ -499,14 +685,15 @@ mod tests {
             let ctx = scratch.context();
             let cancel = CancelSignal::default();
             let command = format!(
-                "(while true; do echo tick; done) & echo {} > shell; exit 3",
+                "sleep 30 >/dev/null 2>&1 & echo {} > sleeper; (while true; do echo tick; done) & echo {} > shell; exit 3",
+                os_pid("$!"),
                 os_pid("$$")
             );
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
             let call = run(input, "call_1", &ctx, &cancel);
             let interrupt = async {
-                shell_exited(&scratch.path("shell")).await;
+                gone(pid(&scratch.path("shell")).await).await;
                 // Windows tells cielR of the exit from another thread, so let it read on.
                 let output = ctx.output_dir.join("call_1.log");
                 let read = || std::fs::metadata(&output).map_or(0, |file| file.len());
@@ -524,6 +711,7 @@ mod tests {
                 text(&out)
             );
             assert_eq!(out.raw_output.unwrap()["exitCode"], 3);
+            gone(pid(&scratch.path("sleeper")).await).await;
         });
     }
 

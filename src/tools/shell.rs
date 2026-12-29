@@ -43,18 +43,33 @@ pub async fn command(text: &str, _output_path: &Path) -> Result<(Command, Comman
 /// backslashes and characters outside the user's locale in it.
 #[cfg(windows)]
 pub async fn command(text: &str, output_path: &Path) -> Result<(Command, CommandFile), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     let bash = path()?;
     // bash would run only what comes before it.
     if text.contains('\0') {
         return Err("Could not start bash: the command holds a NUL character".into());
     }
     let fail = |e: std::io::Error| format!("Could not save the command for bash: {e}");
-    let file = output_path.with_extension(COMMAND_FILE_EXTENSION);
-    let file = CommandFile(std::path::absolute(file).map_err(fail)?);
-    if let Some(folder) = file.0.parent() {
-        tokio::fs::create_dir_all(folder).await.map_err(fail)?;
-    }
-    tokio::fs::write(&file.0, text).await.map_err(fail)?;
+    // A cancelled write can finish after the next call has started, even with the same call id.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{}-{id}.{COMMAND_FILE_EXTENSION}", std::process::id());
+    let path = std::path::absolute(output_path.with_file_name(name)).map_err(fail)?;
+    let text = text.to_owned();
+    let file = crate::tasks::spawn_blocking(move || {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let mut writer = std::fs::File::create_new(&path)?;
+        let file = CommandFile(path);
+        writer.write_all(text.as_bytes())?;
+        Ok(file)
+    })
+    .await
+    .map_err(|error| fail(error.into()))?
+    .map_err(fail)?;
     let name = file.0.to_string_lossy();
     let name = name.replace('\\', "/").replace('\'', r"'\''");
     let named = std::env::var_os(BASH_PATH_ENV).is_some_and(|set| !set.is_empty());

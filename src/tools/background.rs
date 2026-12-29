@@ -20,7 +20,6 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::future::pending;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -161,6 +160,7 @@ impl Commands {
         timeout: Option<Duration>,
         call_id: &str,
         ctx: &ToolContext,
+        cancel: &CancelSignal,
     ) -> Result<ToolOutput, String> {
         self.check_room()?;
         let path = output_path(&ctx.output_dir, call_id);
@@ -168,10 +168,14 @@ impl Commands {
         let file = OutputFile::open(&ctx.output_dir, &path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
+        if cancel.is_cancelled() {
+            return Ok(bash::aborted());
+        }
         let child = match proc::spawn(command) {
             Ok(child) => child,
             Err(error) => return Err(bash::could_not_start(error, &ctx.cwd).await),
         };
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let task_id = new_task_id();
         let (written, stop) = (Arc::default(), CancelSignal::default());
         let notice = match self.t3_code() {
@@ -204,9 +208,12 @@ impl Commands {
         let (commands, id) = (self.clone(), task_id.clone());
         tasks::spawn(async move {
             let _command_file = command_file;
-            let (exit_code, reason) = follow(child, file, &written, timeout, &stop).await;
+            let (exit_code, reason) = follow(child, file, &written, deadline, &stop).await;
             let written = lock(&written).clone();
-            let output = written.last(path, BACKGROUND_EXIT_OUTPUT_BYTES).await;
+            let last = written.last(path, BACKGROUND_EXIT_OUTPUT_BYTES);
+            let output = bash::finish_output(last, &stop, deadline)
+                .await
+                .unwrap_or_default();
             commands.end(&id, exit_code, reason, readable(&output));
         });
         Ok(ToolOutput {
@@ -528,38 +535,34 @@ async fn follow(
     mut child: proc::Child,
     mut file: OutputFile,
     written: &Mutex<Written>,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
     stop: &CancelSignal,
 ) -> (Option<i32>, ExitReason) {
     let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::StdoutFirst);
-    let reason = {
-        let deadline = async {
-            match timeout {
-                Some(timeout) => tokio::time::sleep(timeout).await,
-                None => pending().await,
-            }
-        };
-        let exited = child.exited();
-        tokio::pin!(deadline, exited);
-        loop {
-            tokio::select! {
-                Some(bytes) = pipes.next() => save(&mut file, written, bytes).await,
-                _ = &mut exited => break ExitReason::Exited,
-                () = &mut deadline => break ExitReason::TimedOut,
-                () = stop.cancelled() => break ExitReason::Stopped,
-            }
+    let deadline = bash::wait_until(deadline);
+    let drain = async {
+        while let Some(bytes) = pipes.next().await {
+            save(&mut file, written, bytes).await;
+        }
+    };
+    tokio::pin!(deadline, drain);
+    let mut drained = false;
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _ = child.exited() => break ExitReason::Exited,
+            () = stop.cancelled() => break ExitReason::Stopped,
+            () = &mut deadline => break ExitReason::TimedOut,
+            () = &mut drain, if !drained => drained = true,
         }
     };
     if reason != ExitReason::Exited {
         child.kill_group();
     }
-    let rest = async {
-        while let Some(bytes) = pipes.next().await {
-            save(&mut file, written, bytes).await;
-        }
-    };
     // A process the command left running may hold the pipes open.
-    let _ = tokio::time::timeout(PIPE_GRACE, rest).await;
+    if !drained {
+        let _ = tokio::time::timeout(PIPE_GRACE, drain).await;
+    }
     child.kill_group();
     let status = child.wait().await;
     match reason {
