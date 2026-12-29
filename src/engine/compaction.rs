@@ -281,8 +281,15 @@ fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
 
 /// Tokens a record adds to a request, estimated as 1 per 4 bytes and 1,200 per image.
 pub fn estimate<B: Body>(record: &Record<B>) -> u64 {
+    estimate_for(record, &|_| true)
+}
+
+pub fn estimate_for<B: Body>(record: &Record<B>, takes: &impl Fn(&str) -> bool) -> u64 {
     if let Record::Config(body) = record {
-        return body.get().len() as u64 / 4;
+        return match super::native::is_taken_level(body, takes) {
+            true => body.get().len() as u64 / 4,
+            false => 0,
+        };
     }
     let Some(item) = record.item() else {
         return 0;
@@ -658,26 +665,31 @@ pub fn request_text(
     words: &str,
     instructions: Option<&str>,
 ) -> String {
-    let mut text = format!(
-        "<conversation>\n{}\n</conversation>\n\n",
-        parts.join("\n\n")
-    );
-    if let Some(previous) = previous {
-        text.push_str(&format!(
-            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
-        ));
+    let mut pieces = vec!["<conversation>\n"];
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            pieces.push("\n\n");
+        }
+        pieces.push(part.as_ref());
     }
-    text.push_str(match previous {
-        Some(_) => UPDATE_PROMPT,
-        None => PROMPT,
-    });
+    pieces.push("\n</conversation>\n\n");
+    if let Some(old) = previous {
+        pieces.extend([
+            "<previous-summary>\n",
+            old,
+            "\n</previous-summary>\n\n",
+            UPDATE_PROMPT,
+        ]);
+    } else {
+        pieces.push(PROMPT);
+    }
     if !words.is_empty() {
-        text.push_str(&format!("\n\n{words}"));
+        pieces.extend(["\n\n", words]);
     }
-    if let Some(instructions) = instructions {
-        text.push_str(&format!("\n\nAdditional focus: {instructions}"));
+    if let Some(focus) = instructions {
+        pieces.extend(["\n\nAdditional focus: ", focus]);
     }
-    text
+    pieces.concat()
 }
 
 /// An item as the summary request shows it, or `None` for one the summary leaves out, such as

@@ -20,15 +20,15 @@ use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::log::read_failure;
-use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, new_id};
+use crate::engine::{CompactionState, Event, Failure, Sink, Stop, new_id};
 use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     COMPACTION_TAIL_RESULT_MAX_BYTES,
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
-use crate::model::{Credentials, ModelError, Unsent, Usage};
-use crate::prompt::repeats::hash;
+use crate::model::{Api, Credentials, ModelError, Unsent, Usage};
+use crate::prompt::repeats::hex;
 use crate::session::history::Ahead;
 use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
 
@@ -260,16 +260,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The tokens of the next request: the last request's reported usage and the estimate of the
     /// records written and staged since.
-    fn context(&self) -> u64 {
+    pub(super) fn context(&self) -> u64 {
         let (used, used_seq) = {
             let state = self.thread.state.borrow();
             (state.used, state.used_seq)
         };
-        let since = compaction::estimate_after(lock(&self.thread.log).history.entries(), used_seq);
+        let api = self.thread.shared.config.api;
+        let takes = self.accepted_levels();
+        let added = since(&lock(&self.thread.log).history, used_seq, api, takes);
         let staged: u64 = (self.pending.borrow().iter())
             .map(|pending| compaction::estimate(&pending.record))
             .sum();
-        used + since + staged
+        used + added + staged
     }
 
     /// Replaces the history before a cut with a summary, and reports it with
@@ -367,24 +369,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
         let thread = self.thread;
-        let settings = thread.state.borrow().turn_settings();
-        let tools = settings.tools;
         let summary = match plan.parts.is_empty() {
             true => {
                 Some((plan.previous.clone()).unwrap_or_else(|| compaction::NO_SUMMARY.to_owned()))
             }
-            false => (self.summarize(&plan, &settings, &info, requests).await)
-                .map_err(Unreplaced::NoSummary)?,
+            false => {
+                (self.summarize(&plan, &info, requests).await).map_err(Unreplaced::NoSummary)?
+            }
         };
         let Some(summary) = summary else {
             return Ok(None);
         };
+        let tools = thread.state.borrow().turn_settings().tools;
         let (system_prompt, environment) = thread.read_front(tools);
         let Some(environment) = self.uninterrupted(environment).await else {
             return Ok(None);
         };
         let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
+        let settings = thread.state.borrow().turn_settings();
         let (prefix, found) = {
             let in_prefix =
                 |namespace: &str, name: &str| rest.in_prefix.get(namespace, name).is_some();
@@ -491,7 +494,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let api = thread.shared.config.api;
             let front = encode_front(&prefix, &state.turn_settings(), self.sink.efforts(), api)?;
             let log = lock(&thread.log);
-            state.used = estimated(&log.history, &front);
+            state.used = estimated(&log.history, &front, api);
             state.used_seq = last_seq(&log.history);
             Ok(Some(front))
         });
@@ -510,19 +513,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn summarize(
         &self,
         plan: &Plan,
-        settings: &Settings,
         info: &CompactionInfo<'_>,
         requests: &Requests,
     ) -> Result<Option<String>, Failure> {
-        let effort = settings.effort.as_deref();
-        let front = self.thread.client.encode_prefix(&responses::Prefix {
-            model: &settings.model,
-            effort,
-            prompt_cache_key: None,
-            system_prompt: compaction::SYSTEM_PROMPT,
-            tools: &[],
-            uncached: self.thread.client.can_skip_cache(&settings.model),
-        });
         let context = self.context();
         let mut previous = plan.previous.clone();
         // Each with the most characters its items may have. The next one to summarize is the last.
@@ -539,7 +532,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 &plan.words,
                 info.instructions,
             );
-            let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
+            let settings = self.thread.state.borrow().turn_settings();
+            let effort = settings.effort.as_deref();
+            let request = summary_key(&settings.model, effort, &text);
             let (sent_before, part) = {
                 let log = lock(&self.thread.log);
                 let attempts = Attempts::read(log.history.entries());
@@ -566,6 +561,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     let state = CompactionState::InProgress;
                     self.emit(Event::Compaction { id: info.id, state });
                 }
+                let front = self.thread.client.encode_prefix(&responses::Prefix {
+                    model: &settings.model,
+                    effort,
+                    prompt_cache_key: responses::takes_cache_key(&settings.model)
+                        .then(|| self.thread.paths.id()),
+                    system_prompt: compaction::SYSTEM_PROMPT,
+                    tools: &[],
+                    uncached: self.thread.client.can_skip_cache(&settings.model),
+                });
                 let items = [InputItem::Message {
                     role: responses::Role::User,
                     content: vec![Content::Text(text.into())],
@@ -639,12 +643,26 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 }
 
+fn summary_key(model: &str, effort: Option<&str>, text: &str) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for piece in [model, "\n", effort.unwrap_or_default(), "\n", text] {
+        digest.update(piece.as_bytes());
+    }
+    hex(digest.finish())
+}
+
 /// The tokens of a request with `front` and the whole `history`, for a history whose size no
 /// provider reported yet.
-pub(super) fn estimated(history: &History, front: &Front) -> u64 {
-    let items = history.entries().iter();
-    let items: u64 = items.map(|entry| compaction::estimate(&entry.record)).sum();
-    front.bytes.len() as u64 / 4 + items
+pub(super) fn estimated(history: &History, front: &Front, api: Api) -> u64 {
+    front.bytes.len() as u64 / 4 + since(history, 0, api, |_| front.level.is_some())
+}
+
+pub(super) fn since(history: &History, seq: u64, api: Api, takes: impl Fn(&str) -> bool) -> u64 {
+    let after = history.entries().iter().filter(|entry| entry.seq > seq);
+    let sent = |level: &str| api != Api::ChatGpt && takes(level);
+    after
+        .map(|entry| compaction::estimate_for(&entry.record, &sent))
+        .sum()
 }
 
 /// Whether requests send an image of a tool result.
@@ -663,11 +681,12 @@ fn last_round(entries: &[Entry]) -> usize {
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
 /// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts, and one
 /// without `images` holds a line of text for each image. So an image the provider refuses does
-/// not stay in the thread. The prefix environment item, offered tools and images left out are
-/// written anew in front of the tail.
+/// not stay in the thread. The prefix, environment, settings, offered tools and images left out
+/// are written anew in front of the tail.
 fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Record>> {
     Ok(match &entry.record {
         Record::Prefix(_)
+        | Record::Config(_)
         | Record::Compaction(_)
         | Record::ToolsOffered(_)
         | Record::Recovery(_)
