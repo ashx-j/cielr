@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::body::{Framing, Step};
 use super::connection::Connection;
 use super::head::{Head, Headers};
-use super::{Error, Home};
+use super::{Error, Home, Stop};
 use crate::limits::HTTP_READS_AT_DROP_MAX;
 use crate::tasks;
 
@@ -115,16 +115,18 @@ impl Answer {
         Poll::Ready(end.map(|()| None))
     }
 
-    /// Reads the rest of a body whose content no longer matters, so the next request can have the
-    /// connection. Usually only the end is left and has arrived. Otherwise a task waits for it,
-    /// up to `limit`.
-    pub fn finish(mut self, limit: Duration) {
+    /// Return an already finished connection now. If the HTTP ending is late,
+    /// keep waiting only while the caller holds the guard and the timer allows.
+    pub fn finish(mut self, limit: Duration) -> Option<Stop> {
         self.read_what_arrived();
-        if self.connection.is_some() && self.home.is_some() {
-            tasks::spawn(tokio::time::timeout(limit, async move {
-                while let Ok(Some(_)) = self.chunk().await {}
-            }));
-        }
+        self.home.as_ref()?;
+        self.connection.as_ref()?;
+        let task = tasks::spawn(tokio::time::timeout(limit, async move {
+            // One more read, then Drop handles any immediately available tail.
+            // A server sending extra data continuously must not keep this task alive.
+            let _ = self.chunk().await;
+        }));
+        Some(Stop(task.abort_handle()))
     }
 
     fn read_what_arrived(&mut self) {

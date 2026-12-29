@@ -88,7 +88,7 @@ struct Waiting {
 }
 
 /// Stops a task when nobody needs it any more.
-struct Stop(AbortHandle);
+pub(crate) struct Stop(AbortHandle);
 
 impl Drop for Stop {
     fn drop(&mut self) {

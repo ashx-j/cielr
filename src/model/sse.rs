@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use memchr::memchr2;
+use memchr::{memchr2, memchr2_iter};
 
 use crate::limits::SSE_EVENT_MAX_BYTES;
 
@@ -28,6 +28,9 @@ pub struct SseDecoder {
     data: Data,
     /// `data` was handed out, so the next call starts a new event.
     dispatched: bool,
+    started: bool,
+    /// Wire bytes of complete lines in the current event, including discarded lines.
+    consumed: usize,
 }
 
 /// The `data` of the event being read. A single line stays where it is in `buf`, so a large
@@ -44,9 +47,72 @@ enum Data {
 #[derive(Debug)]
 pub struct TooLarge;
 
+/// Count wire bytes independently of the lines the consumer has already drained.
+/// A CR ends a line immediately. An optional LF after a blank CR belongs to neither
+/// the completed event nor the next one.
+struct EventSize {
+    bytes: usize,
+    partial_line: bool,
+    after_cr: bool,
+}
+
+impl EventSize {
+    fn check(&mut self, chunk: &[u8]) -> Result<(), TooLarge> {
+        let mut start = 0;
+        for end in memchr2_iter(b'\n', b'\r', chunk) {
+            let continuation = self.after_cr && end == start && chunk[end] == b'\n';
+            self.after_cr = chunk[end] == b'\r';
+            if !continuation || self.bytes != 0 {
+                self.bytes += end - start + 1;
+                if self.bytes > SSE_EVENT_MAX_BYTES {
+                    return Err(TooLarge);
+                }
+            }
+            if !continuation && end == start && !self.partial_line {
+                self.bytes = 0;
+            }
+            self.partial_line = false;
+            start = end + 1;
+        }
+        if start < chunk.len() {
+            self.partial_line = true;
+            self.after_cr = false;
+            self.bytes += chunk.len() - start;
+            if self.bytes > SSE_EVENT_MAX_BYTES {
+                return Err(TooLarge);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SseDecoder {
     /// Adds the next chunk of the body.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), TooLarge> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), TooLarge> {
+        // Until the first mismatch, buf holds only a possible prefix of the BOM.
+        if !self.started {
+            let remaining = &b"\xef\xbb\xbf"[self.buf.len()..];
+            if let Some(rest) = chunk.strip_prefix(remaining) {
+                self.buf.clear();
+                self.scanned = 0;
+                chunk = rest;
+            } else if remaining.starts_with(chunk) {
+                self.buf.extend_from_slice(chunk);
+                return Ok(());
+            }
+            self.started = true;
+        }
+        let unread = &self.buf[self.start..];
+        // Only look ahead for a boundary when the current event could exceed the cap.
+        if self.consumed + unread.len() + chunk.len() > SSE_EVENT_MAX_BYTES {
+            let mut size = EventSize {
+                bytes: self.consumed,
+                after_cr: self.after_cr,
+                partial_line: false,
+            };
+            size.check(unread)?;
+            size.check(chunk)?;
+        }
         let keep = match self.data {
             Data::Line(from, _) => from,
             _ => self.start,
@@ -59,13 +125,6 @@ impl SseDecoder {
                 *from -= keep;
                 *to -= keep;
             }
-        }
-        let held = match &self.data {
-            Data::Joined(text) => text.len(),
-            _ => 0,
-        };
-        if self.buf.len() + chunk.len() + held > SSE_EVENT_MAX_BYTES {
-            return Err(TooLarge);
         }
         self.buf.extend_from_slice(chunk);
         Ok(())
@@ -83,6 +142,9 @@ impl SseDecoder {
                 self.after_cr = false;
                 if self.buf[self.start] == b'\n' {
                     self.start += 1;
+                    if self.consumed != 0 {
+                        self.consumed += 1;
+                    }
                 }
             }
             self.scanned = self.scanned.max(self.start);
@@ -94,8 +156,10 @@ impl SseDecoder {
             let (line_start, line_end) = (self.start, self.scanned + offset);
             self.after_cr = self.buf[line_end] == b'\r';
             self.start = line_end + 1;
+            self.consumed += self.start - line_start;
 
             if line_start == line_end {
+                self.consumed = 0;
                 match self.data {
                     Data::None => continue,
                     Data::Line(from, to) if from == to => {
@@ -226,6 +290,43 @@ mod tests {
         let mut events = Vec::new();
         drain(&mut decoder, &mut events);
         assert_eq!(events, ["{}"]);
+    }
+
+    #[test]
+    fn only_the_initial_byte_order_mark_is_ignored() {
+        let bytes = "\u{feff}data: first\r\n\r\ndata: \u{feff}next\r\n\r\n".as_bytes();
+        for split in 0..=bytes.len() {
+            let mut decoder = SseDecoder::default();
+            let mut events = Vec::new();
+            for chunk in [&bytes[..split], &bytes[split..]] {
+                decoder.push(chunk).expect("the body fits");
+                drain(&mut decoder, &mut events);
+            }
+            assert_eq!(events, ["first", "\u{feff}next"], "split at {split}");
+        }
+    }
+
+    #[test]
+    fn the_limit_applies_to_each_event_in_a_chunk() {
+        let mut bytes = b"data: ".to_vec();
+        bytes.resize(SSE_EVENT_MAX_BYTES - 3, b'x');
+        bytes.extend_from_slice(b"\n\ndata: next\n\n");
+        let mut decoder = SseDecoder::default();
+        decoder.push(&bytes).expect("both events fit");
+        assert_eq!(decoder.next_event().unwrap().len(), SSE_EVENT_MAX_BYTES - 9);
+        assert_eq!(decoder.next_event().as_deref(), Some("next"));
+        assert!(decoder.next_event().is_none());
+    }
+
+    #[test]
+    fn a_line_split_does_not_reset_the_event_limit() {
+        let mut decoder = SseDecoder::default();
+        let mut bytes = b"data: ".to_vec();
+        bytes.resize(SSE_EVENT_MAX_BYTES - 2, b'x');
+        bytes.push(b'\n');
+        decoder.push(&bytes).expect("the first line fits");
+        assert!(decoder.next_event().is_none());
+        assert!(decoder.push(b"y\n").is_err());
     }
 
     #[test]

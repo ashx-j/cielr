@@ -550,9 +550,34 @@ fn a_finished_answer_gives_its_connection_back_when_the_rest_came() {
     });
     run(LIMIT, async {
         let client = plain();
-        client.send(get(port), b"").await.unwrap().finish(LIMIT);
+        let _waiting = client.send(get(port), b"").await.unwrap().finish(LIMIT);
         tokio::time::sleep(Duration::from_millis(200)).await;
         hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn dropping_the_wait_closes_an_unfinished_body() {
+    let (closed, eof) = tokio::sync::oneshot::channel();
+    let (port, server) = serve(move |listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhe\r\n")
+            .unwrap();
+        closed.send(stream.read(&mut [0]).unwrap()).unwrap();
+    });
+    run(LIMIT, async {
+        let response = plain().send(get(port), b"").await.unwrap();
+        let waiting = response.finish(LIMIT).expect("the HTTP ending is missing");
+        tokio::task::yield_now().await;
+        drop(waiting);
+        let n = tokio::time::timeout(Duration::from_secs(2), eof)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
     });
     server.join().unwrap();
 }

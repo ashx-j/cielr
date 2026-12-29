@@ -390,6 +390,9 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
+/// After a terminal event, allow a late HTTP ending to make the connection reusable.
+pub const MODEL_HTTP_END_WAIT: Duration = Duration::from_millis(200);
+
 /// Text or thinking events that came together go to the client in 1 piece, and in more than 1 past
 /// this. It keeps the first of them from waiting for the last.
 pub const MODEL_PIECE_BYTES: usize = 256;

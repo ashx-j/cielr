@@ -43,8 +43,8 @@ use crate::http::{
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
-    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_HTTP_END_WAIT, MODEL_PIECE_BYTES, MODEL_REFUSAL_PAUSE,
+    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1595,6 +1595,8 @@ pub struct Client<C> {
     credentials: C,
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
     refreshing: Mutex<()>,
+    /// One late HTTP ending at most. Replacing it or dropping the client cancels the wait.
+    finishing: Mutex<Option<http::Stop>>,
     timing: Timing,
     /// Sent with each request, so the provider routes a thread's requests to the machine that
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
@@ -1642,6 +1644,7 @@ impl<C: Credentials> Client<C> {
             url: Url::parse(url.as_ref()),
             credentials,
             refreshing: Mutex::new(()),
+            finishing: Mutex::new(None),
             timing,
             session: None,
             api: Api::ChatGpt,
@@ -1929,8 +1932,11 @@ impl<C: Credentials> Client<C> {
                 got_event = true;
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
-                    if way.kept {
-                        response.finish(self.timing.between_events);
+                    if way.kept
+                        && let Ok(mut waiting) = self.finishing.try_lock()
+                    {
+                        *waiting =
+                            response.finish(self.timing.between_events.min(MODEL_HTTP_END_WAIT));
                     }
                     return Ok(finished);
                 }
@@ -2681,6 +2687,78 @@ mod tests {
             result.expect("a retry reached the server");
             assert_eq!(text, "Hello");
             assert_eq!(server.seen().len(), 1);
+        });
+    }
+
+    #[test]
+    fn completed_events_do_not_leave_stalled_http_bodies_open() {
+        run(LIMIT, async {
+            use crate::model::testkit::read_request;
+            use tokio::io::BufReader;
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let timing = Timing {
+                between_events: Duration::from_secs(30),
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(url, timing);
+            let mut sockets = Vec::new();
+            for _ in 0..3 {
+                let serve = async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let (read, mut write) = socket.into_split();
+                    let mut read = BufReader::new(read);
+                    read_request(&mut read).await.unwrap();
+                    let bytes = sse_body(&[
+                        CREATED,
+                        MESSAGE_ADDED,
+                        &delta("Hello"),
+                        MESSAGE_DONE,
+                        COMPLETED,
+                    ]);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        bytes.len()
+                    );
+                    write.write_all(head.as_bytes()).await.unwrap();
+                    write.write_all(&bytes).await.unwrap();
+                    // Keep the write half alive but never send the terminating zero chunk.
+                    write.write_all(b"\r\n").await.unwrap();
+                    (read, write)
+                };
+                let ((result, text), socket) =
+                    join2(send_text(&client, &[user("hi")]), serve).await;
+                result.expect("the terminal event completed the response");
+                assert_eq!(text, "Hello");
+                sockets.push(socket);
+            }
+            // Keep the client and the runtime alive while checking for EOF.
+            timeout(Duration::from_secs(2), async {
+                for (read, _) in &mut sockets {
+                    assert_eq!(read.read(&mut [0]).await.unwrap(), 0);
+                }
+            })
+            .await
+            .expect("the stalled bodies should not wait for the model deadline");
+            drop(client);
+        });
+    }
+
+    #[test]
+    fn successive_completed_requests_reuse_the_connection() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![hello(), hello(), hello()]).await;
+            let client = client(server.url(), fast());
+            for _ in 0..3 {
+                let (result, text) = send_text(&client, &[user("hi")]).await;
+                result.expect("the answer finished");
+                assert_eq!(text, "Hello");
+            }
+            assert_eq!(server.seen().len(), 3);
+            assert_eq!(server.connections(), 1);
         });
     }
 
