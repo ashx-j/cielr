@@ -2150,6 +2150,52 @@ fn the_reviewer_reads_the_users_words_and_this_turns_calls_across_compactions() 
 }
 
 #[test]
+fn the_fallback_reviewer_uses_the_running_model_until_the_next_turn() {
+    let scratch = Scratch::new();
+    let mut cache = status_cache();
+    cache["models"][1]["id"] = json!("gpt-6-sol");
+    cache["models"][1]["efforts"] = json!(["medium", "high"]);
+    scratch.write("home/status/chatgpt.json", &cache.to_string());
+    run(LIMIT, async {
+        let ask = json!({"name": "ask_user", "arguments": {
+            "questions": [question("Save", &["yes", "later"], false, true)]}});
+        let replies = vec![
+            calls_reply(0, json!([ask, write_call(".envrc")])),
+            allow_reply(),
+            text_reply("Done."),
+            text_reply("Hi."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.set_option(3, &session, "model", "gpt-6-sol").await;
+        acp.send(&[prompt_request(4, &session, "Save it.")]).await;
+        let form = acp
+            .next_where(|line| line["method"] == "elicitation/create")
+            .await;
+        acp.set_option(5, &session, "model", "gpt-6-astra").await;
+        acp.set_option(6, &session, "reasoningEffort", "xhigh")
+            .await;
+        let answer = json!({"action": "accept", "content": {"q1": "yes"}});
+        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+            .await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.prompt(7, &session, "Hello.").await;
+        acp.end().await;
+        let bodies = model_bodies(&server);
+        assert_eq!(bodies.len(), 4);
+        for (index, body) in bodies.iter().enumerate() {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let (model, effort) = if index < 3 {
+                ("gpt-6-sol", "medium")
+            } else {
+                ("gpt-6-astra", "xhigh")
+            };
+            assert_eq!(request["model"], model, "request {index}");
+            assert_eq!(request["reasoning"]["effort"], effort, "request {index}");
+        }
+    });
+}
+
+#[test]
 fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -2918,6 +2964,44 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
             let level = (options.iter()).find(|option| option["id"] == "reasoningEffort");
             assert_eq!(level.unwrap()["currentValue"], "high", "{answer}");
             acp.end().await;
+        });
+    }
+}
+
+#[test]
+fn resume_fits_the_saved_level_to_the_models_current_choices() {
+    for (saved, expected) in [
+        (None, "medium"),
+        (Some("high"), "medium"),
+        (Some("low"), "low"),
+    ] {
+        let scratch = Scratch::new();
+        let mut cache = status_cache();
+        cache["models"][0]["efforts"] = json!(saved.as_slice());
+        cache["models"][0]["defaultEffort"] = json!(saved);
+        scratch.write("home/status/chatgpt.json", &cache.to_string());
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_reply("One."), text_reply("Two.")]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.prompt(2, &session, "First.").await;
+            acp.close_session(3, &session).await;
+            acp.end().await;
+
+            cache["models"][0]["efforts"] = json!(["low", "medium"]);
+            cache["models"][0]["defaultEffort"] = json!("medium");
+            scratch.write("home/status/chatgpt.json", &cache.to_string());
+            let mut acp = Acp::start(&scratch, &server).await;
+            let resumed = acp.resume(4, &session).await;
+            let options = resumed["result"]["configOptions"].as_array().unwrap();
+            let level = options
+                .iter()
+                .find(|option| option["id"] == "reasoningEffort");
+            assert_eq!(level.unwrap()["currentValue"], expected, "{resumed}");
+            acp.prompt(5, &session, "Second.").await;
+            acp.end().await;
+            let request: Value = serde_json::from_str(&model_bodies(&server)[1]).unwrap();
+            assert_eq!(request["reasoning"]["effort"], expected);
         });
     }
 }

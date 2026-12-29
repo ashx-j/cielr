@@ -2075,32 +2075,38 @@ fn a_call_a_dropped_turn_left_gets_the_result_interrupted() {
 
 #[test]
 fn a_model_change_is_logged_and_sends_the_current_thinking_level() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let server = FakeServer::start(vec![
-            text_answer("a", "b"),
-            text_answer("c", "d"),
-            text_answer("e", "f"),
-        ])
-        .await;
-        let engine = engine(&scratch, &server);
-        let thread = new_thread(&engine, &scratch, None).await;
-        let id = thread.id().to_owned();
-        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
-        thread.set_model("gpt-6.3");
-        thread.set_effort(Some("low"));
-        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
-        thread.close().await.unwrap();
+    for effort in [Some("low"), None] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                text_answer("a", "b"),
+                text_answer("c", "d"),
+                text_answer("e", "f"),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let id = thread.id().to_owned();
+            assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+            thread.set_model("gpt-6.3");
+            thread.set_effort(effort);
+            assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+            thread.close().await.unwrap();
 
-        let thread = engine.resume(&id, settings(None)).await.unwrap();
-        assert_eq!(turn(&thread, "third").await.0, Ok(Stop::EndTurn));
-        let body = |index| serde_json::from_slice::<Value>(&body(&server, index)).unwrap();
-        assert_eq!(body(0)["reasoning"]["effort"], "medium");
-        for index in [1, 2] {
-            assert_eq!(body(index)["model"], "gpt-6.3");
-            assert_eq!(body(index)["reasoning"]["effort"], "low");
-        }
-    });
+            let thread = engine.resume(&id, settings(None)).await.unwrap();
+            assert_eq!(thread.settings().effort.as_deref(), effort);
+            assert_eq!(turn(&thread, "third").await.0, Ok(Stop::EndTurn));
+            let body = |index| serde_json::from_slice::<Value>(&body(&server, index)).unwrap();
+            assert_eq!(body(0)["reasoning"]["effort"], "medium");
+            for index in [1, 2] {
+                assert_eq!(body(index)["model"], "gpt-6.3");
+                match effort {
+                    Some(level) => assert_eq!(body(index)["reasoning"]["effort"], level),
+                    None => assert!(body(index).get("reasoning").is_none()),
+                }
+            }
+        });
+    }
 }
 
 #[test]
