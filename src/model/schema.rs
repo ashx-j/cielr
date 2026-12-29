@@ -24,6 +24,15 @@ const UNIONS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
 /// at its top. `None` when its top level is not an object, or it is past a limit. A second
 /// rewrite changes nothing.
 pub fn parameters(schema: &RawValue) -> Option<Box<RawValue>> {
+    let top = serde_json::value::to_raw_value(&rewrite(schema)?).ok()?;
+    (top.get().len() <= SCHEMA_MAX_BYTES).then_some(top)
+}
+
+pub fn has_no_required_fields(schema: &RawValue) -> bool {
+    rewrite(schema).is_some_and(|top| !top.contains_key("required"))
+}
+
+fn rewrite(schema: &RawValue) -> Option<Map<String, Value>> {
     if schema.get().len() > SCHEMA_MAX_BYTES {
         return None;
     }
@@ -37,31 +46,38 @@ pub fn parameters(schema: &RawValue) -> Option<Box<RawValue>> {
     if !chain.iter().all(|schema| takes_objects(schema)) {
         return None;
     }
-    let fields = rewrite.fields(chain[0], &mut Vec::new());
+    let fields = rewrite.fields(&chain, &mut Vec::new())?;
     let mut top = Map::new();
     for (key, value) in chain.into_iter().flatten() {
         top.entry(key.clone()).or_insert_with(|| value.clone());
     }
-    for key in ["$ref", "enum", "const", "not"].iter().chain(&UNIONS) {
+    for key in ["$ref", "enum", "const", "not", "properties"]
+        .iter()
+        .chain(&UNIONS)
+    {
         top.remove(*key);
     }
     top.insert("type".to_owned(), json!("object"));
     top.insert("required".to_owned(), json!(fields.required));
-    let properties = (fields.properties.into_iter()).map(|(name, mut schemas)| {
-        let schema = match &mut schemas[..] {
-            [only] => only.take(),
-            _ => json!({ "anyOf": schemas }),
+    let mut top = rewrite.clean_object(&top);
+    // The branches that contributed these alternatives have already been counted.
+    let properties = (fields.properties.into_iter()).map(|(name, schemas)| {
+        let schema = match &schemas[..] {
+            [only] => rewrite.clean(only),
+            _ => {
+                let alternatives: Value =
+                    schemas.iter().map(|schema| rewrite.clean(schema)).collect();
+                json!({ "anyOf": alternatives })
+            }
         };
         (name, schema)
     });
     top.insert("properties".to_owned(), Value::Object(properties.collect()));
-    let mut top = rewrite.clean_object(&top);
     if fields.required.is_empty() {
         top.remove("required");
     }
     top.extend(rewrite.definitions());
-    let top = serde_json::value::to_raw_value(&top).ok()?;
-    (rewrite.steps.get() <= SCHEMA_MAX_STEPS && top.get().len() <= SCHEMA_MAX_BYTES).then_some(top)
+    (rewrite.steps.get() <= SCHEMA_MAX_STEPS).then_some(top)
 }
 
 /// What an object schema says about its properties, with its unions and `$ref`s followed.
@@ -124,17 +140,21 @@ impl<'r> Rewrite<'r> {
         chain
     }
 
-    /// The fields of `schema`. Its own definition of a property counts over those of its
+    /// The fields of the first schema in `chain`. Its own definition of a property counts over those of its
     /// branches, which are alternatives, since the API takes no union at the top. `within` holds
     /// the schemas this one is part of, so a schema that contains itself ends.
     fn fields(
         &self,
-        schema: &'r Map<String, Value>,
+        chain: &[&'r Map<String, Value>],
         within: &mut Vec<&'r Map<String, Value>>,
-    ) -> Fields {
+    ) -> Option<Fields> {
+        if self.steps.get() > SCHEMA_MAX_STEPS {
+            return None;
+        }
+        let (&schema, rest) = chain.split_first()?;
         let mut fields = Fields::default();
-        if self.step().is_none() || within.iter().any(|outer| ptr::eq(*outer, schema)) {
-            return fields;
+        if within.iter().any(|outer| ptr::eq(*outer, schema)) {
+            return Some(fields);
         }
         within.push(schema);
         if let Some(Value::Object(properties)) = schema.get("properties") {
@@ -147,8 +167,8 @@ impl<'r> Rewrite<'r> {
         }
 
         let mut inner = Fields::default();
-        if let Some(target) = self.target(schema.get("$ref")) {
-            let target = self.fields(target, within);
+        if !rest.is_empty() {
+            let target = self.fields(rest, within)?;
             inner.add_properties(target.properties);
             fields.required.extend(target.required);
         }
@@ -158,12 +178,14 @@ impl<'r> Rewrite<'r> {
             };
             let mut required: Option<BTreeSet<String>> = None;
             for branch in branches {
+                self.step()?;
                 let branch = match branch {
                     Value::Object(branch) => {
-                        if !self.chain(branch).iter().all(|part| takes_objects(part)) {
+                        let chain = self.chain(branch);
+                        if !chain.iter().all(|part| takes_objects(part)) {
                             continue;
                         }
-                        self.fields(branch, within)
+                        self.fields(&chain, within)?
                     }
                     Value::Bool(false) => continue,
                     _ => Fields::default(),
@@ -180,7 +202,7 @@ impl<'r> Rewrite<'r> {
         (inner.properties).retain(|(name, _)| !fields.properties.iter().any(|(n, _)| n == name));
         fields.properties.append(&mut inner.properties);
         within.pop();
-        fields
+        Some(fields)
     }
 
     /// The tables of definitions: the root's own, and the schemas that moved.
@@ -207,6 +229,7 @@ impl<'r> Rewrite<'r> {
     /// from one `$ref` to the next in a circle.
     fn reference(&mut self, reference: &Value) -> Option<Value> {
         if reference == "#" {
+            self.step()?;
             return Some(reference.clone());
         }
         let target = self.target(Some(reference))?;
@@ -263,7 +286,11 @@ impl<'r> Rewrite<'r> {
     fn clean_object(&mut self, map: &Map<String, Value>) -> Map<String, Value> {
         let mut out = Map::new();
         let mut hints = Vec::new();
+        let tuple = places(map);
         for (key, value) in map {
+            if self.steps.get() > SCHEMA_MAX_STEPS {
+                return out;
+            }
             let value = match (key.as_str(), value) {
                 ("description", Value::String(_))
                 | (
@@ -301,9 +328,22 @@ impl<'r> Rewrite<'r> {
                 // The names `patternProperties` allows would count as additional without it.
                 ("additionalProperties", _) if has_patterns(map) => continue,
                 ("additionalProperties", Value::Bool(_)) => value.clone(),
+                ("items", _) if tuple.is_some() => continue,
                 ("additionalProperties" | "items", schema) => self.clean(schema),
                 ("anyOf" | "oneOf" | "allOf", Value::Array(branches)) if !branches.is_empty() => {
-                    branches.iter().map(|branch| self.clean(branch)).collect()
+                    let mut cleaned = Vec::new();
+                    for branch in branches {
+                        if self.step().is_none() {
+                            return out;
+                        }
+                        if !matches!(branch, Value::Bool(false)) {
+                            cleaned.push(self.clean(branch));
+                        }
+                    }
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    Value::Array(cleaned)
                 }
                 ("pattern" | "format", Value::String(text)) => {
                     hints.push(format!("{key}: {text}"));
@@ -321,11 +361,28 @@ impl<'r> Rewrite<'r> {
             };
             out.insert(key.clone(), value);
         }
-        if let Some((places, rest)) = places(map) {
+        // A dropped constraint can make two exclusive choices match the same value.
+        if let Some(choices) = out.remove("oneOf") {
+            if out.contains_key("anyOf") {
+                let all = out.entry("allOf").or_insert_with(|| json!([]));
+                all.as_array_mut()
+                    .expect("only arrays survive")
+                    .push(json!({"anyOf": choices}));
+            } else {
+                out.insert("anyOf".to_owned(), choices);
+            }
+        }
+        if let Some((places, rest)) = tuple {
             // The API takes 1 schema for every place.
-            let all = places.iter().chain(rest.filter(|rest| rest.is_object()));
-            let all: Value = all.map(|place| self.clean(place)).collect();
-            out.insert("items".to_owned(), json!({ "anyOf": all }));
+            let items = match rest {
+                None | Some(Value::Bool(true)) => json!({}),
+                _ => {
+                    let all = places.iter().chain(rest.filter(|rest| rest.is_object()));
+                    let all: Value = all.map(|place| self.clean(place)).collect();
+                    json!({ "anyOf": all })
+                }
+            };
+            out.insert("items".to_owned(), items);
             let kinds: Vec<String> = places.iter().map(kind_words).collect();
             hints.push(format!("items in order: {}", kinds.join(", ")));
         }
@@ -496,7 +553,7 @@ mod tests {
                     "h": {"type": "number", "exclusiveMinimum": true, "minimum": 1}}}),
                 json!({"type": "object", "required": ["a"], "properties": {
                     "a": {"type": "array", "items": {}},
-                    "b": {"type": "array", "items": {"anyOf": [{"type": "string"}]},
+                    "b": {"type": "array", "items": {},
                         "description": "items in order: string"},
                     "c": {}, "d": {"description": "D (format: uri)"}, "e": {"type": "object", "properties": {}},
                     "f": {}, "g": {"type": "string", "maxLength": 9, "description": "pattern: (?=x)"},
@@ -578,6 +635,73 @@ mod tests {
                 "do": {"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}})
         );
     }
+
+    #[test]
+    fn rewritten_choices_still_accept_the_strings_the_server_allows() {
+        let schema = json!({"properties": {
+            "word": {"oneOf": [{"type":"string","pattern":"^a"}, {"type":"string","pattern":"^b"}]},
+            "text": {"oneOf": [false, {"type":"string"}]},
+            "both": {"anyOf": [{"minLength":1}], "oneOf": [false, {"type":"string"}]}
+        }});
+        let properties = &parameters(schema).unwrap()["properties"];
+        assert_eq!(
+            properties["word"],
+            json!({"anyOf": [
+                {"type":"string","description":"pattern: ^a"},
+                {"type":"string","description":"pattern: ^b"}
+            ]})
+        );
+        assert_eq!(properties["text"], json!({"anyOf": [{"type":"string"}]}));
+        assert_eq!(
+            properties["both"],
+            json!({
+                "anyOf": [{"minLength":1}], "allOf": [{"anyOf":[{"type":"string"}]}]
+            })
+        );
+    }
+
+    #[test]
+    fn both_tuple_dialects_keep_the_rest_open_unless_restricted() {
+        for (prefix, rest) in [("prefixItems", "items"), ("items", "additionalItems")] {
+            for (tail, expected) in [
+                (None, json!({})),
+                (Some(json!(true)), json!({})),
+                (Some(json!(false)), json!({"anyOf":[{"type":"string"}]})),
+                (
+                    Some(json!({"type":"number"})),
+                    json!({"anyOf":[{"type":"string"},{"type":"number"}]}),
+                ),
+            ] {
+                let mut tuple = json!({(prefix): [{"type":"string"}], "minItems": 2});
+                if let Some(tail) = tail {
+                    tuple[rest] = tail;
+                }
+                let schema = parameters(json!({"properties":{"row":tuple}})).unwrap();
+                let row = &schema["properties"]["row"];
+                assert_eq!(row["items"], expected);
+                assert_eq!(row["description"], "items in order: string");
+                assert_eq!(row["minItems"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_branch_limit_counts_original_choices_at_every_depth() {
+        let limit = super::SCHEMA_MAX_STEPS;
+        for count in [limit, limit + 1] {
+            let branches: Vec<_> = (0..count)
+                .map(|i| json!({"properties":{"x":{"const":i}}}))
+                .collect();
+            let union = json!({"anyOf": branches});
+            for schema in [union.clone(), json!({"properties":{"value":union}})] {
+                assert_eq!(parameters(schema).is_some(), count == limit);
+            }
+            let mixed = json!({"anyOf":[{"$ref":"#/$defs/row"}], "$defs":{"row":{}},
+                "properties":{"value":{"anyOf":vec![json!({});count - 2]}}});
+            assert_eq!(parameters(mixed).is_some(), count == limit);
+        }
+    }
+
     #[test]
     fn a_schema_past_a_limit_is_left_out() {
         // Each definition leads to the next one twice, so 2^25 paths lead to the last.

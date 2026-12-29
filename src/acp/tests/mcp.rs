@@ -25,6 +25,154 @@ fn status_of_last_call(lines: &[Value]) -> &Value {
 }
 
 #[test]
+fn blank_arguments_for_a_required_field_fail_before_permission() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let tools = json!([{"name":"echo", "inputSchema":{
+            "type":"object", "properties":{"q":{"type":"string"}}, "required":["q"]
+        }}])
+        .to_string();
+        let web = FakeMcp::start(move |seen| standard(seen, "s1", &tools)).await;
+        let servers = json!({"mcpServers":{"files":{"type":"http","url":web.url()}}});
+        scratch.write("home/mcp.json", &servers.to_string());
+        let mut events = Vec::new();
+        for (i, arguments) in ["", " ", "[]", r#"{"q":"hello"}"#].iter().enumerate() {
+            events.push(
+                json!({"type":"response.output_item.done", "output_index":i, "item":{
+                    "type":"function_call","id":format!("fc_{i}"),"call_id":format!("call_{i}"),
+                    "namespace":"files","name":"echo","arguments":arguments,"status":"completed"
+                }})
+                .to_string(),
+            );
+        }
+        events.push(
+            r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#
+                .to_owned(),
+        );
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find()])),
+            Reply::sse(&events.iter().map(String::as_str).collect::<Vec<_>>()),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Echo.")])
+            .await;
+        let lines = acp.lines_until(asks_permission).await;
+        let inputs: Vec<_> = lines
+            .iter()
+            .filter(|line| kind(line) == "tool_call")
+            .map(|line| &line["params"]["update"]["rawInput"])
+            .collect();
+        let valid = json!({"q":"hello"});
+        assert_eq!(&inputs[1..], [&json!(""), &json!(" "), &json!([]), &valid]);
+        let failed = lines
+            .iter()
+            .filter(|line| line["params"]["update"]["status"] == "failed");
+        assert_eq!(failed.count(), 3);
+        let asked = lines.last().unwrap();
+        assert_eq!(asked["params"]["toolCall"]["rawInput"], valid);
+        acp.send(&[permission_answer(asked, "allow_once")]).await;
+        let rest = acp.lines_until(|line| line["id"] == 1073741826).await;
+        assert_eq!(status_of_last_call(&rest), "completed");
+        let seen = web.seen();
+        let calls: Vec<_> = seen
+            .iter()
+            .filter(|seen| seen.method() == "tools/call")
+            .map(|seen| &seen.message["params"]["arguments"])
+            .collect();
+        assert_eq!(calls, [&valid]);
+        acp.end().await;
+    });
+}
+
+#[test]
+fn mcp_failures_reach_the_card_and_the_model_even_after_resume() {
+    use crate::limits::IMAGE_MAX_BYTES;
+    use base64::Engine as _;
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let web = FakeMcp::start(move |seen| {
+            if seen.method() != "tools/call" {
+                return standard(seen, "s1", r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#);
+            }
+            let result = match seen.message["params"]["arguments"]["case"].as_str().unwrap() {
+                "empty" => json!({"isError":true,"content":[]}),
+                "image" => json!({"isError":true,"content":[{"type":"image","data":png}]}),
+                "large" => {
+                    let data = crate::image::BASE64.encode(vec![0;IMAGE_MAX_BYTES+1]);
+                    json!({"content":[{"type":"image","data":data}]})
+                }
+                case => json!({"isError":case == "failed","content":[{"type":"text","text":"job scheduled"}],
+                    "structuredContent":{"jobId":"job_123"}}),
+            };
+            McpReply::result(seen, &result.to_string())
+        }).await;
+        let servers = json!({"mcpServers":{"files":{"type":"http","url":web.url()}}});
+        scratch.write("home/mcp.json", &servers.to_string());
+        let calls = ["ok", "failed", "empty", "image", "large"]
+            .map(|case| json!({"namespace":"files","name":"echo","arguments":{"case":case}}));
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find()])),
+            calls_reply(1, json!(calls)),
+            text_reply("Done."),
+            text_reply("Again."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "full").await;
+        acp.send(&[prompt_request(1073741827, &session, "Echo.")])
+            .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741827).await;
+        let statuses: Vec<_> = lines
+            .iter()
+            .filter(|line| kind(line) == "tool_call_update")
+            .filter_map(|line| line["params"]["update"]["status"].as_str())
+            .filter(|status| *status != "in_progress")
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "completed",
+                "completed",
+                "failed",
+                "failed",
+                "failed",
+                "failed"
+            ]
+        );
+        acp.close_session(1073741828, &session).await;
+        resume(&mut acp, 1073741829, &session, &scratch).await;
+        acp.prompt(1073741830, &session, "Again.").await;
+        acp.end().await;
+        let requests = model_bodies(&server);
+        assert_eq!(requests.len(), 4);
+        for body in &requests[2..] {
+            let body: Value = serde_json::from_str(body).unwrap();
+            let results: Vec<_> = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .map(|item| &item["output"])
+                .collect();
+            assert_eq!(results[1], "job scheduled\n{\"jobId\":\"job_123\"}");
+            assert_eq!(
+                results[2],
+                "[MCP tool failed]\njob scheduled\n{\"jobId\":\"job_123\"}"
+            );
+            assert_eq!(results[3], "[MCP tool failed]");
+            assert_eq!(results[4][0]["text"], "[MCP tool failed]");
+            assert!(results[4][1]["image_url"].as_str().unwrap().ends_with(png));
+            assert!(results[5].as_str().unwrap().contains("larger than"));
+        }
+    });
+}
+
+#[test]
 fn a_users_stdio_server_asks_in_ask_is_reviewed_in_auto_refused_in_plan_and_gone_after_close() {
     let scratch = Scratch::new();
     let log = scratch.dir.join("starts");
