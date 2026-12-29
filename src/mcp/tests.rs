@@ -168,7 +168,12 @@ fn a_call_answered_with_json() {
         let client = client(&server, &[], TIMING);
 
         let result = client
-            .call_tool("preview", &args(r#"{"url": "http://x"}"#), &Cell::default())
+            .call_tool(
+                "preview",
+                &args(r#"{"url": "http://x"}"#),
+                false,
+                &Cell::default(),
+            )
             .await
             .unwrap();
         assert_eq!(text(&result.content), "ran preview");
@@ -201,7 +206,7 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
         let client = client(&server, &[], TIMING);
 
         let result = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap();
         assert!(result.is_error);
@@ -230,20 +235,27 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
 fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
     run(LIMIT, async {
         let server = FakeMcp::start(|seen| {
-            let error = |code: i32| {
+            let error = |status, code: i32| {
                 let (id, error) = (
                     &seen.message["id"],
                     format!(r#"{{"code":{code},"message":"why"}}"#),
                 );
                 Reply::status(
-                    200,
+                    status,
                     &format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#),
                 )
             };
             match seen.message["params"]["name"].as_str() {
-                Some("bad arguments") => error(-32602),
-                Some("internal") => error(-32603),
-                Some("own code") => error(-32000),
+                Some("bad arguments") => error(200, -32602),
+                Some("internal") => error(200, -32603),
+                Some("own code") => error(200, -32000),
+                Some("bad request") => error(400, -32602),
+                Some("failed request") => error(400, -32000),
+                Some("other request") => Reply::status(
+                    400,
+                    r#"{"id":999,"error":{"code":-32000,"message":"other"}}"#,
+                ),
+                Some("broken") => error(503, -32602),
                 Some("refused") => Reply::status(403, "why"),
                 Some("gateway") => Reply::status(502, "why"),
                 _ => standard(seen, "s1", TOOLS),
@@ -256,11 +268,15 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
             ("bad arguments", false, "-32602: why"),
             ("internal", true, "-32603: why"),
             ("own code", true, "-32000: why"),
+            ("bad request", false, "-32602: why"),
+            ("failed request", true, "-32000: why"),
+            ("other request", false, "HTTP 400"),
+            ("broken", true, "HTTP 503"),
             ("refused", false, "403 Forbidden: why"),
             ("gateway", true, "502 Bad Gateway: why"),
         ] {
             let error = client
-                .call_tool(name, &args("{}"), &Cell::default())
+                .call_tool(name, &args("{}"), false, &Cell::default())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -271,7 +287,7 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
             assert!(error.to_string().contains(words), "{error}");
         }
         let calls = requests(&server).into_iter().filter(|m| m == "tools/call");
-        assert_eq!(calls.count(), 5, "none is sent again");
+        assert_eq!(calls.count(), 9, "none is sent again");
     });
 }
 
@@ -290,7 +306,7 @@ fn a_json_answer_past_its_size_limit_is_outcome_unknown() {
         let client = client(&server, &[], TIMING);
 
         let error = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
@@ -327,12 +343,12 @@ fn an_event_streams_size_limit_counts_its_answer_not_the_events_before_it() {
         let client = client(&server, &[], TIMING);
 
         let result = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap();
         assert_eq!(text(&result.content), "done");
         let error = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
@@ -360,7 +376,7 @@ fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again()
         let first = client(&server, &[], TIMING);
 
         let error = first
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
@@ -372,7 +388,7 @@ fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again()
         assert_eq!(server.methods(), methods);
 
         let result = first
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap();
         assert_eq!(text(&result.content), "ran run");
@@ -386,6 +402,50 @@ fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again()
         assert!(matches!(error, Error::Failed(_)), "{error:?}");
         let list = [&handshake[..], &["tools/list"]].concat();
         assert_eq!(server.methods()[6..], [&list[..], &list].concat());
+    });
+}
+
+#[test]
+fn a_renewed_list_starts_again_at_the_first_page() {
+    run(LIMIT, async {
+        let mut sessions = 0;
+        let server = FakeMcp::start(move |seen| {
+            if seen.method() == "initialize" {
+                sessions += 1;
+            }
+            if seen.method() != "tools/list" {
+                return standard(seen, &format!("s{sessions}"), "[]");
+            }
+            match (
+                seen.header("mcp-session-id"),
+                seen.message["params"]["cursor"].as_str(),
+            ) {
+                (Some("s1"), None) => Reply::result(
+                    seen,
+                    r#"{"tools":[{"name":"old","inputSchema":{}}],"nextCursor":"expired"}"#,
+                ),
+                (Some("s1"), Some("expired")) => Reply::status(404, ""),
+                (Some("s2"), None) => Reply::result(
+                    seen,
+                    r#"{"tools":[{"name":"new","inputSchema":{}}],"nextCursor":"fresh"}"#,
+                ),
+                (Some("s2"), Some("fresh")) => {
+                    Reply::result(seen, r#"{"tools":[{"name":"last","inputSchema":{}}]}"#)
+                }
+                _ => Reply::status(400, "wrong cursor"),
+            }
+        })
+        .await;
+        let tools = client(&server, &[], TIMING).list_tools().await.unwrap();
+        assert_eq!(names(&tools), ["new", "last"]);
+        assert_eq!(
+            server
+                .methods()
+                .iter()
+                .filter(|m| *m == "tools/list")
+                .count(),
+            4
+        );
     });
 }
 
@@ -511,7 +571,7 @@ fn a_call_whose_connection_drops_is_outcome_unknown_and_not_sent_again() {
 
         for _ in 0..2 {
             let error = client
-                .call_tool("run", &args("{}"), &Cell::default())
+                .call_tool("run", &args("{}"), false, &Cell::default())
                 .await
                 .unwrap_err();
             let Error::OutcomeUnknown(message) = error else {
@@ -577,7 +637,10 @@ fn a_call_on_a_connection_the_server_closed_goes_out_on_a_new_one() {
                 dropped.recv().unwrap();
             }
             let sent = Cell::default();
-            let answer = client.call_tool("run", &args("{}"), &sent).await.unwrap();
+            let answer = client
+                .call_tool("run", &args("{}"), false, &sent)
+                .await
+                .unwrap();
             assert_eq!(text(&answer.content), "ran");
             assert!(sent.get());
         }
@@ -620,7 +683,10 @@ fn a_connection_whose_event_stream_ends_after_the_answer_is_used_again() {
         let client = Client::http(&HttpClients::default(), "ciel", &url, [], TIMING).unwrap();
         for _ in 0..2 {
             let sent = Cell::default();
-            client.call_tool("run", &args("{}"), &sent).await.unwrap();
+            client
+                .call_tool("run", &args("{}"), false, &sent)
+                .await
+                .unwrap();
             answered.send(()).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -668,7 +734,7 @@ fn call_past_its_time_limit(reply: fn() -> Reply) {
 
         let start = Instant::now();
         let error = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
@@ -695,13 +761,50 @@ fn a_call_dropped_while_it_runs_is_cancelled() {
 
         let arguments = args("{}");
         let sent = Cell::default();
-        let call = client.call_tool("run", &arguments, &sent);
+        let call = client.call_tool("run", &arguments, false, &sent);
         let stopped = tokio::time::timeout(Duration::from_millis(300), call).await;
         assert!(stopped.is_err(), "the call still waited");
         let call = server.seen().pop().unwrap();
         assert_eq!(call.method(), "tools/call");
         let cancel = cancelled(&server, &call.message["id"]).await;
         assert_eq!(cancel.header("mcp-session-id"), Some("s1"));
+    });
+}
+
+#[test]
+fn retrying_initialize_releases_the_session_of_the_broken_answer() {
+    run(LIMIT, async {
+        let mut first = true;
+        let server = FakeMcp::start(move |seen| {
+            if seen.method() == "initialize" && std::mem::take(&mut first) {
+                return Reply::Json {
+                    status: 200,
+                    headers: vec![("mcp-session-id".into(), "s1".into())],
+                    body: "{".into(),
+                };
+            }
+            standard(seen, "s2", TOOLS)
+        })
+        .await;
+        let client = client(&server, &[], TIMING);
+        client.list_tools().await.unwrap();
+        client.end_session().unwrap().await.unwrap();
+        wait_for(&server, |seen| {
+            seen.method() == "DELETE" && seen.header("mcp-session-id") == Some("s1")
+        })
+        .await;
+        let seen = server.seen();
+        let mut ended = Vec::new();
+        for request in &seen {
+            let session = request.header("mcp-session-id");
+            match request.method() {
+                "DELETE" => ended.push(session.unwrap()),
+                "initialize" => assert_eq!(session, None),
+                _ => assert_eq!(session, Some("s2")),
+            }
+        }
+        ended.sort_unstable();
+        assert_eq!(ended, ["s1", "s2"]);
     });
 }
 
@@ -780,7 +883,7 @@ fn a_call_that_cannot_connect_failed_without_running() {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let error = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         let Error::Failed(message) = error else {
@@ -804,7 +907,7 @@ fn the_activation_headers_go_out_unchanged_with_every_request() {
         let client = client(&server, &headers, TIMING);
         client.list_tools().await.unwrap();
         client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap();
 
@@ -856,7 +959,7 @@ fn a_failed_initialize_is_an_error_and_the_next_call_tries_again() {
         let client = client(&server, &[], TIMING);
 
         let error = client
-            .call_tool("run", &args("{}"), &Cell::default())
+            .call_tool("run", &args("{}"), false, &Cell::default())
             .await
             .unwrap_err();
         let Error::Failed(message) = error else {

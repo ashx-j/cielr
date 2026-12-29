@@ -493,15 +493,61 @@ fn servers_that_come_while_the_files_are_read_are_there_at_the_next_turn() {
 }
 
 #[test]
-fn an_activation_after_a_tool_search_still_brings_the_found_tools_in_the_same_turn() {
-    run(LIMIT, async {
-        let server = searchable().await;
-        let toolbox = toolbox(&[&server], TIMING);
-        toolbox.offer(toolbox.connect().await);
-        call(&toolbox, "tool_search", "{}", Path::new("")).await;
-        toolbox.set_servers(vec![http_server(&server)]);
-        assert_eq!(offered(&toolbox.find_new().await), ["preview_open"]);
-    });
+fn an_activation_during_a_search_keeps_its_session_specific_discoveries() {
+    for changed in [false, true] {
+        run(LIMIT, async {
+            let release = Arc::new(Notify::new());
+            let held = release.clone();
+            let mut sessions = 0;
+            let mut searched = false;
+            let server = FakeMcp::start(move |seen| {
+                if seen.method() == "initialize" {
+                    sessions += 1;
+                }
+                let tools = if searched && seen.header("mcp-session-id") == Some("s1") {
+                    FOUND
+                } else {
+                    TOOLS
+                };
+                let reply = standard(seen, &format!("s{sessions}"), tools);
+                if seen.message["params"]["name"] == "tool_search" {
+                    searched = true;
+                    return Reply::Held(held.clone(), Box::new(reply));
+                }
+                reply
+            })
+            .await;
+            let toolbox = toolbox(&[&server], TIMING);
+            toolbox.offer(toolbox.connect().await);
+            let search = call(&toolbox, "tool_search", "{}", Path::new(""));
+            let (_, ()) = tokio::join!(search, async {
+                wait_for(&server, |seen| seen.method() == "tools/call").await;
+                let mut next = http_server(&server);
+                if changed {
+                    next.headers.push(("x-activation".into(), "new".into()));
+                }
+                toolbox.set_servers(vec![next]);
+                release.notify_one();
+            });
+            let new = toolbox.find_new().await;
+            assert_eq!(offered(&new), ["preview_open"]);
+            toolbox.offer(new);
+            assert_eq!(
+                toolbox.find(CIEL, "preview_open").unwrap().read_only,
+                !changed
+            );
+            call(&toolbox, "preview_open", "{}", Path::new("")).await;
+            let last = wait_for(&server, |seen| {
+                seen.message["params"]["name"] == "preview_open"
+            })
+            .await;
+            assert_eq!(last.header("x-activation"), changed.then_some("new"));
+            assert_eq!(
+                last.header("mcp-session-id"),
+                Some(if changed { "s2" } else { "s1" })
+            );
+        });
+    }
 }
 
 #[test]
@@ -513,7 +559,7 @@ fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
                 std::mem::swap(&mut schema, &mut other);
             }
             let tools = format!(
-                r#"[{{"name":"tool_search","inputSchema":{schema}}},{{"name":"late","inputSchema":{other}}}]"#
+                r#"[{{"name":"tool_search","inputSchema":{schema},"annotations":{{"readOnlyHint":{}}}}},{{"name":"late","inputSchema":{other}}}]"#, schema == "{}"
             );
             standard(seen, "s1", &tools)
         })
@@ -522,8 +568,10 @@ fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
         let first = toolbox.connect().await;
         assert_eq!(offered(&first), ["tool_search"]);
         toolbox.offer(first);
+        assert!(toolbox.find(CIEL, "tool_search").unwrap().read_only);
         call(&toolbox, "tool_search", "{}", Path::new("")).await;
         assert_eq!(offered(&toolbox.find_new().await), ["late"]);
+        assert!(!toolbox.find(CIEL, "tool_search").unwrap().read_only);
         assert_eq!(lists(&server), 2);
         toolbox.with_offers(|offers| {
             let tool = offers.get(CIEL, "tool_search").expect("it is offered");
