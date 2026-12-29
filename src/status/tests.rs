@@ -461,6 +461,20 @@ fn a_refresh_after_a_sign_in_changed_never_reuses_one_that_began_before() {
             }
             let (home, sources) = (home.clone(), sources(&server));
             let refresh = move || {
+                {
+                    let store = Store::new(&home).lock().unwrap();
+                    let mut file = store.read().unwrap();
+                    let route = file.chatgpt.as_mut().unwrap();
+                    let mut second = route.registrations[0].clone();
+                    second.id = 2;
+                    second.client_id = "oaiapp_2".to_owned();
+                    second.subject = "user2".to_owned();
+                    second.email = Some("user2@test".to_owned());
+                    second.tokens.as_mut().unwrap().access_token = Secret::new("token-2");
+                    route.registrations.push(second);
+                    route.current = Some(2);
+                    store.write(&file).unwrap();
+                }
                 super::refresh_changed(&home, Route::ChatGpt, &ClaudeEnv::default(), &sources)
             };
             tokio::task::spawn_blocking(refresh).await.unwrap().unwrap()
@@ -473,7 +487,95 @@ fn a_refresh_after_a_sign_in_changed_never_reuses_one_that_began_before() {
         );
         let (_, changed) = tokio::join!(before, changed);
         assert_eq!(server.seen().len(), 2);
+        assert_eq!(
+            server.seen()[1].header("authorization"),
+            Some("Bearer token-2")
+        );
         assert_eq!(changed.models[0].id, "gpt-5.5");
+        assert_eq!(
+            super::read(&home, Route::ChatGpt, &ClaudeEnv::default()),
+            Some(changed)
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_refresh_during_the_rename_takes_the_published_cache() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    let route = Route::ChatGpt;
+    let claude = ClaudeEnv::default();
+    std::fs::create_dir_all(home.join("status")).unwrap();
+    super::write(&home, route, &cache_of(route, &claude)).unwrap();
+    let path = super::cache_path(&home, route);
+    // Allow readers but hold the rename until the second refresh is waiting.
+    let reader = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![models_answer(vec![listed("gpt-6-luna")])]).await;
+        let later = async {
+            while !path.with_extension("json.tmp").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let release = async {
+                tokio::time::sleep(limits::STATUS_LOCK_POLL).await;
+                drop(reader);
+            };
+            tokio::join!(
+                refresh_route(&home, route, claude.clone(), sources(&server)),
+                release
+            )
+            .0
+        };
+        let (first, second) = tokio::join!(
+            refresh_route(&home, route, claude.clone(), sources(&server)),
+            later
+        );
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(second, first);
+    });
+}
+
+#[test]
+fn overlapping_refreshes_share_a_failed_model_request_but_a_later_one_retries() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            Reply::Sse(vec![
+                Part::Delay(Duration::from_millis(500)),
+                Part::Bytes(b"{}".to_vec()),
+            ]),
+            models_answer(vec![listed("gpt-5.5")]),
+        ])
+        .await;
+        let ask = || {
+            let (home, sources) = (home.clone(), sources(&server));
+            tokio::task::spawn_blocking(move || {
+                refresh(&home, Route::ChatGpt, &ClaudeEnv::default(), &sources)
+            })
+        };
+        let later = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ask().await.unwrap()
+        };
+        let (first, second) = tokio::join!(ask(), later);
+        assert!(first.unwrap().is_err());
+        assert!(second.is_err());
+        assert_eq!(server.seen().len(), 1);
+        assert!(!super::cache_path(&home, Route::ChatGpt).exists());
+        assert_eq!(ask().await.unwrap().unwrap().models[0].id, "gpt-5.5");
     });
 }
 
@@ -635,6 +737,57 @@ fn a_refresh_that_cannot_read_the_models_keeps_the_old_cache() {
         let doc = status(&home, Route::ChatGpt, &ClaudeEnv::default());
         assert_eq!(doc, ready, "the old cache stays, with its models");
         assert_eq!(doc["models"][0]["id"], "gpt-6-luna");
+    });
+}
+
+#[test]
+fn retaining_the_last_models_cannot_push_the_cache_past_its_limit() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    let route = Route::ChatGpt;
+    let claude = ClaudeEnv::default();
+    let mut ready = cache_of(route, &claude);
+    ready.models = crate::model::catalog::parse(&json!({"models": [listed("gpt-5.5")]})).unwrap();
+    let limit = limits::STATUS_CACHE_MAX_BYTES as usize;
+    let padding = limit - serde_json::to_vec(&ready).unwrap().len();
+    ready.models[0].label.push_str(&"x".repeat(padding));
+    std::fs::create_dir_all(home.join("status")).unwrap();
+    super::write(&home, route, &ready).unwrap();
+    let path = super::cache_path(&home, route);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(before.len(), limit);
+    assert_eq!(status(&home, route, &claude)["state"], "ready");
+    assert!(refresh(&home, route, &claude, &offline_sources()).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn an_oversized_model_list_keeps_the_readable_cache() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    run(LIMIT, async {
+        let mut large = listed("too-large");
+        large["display_name"] = json!("x".repeat(limits::STATUS_CACHE_MAX_BYTES as usize));
+        let server = FakeServer::start(vec![
+            models_answer(vec![listed("gpt-5.5")]),
+            models_answer(vec![large]),
+        ])
+        .await;
+        let route = Route::ChatGpt;
+        let claude = ClaudeEnv::default();
+        let ready = refresh_route(&home, route, claude.clone(), sources(&server)).await;
+        let path = super::cache_path(&home, route);
+        let before = std::fs::read(&path).unwrap();
+        let (dir, sources) = (home.clone(), sources(&server));
+        let result = tokio::task::spawn_blocking(move || {
+            refresh(&dir, route, &ClaudeEnv::default(), &sources)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err_and(|message| message.contains("too large")));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(status(&home, route, &claude), ready);
     });
 }
 

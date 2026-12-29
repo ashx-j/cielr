@@ -24,7 +24,7 @@
 use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::chatgpt::{ChatGpt, Endpoints};
 use crate::auth::key::KeyRoute;
-use crate::auth::store::rename_retrying;
+use crate::auth::store::{Store, rename_retrying};
 use crate::endpoints;
 use crate::identity::{self, NAME};
 use crate::limits;
@@ -178,9 +178,8 @@ pub struct Cache {
     version: String,
     route: String,
     claude: ClaudeEnv,
-    /// When the last refresh ended, in Unix milliseconds, 0 without one. A refresh that waited for
-    /// the lock reuses a cache another one built after it started, `refresh_changed` never. A
-    /// thread's `update` keeps it, because it may leave the state as it was.
+    /// When the last refresh built this cache, in Unix milliseconds, 0 without one.
+    /// A thread's `update` keeps it, because it may leave the state as it was.
     built_at_ms: u64,
     pub state: State,
     pub detail: String,
@@ -321,8 +320,7 @@ pub fn document(home: &Path, route: Route, claude: &ClaudeEnv) -> String {
 
 /// The cache of `route`, or `None` when there is none, it is not a regular file of at most
 /// `STATUS_CACHE_MAX_BYTES`, it cannot be read, or another cielR version or (on the Claude
-/// route) other Claude settings built it. The size and kind are checked before the file is
-/// opened, so a FIFO or a huge file at the path costs nothing.
+/// route) other Claude settings built it.
 pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
     read_any_version(home, route, claude).filter(|cache| cache.version == identity::VERSION)
 }
@@ -331,11 +329,7 @@ pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
 /// with the same fields.
 pub fn read_any_version(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
     let path = cache_path(home, route);
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > limits::STATUS_CACHE_MAX_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
+    let bytes = crate::project::read_file(&path, limits::STATUS_CACHE_MAX_BYTES as usize)?;
     let mut cache: Cache = serde_json::from_slice(&bytes).ok()?;
     if cache.version != identity::VERSION && !has_same_fields(&bytes, &cache.models) {
         return None;
@@ -443,6 +437,60 @@ fn unusable(error: io::Error) -> String {
     format!("cielR could not use its status cache: {error}")
 }
 
+#[derive(Serialize, Deserialize, PartialEq)]
+struct RefreshInputs {
+    version: String,
+    claude: Option<ClaudeEnv>,
+    auth_modified: Option<SystemTime>,
+}
+
+impl RefreshInputs {
+    fn current(home: &Path, route: Route, claude: ClaudeEnv) -> Self {
+        let auth_modified = if route == Route::Claude {
+            None
+        } else {
+            fs::metadata(Store::new(home).path())
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        Self {
+            version: identity::VERSION.to_owned(),
+            claude: (route == Route::Claude).then_some(claude),
+            auth_modified,
+        }
+    }
+}
+
+// The cache's built_at_ms precedes the rename, which can still take a second on Windows.
+#[derive(Serialize, Deserialize)]
+struct Completion {
+    finished: SystemTime,
+    failed: bool,
+    inputs: RefreshInputs,
+}
+
+impl Completion {
+    fn read(lock: &mut fs::File) -> Option<Self> {
+        let mut bytes = Vec::new();
+        lock.take(limits::STATUS_CACHE_MAX_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn record(mut lock: fs::File, inputs: RefreshInputs, failed: bool) -> io::Result<()> {
+        let completion = Self {
+            finished: SystemTime::now(),
+            failed,
+            inputs,
+        };
+        let bytes = serde_json::to_vec(&completion).map_err(io::Error::other)?;
+        lock.rewind()?;
+        lock.set_len(0)?;
+        lock.write_all(&bytes)
+    }
+}
+
 /// `sign_in` is the one to use on the ChatGPT route, or gets the one this makes.
 async fn refresh_with(
     home: &Path,
@@ -453,7 +501,7 @@ async fn refresh_with(
     within: Duration,
     cause: Cause,
 ) -> Result<Cache, String> {
-    let started = now_ms();
+    let started = SystemTime::now();
     let deadline = tokio::time::Instant::now() + within;
     let late = || {
         format!(
@@ -465,7 +513,7 @@ async fn refresh_with(
         let home = home.to_owned();
         blocking(move || lock_file(&home, route)).await
     };
-    let lock = lock.map_err(unusable)?;
+    let mut lock = lock.map_err(unusable)?;
     // Polled, so the wait ends at the deadline too, and takes no thread of the blocking pool, which
     // the refresh that has the lock needs.
     let mut waited = false;
@@ -481,32 +529,59 @@ async fn refresh_with(
         }
     }
 
-    // A refresh that ran while this one waited built the cache this one would build.
-    let previous = {
+    let (lock, previous, inputs, published) = {
         let (home, claude) = (home.to_owned(), claude.clone());
-        blocking(move || read(&home, route, &claude)).await
+        blocking(move || {
+            let previous = read(&home, route, &claude);
+            let inputs = RefreshInputs::current(&home, route, claude);
+            let published = if cause == Cause::Changed {
+                false
+            } else if let Some(done) = Completion::read(&mut lock) {
+                let same = started < done.finished
+                    && done.finished <= SystemTime::now()
+                    && done.inputs == inputs;
+                if same && done.failed {
+                    return Err("the concurrent status refresh failed".to_owned());
+                }
+                same
+            } else {
+                // Older writers leave the lock file empty.
+                waited
+                    && previous.as_ref().is_some_and(|cache| {
+                        UNIX_EPOCH
+                            .checked_add(Duration::from_millis(cache.built_at_ms))
+                            .is_some_and(|built| built >= started)
+                    })
+            };
+            Ok((lock, previous, inputs, published))
+        })
+        .await?
     };
-    if let Some(cache) = previous
-        .as_ref()
-        .filter(|c| cause != Cause::Changed && waited && c.built_at_ms >= started)
-    {
-        return Ok(cache.clone());
+    if published && let Some(cache) = previous {
+        return Ok(cache);
     }
     let build = build(home, route, claude, sources, sign_in, previous.as_ref());
     let built = tokio::time::timeout_at(deadline, build)
         .await
-        .map_err(|_| late())??;
+        .map_err(|_| late())?;
     let (home, claude) = (home.to_owned(), claude.clone());
     blocking(move || {
-        let _lock = lock;
-        let cache = cache_of(route, &claude, built, previous, now_ms());
-        if cause != Cause::Serving || cache.state == State::Ready {
-            write(&home, route, &cache)?;
+        let result = built.map(|built| cache_of(route, &claude, built, previous, now_ms()));
+        if cause == Cause::Serving
+            && !result
+                .as_ref()
+                .is_ok_and(|cache| cache.state == State::Ready)
+        {
+            return result;
         }
-        Ok(cache)
+        let result = result.and_then(|cache| {
+            write(&home, route, &cache).map_err(unusable)?;
+            Ok(cache)
+        });
+        let _ = Completion::record(lock, inputs, result.is_err());
+        result
     })
     .await
-    .map_err(unusable)
 }
 
 /// Changes the cache of `route` to what `change` makes of it, `None` leaving it. Gives up
@@ -652,7 +727,13 @@ fn cache_path(home: &Path, route: Route) -> PathBuf {
 fn write(home: &Path, route: Route, cache: &Cache) -> io::Result<()> {
     let path = cache_path(home, route);
     let temp = path.with_extension("json.tmp");
-    let json = serde_json::to_vec_pretty(cache).map_err(io::Error::other)?;
+    let json = serde_json::to_vec(cache).map_err(io::Error::other)?;
+    if json.len() as u64 > limits::STATUS_CACHE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the status cache is too large",
+        ));
+    }
     match fs::remove_file(&temp) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
