@@ -272,14 +272,15 @@ fn borrowed<'de: 'a, 'a, D: Deserializer<'de>>(from: D) -> Result<Cow<'a, RawVal
     <&RawValue>::deserialize(from).map(Cow::Borrowed)
 }
 
-/// A `config` record that is not a provider item: a model or mode change. Read back from a
-/// `configuration_update` item too, for its thinking level.
+/// A local `config` record. Also reads the level of a provider's `configuration_update`.
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct ConfigBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<String>,
     #[serde(default, skip_serializing)]
     pub(super) reasoning: Option<ReasoningBody>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) clear_effort: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) mode: Option<Mode>,
     /// The user was told that these files were left out of the system prompt.

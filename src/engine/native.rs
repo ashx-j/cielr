@@ -574,13 +574,19 @@ impl Logged {
         })
     }
 
-    /// The `configuration_update` item of a thinking level `want` changed, and marks it
-    /// logged.
+    /// Only a new level has a provider item. Clearing it is local to the log.
     fn effort_record(&mut self, want: &Settings) -> Option<Record> {
-        let effort =
-            (want.effort.as_ref()).filter(|effort| self.effort.as_ref() != Some(effort))?;
-        self.effort = Some(effort.clone());
-        Some(Record::Config(responses::configuration_update(effort)))
+        if self.effort == want.effort {
+            return None;
+        }
+        self.effort.clone_from(&want.effort);
+        Some(Record::Config(match &self.effort {
+            Some(effort) => responses::configuration_update(effort),
+            None => raw(&ConfigBody {
+                clear_effort: true,
+                ..ConfigBody::default()
+            }),
+        }))
     }
 
     /// The records of everything `want` changed, and marks it logged.
@@ -627,6 +633,8 @@ impl Logged {
                         }
                         if let Some(reasoning) = config.reasoning {
                             logged.effort = Some(reasoning.effort);
+                        } else if config.clear_effort {
+                            logged.effort = None;
                         }
                         if let Some(mode) = config.mode {
                             logged.mode = mode;
@@ -1943,8 +1951,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         read.transpose()?.transpose()
     }
 
-    /// Appends a `configuration_update` item when the thinking level changed since the log's
-    /// last one. Gives the level of the next request.
+    /// Logs a change of thinking level and gives the level of the next request.
     async fn log_effort(&self) -> Result<Option<String>, Failure> {
         let (level, item) = {
             let state = &mut *self.thread.state.borrow_mut();

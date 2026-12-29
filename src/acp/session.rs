@@ -278,14 +278,20 @@ pub async fn context_size(thread: &impl Thread) -> u64 {
     (timeout(CONTEXT_SIZE_WAIT, thread.context_size()).await).unwrap_or(0)
 }
 
-/// Makes `models` offer the model of `thread`, whose level that model may not offer any more.
+/// Offers the thread's model and fits its level to the choices the route now knows.
 fn fit(models: &mut Models, thread: &impl Thread) {
     let settings = thread.settings();
     models.include(&settings.model);
-    if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
+    if let Some(model) = models.get(&settings.model)
         && model.efforts.is_some()
     {
-        thread.set_effort(models::kept_effort(model, effort));
+        let effort = match settings.effort.as_deref() {
+            Some(level) => models::kept_effort(model, level),
+            None => models::first_effort(model),
+        };
+        if effort != settings.effort.as_deref() {
+            thread.set_effort(effort);
+        }
     }
 }
 
@@ -346,6 +352,7 @@ impl<T: Thread + 'static> Session<T> {
     pub fn activated(&self, was_open: bool, servers: Servers) {
         if was_open {
             self.answers.take();
+            fit(&mut self.models.borrow_mut(), &self.thread);
             self.thread.resumed();
         }
         self.thread.set_mcp_servers(servers);
@@ -982,9 +989,11 @@ impl<T: Thread + 'static> Session<T> {
         }
         let mut unapproved = None;
         let mut accepts = Vec::new();
-        if mode == Mode::Auto && !call.rejected {
-            let thread_model = self.thread.settings().model;
-            let model = approvals::review_model(&self.models.borrow().0, &thread_model);
+        if mode == Mode::Auto
+            && !call.rejected
+            && let Some(active) = view.model.get()
+        {
+            let model = approvals::review_model(&self.models.borrow().0, &active.id);
             let verdict = review(&model).await;
             // The user may have changed the mode while the review ran.
             mode = self.mode.get();
