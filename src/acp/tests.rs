@@ -406,6 +406,58 @@ fn a_kill_during_a_response_loses_no_prompt_that_was_answered() {
 }
 
 #[test]
+fn steering_between_split_summaries_counts_each_completed_request_once() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let full = json!({"calls": [{"name": "ls", "arguments": {}}], "usage": [255_699, 0, 1, 0]});
+        let server = FakeServer::start(vec![
+            text_reply("Seed."),
+            reply(&serde_json::from_value(full).unwrap(), 1),
+            Reply::status(
+                400,
+                &[],
+                r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+            ),
+            text_reply("Older."),
+            after(Duration::from_secs(1), text_reply("Newer.")),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(2, &session, "Start.").await;
+        acp.send(&[prompt_request(3, &session, "List.")]).await;
+        wait_for_requests(&server, 5).await;
+        acp.send(&[prompt_request(4, &session, "Continue.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 4).await;
+        let first = lines.iter().position(|line| line["id"] == 3).unwrap();
+        let last = lines.last().unwrap();
+        assert_eq!(lines[first]["result"]["usage"]["totalTokens"], 255_711);
+        assert_eq!(last["result"]["usage"]["totalTokens"], 22);
+        let updates: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| kind(line) == "usage_update")
+            .collect();
+        assert_eq!(updates.len(), 4);
+        assert!(updates[1].0 < first && first < updates[2].0);
+        for (index, (_, line)) in updates.iter().enumerate() {
+            let used = line["params"]["update"]["used"].as_u64().unwrap();
+            match index {
+                0 | 1 => assert_eq!(used, 255_700),
+                2 => assert!((1..255_700).contains(&used)),
+                _ => assert_eq!(used, 11),
+            }
+            assert_eq!(
+                line["params"]["_meta"]["cielr"]["turnEnd"] == true,
+                index == 3
+            );
+        }
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_prompt_steered_during_the_compaction_before_it_is_answered_once_the_log_holds_it() {
     let scratch = Scratch::new();
     run(LIMIT, async {

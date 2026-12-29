@@ -568,9 +568,8 @@ pub enum Event<'a> {
         plan: &'a str,
     },
     /// A model request's stream ended. `used` is the tokens in the context window after it.
-    /// `turn_end` marks the turn's last update. After a compaction's summary requests, one
-    /// event carries their usage together, and `used` is the estimated size of the compacted
-    /// context.
+    /// `turn_end` marks the turn's last update. Only the final summary request reports the
+    /// new context size, once the compaction replaces the history.
     Usage {
         usage: Usage,
         used: u64,

@@ -674,6 +674,64 @@ fn refused_image() -> Reply {
 }
 
 #[test]
+fn split_summaries_keep_parallel_calls_with_their_empty_image_and_text_results() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "pixel.png");
+    fs::write(scratch.file("empty"), "").unwrap();
+    fs::write(scratch.file("a"), "teal".repeat(500)).unwrap();
+    fs::write(scratch.file("b"), "ochre".repeat(400)).unwrap();
+    run(LIMIT, async {
+        let calls = ["empty", "pixel.png", "a", "b"]
+            .map(|path| super::call(&format!("id_{path}"), "read", json!({"path": path})));
+        let server = FakeServer::start(vec![
+            super::answer(&calls),
+            answer("Read.", 100),
+            answer("Ok.", 100),
+            overflow(),
+            overflow(),
+            answer("Prompt.", 100),
+            overflow(),
+            answer("Files.", 100),
+            answer("Summary.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        let mut image = image_prompt("");
+        image.parts.remove(0);
+        turn_with(&thread, image, &sink).await.unwrap();
+        say(&thread, "continue", &sink).await.unwrap();
+        thread.compact(None, &sink).await.result.unwrap();
+        for index in 3..=8 {
+            let request = summary_request(&server, index);
+            assert!(!request.contains(PNG));
+            if matches!(index, 5 | 8) {
+                assert!(!request.contains("id_") && !request.contains("[Tool result]"));
+                continue;
+            }
+            for (id, result) in [
+                ("empty", "[empty]"),
+                ("pixel.png", "Read image file [image/png]\n[1 image/png]"),
+                ("a", "teal"),
+                ("b", "ochre"),
+            ] {
+                assert!(
+                    request.contains(&format!("[id_{id}] [Assistant tool call]: read(")),
+                    "{request}"
+                );
+                assert!(
+                    request.contains(&format!("[id_{id}] [Tool result]: {result}")),
+                    "{request}"
+                );
+            }
+        }
+        assert!(summary_request(&server, 5).contains("[User]: [1 image/png]"));
+        assert!(summary_request(&server, 7).len() < summary_request(&server, 6).len());
+    });
+}
+
+#[test]
 fn a_compaction_replaces_older_images_of_tool_results_and_compact_all_of_them() {
     let scratch = Scratch::new();
     write_png(&scratch, "a.png");
@@ -2084,6 +2142,42 @@ fn a_failed_summary_lets_requests_through_and_waits_for_the_thread_to_grow() {
         }
         assert_eq!(server.seen().len(), 8);
     });
+}
+
+#[test]
+fn the_lowest_report_after_a_failed_summary_counts_across_tool_rounds_and_resume() {
+    for resume in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 245_695),
+                Reply::status(
+                    400,
+                    &[],
+                    r#"{"error":{"code":"invalid_value","message":"no"}}"#,
+                ),
+                call_answer("list", "ls", json!({}), 256_995),
+                answer("Two.", 265_495),
+                answer("Summary.", 100),
+                answer("Three.", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::new(272_000);
+            say(&thread, "first", &sink).await.unwrap();
+            say(&thread, &"x".repeat(120_000), &sink).await.unwrap();
+            assert_eq!(compactions(&sink.take()), ["failed"]);
+            let thread = if resume {
+                thread.close().await.unwrap();
+                engine.resume(thread.id(), settings(None)).await.unwrap()
+            } else {
+                thread
+            };
+            say(&thread, "third", &sink).await.unwrap();
+            assert_eq!(compactions(&sink.take()), ["completed"]);
+        });
+    }
 }
 
 #[test]

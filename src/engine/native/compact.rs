@@ -18,7 +18,7 @@ use super::{Entry, History, Logged, Turn, held_blocks, last_seq, lock, log_failu
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
-use crate::engine::compaction::{self, Attempts, Plan, Size};
+use crate::engine::compaction::{self, Attempts, Group, Plan, Size};
 use crate::engine::log::read_failure;
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, new_id};
 use crate::limits::{
@@ -30,7 +30,7 @@ use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Requ
 use crate::model::{Credentials, ModelError, Unsent, Usage};
 use crate::prompt::repeats::hash;
 use crate::session::history::Ahead;
-use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
+use crate::session::record::{self, Body, Record, Recovery, SummarySpan, ToolResult, TurnEnd};
 
 /// What takes the place of an image a compaction takes out of a tool result.
 const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
@@ -221,7 +221,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     used,
                     used_seq,
                 };
-                if !Attempts::read(lock(&thread.log).history.entries()).due(&size) {
+                let (due, lower) = {
+                    let log = lock(&thread.log);
+                    let attempts = Attempts::read(log.history.entries());
+                    (attempts.due(&size), attempts.lower(&size))
+                };
+                if let Some(lower) = lower {
+                    self.recovery(lower).await?;
+                }
+                if !due {
                     return Ok(Room::Send);
                 }
                 "auto"
@@ -309,12 +317,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let result = self.replace_history(plan, rest, info, &requests).await;
         if let Some(usage) = requests.usage.get() {
-            let used = self.thread.state.borrow().used;
-            self.emit(Event::Usage {
-                usage,
-                used,
-                turn_end: false,
-            });
+            self.summary_usage(usage);
         }
         let state = match &result {
             Ok(Some(Replaced { summary, .. })) => CompactionState::Completed { summary },
@@ -353,12 +356,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    fn summary_usage(&self, usage: Usage) {
+        let used = self.thread.state.borrow().used;
+        self.emit(Event::Usage {
+            usage,
+            used,
+            turn_end: false,
+        });
+    }
+
     /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes
     /// the `compaction` record: the rebuilt prefix with the instruction files read again and the
     /// MCP tools the old one had, the MCP tools offered since, the summary with the user's own
     /// messages, a new environment item, the mode, the open background commands, and the kept tail
-    /// without the images `kept` takes out. `None` when the user interrupted. Adds the summary
-    /// requests' usage to `usage`.
+    /// without the images `kept` takes out. `None` when the user interrupted.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -504,7 +515,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The summary of `plan`'s items, in one request on the turn's model with no tools. A request
     /// that overflows, or that the thread already sent, is asked for in smaller parts: its older
-    /// half first, and the newer half updates that summary. An item alone is shortened by half,
+    /// half first, and the newer half updates that summary. A group alone is shortened by half,
     /// down to `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. When all of that was sent before, it starts
     /// over once with the requests that got no answer. `None` when the user interrupted.
     async fn summarize(
@@ -524,22 +535,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             uncached: self.thread.client.can_skip_cache(&settings.model),
         });
         let context = self.context();
-        let mut previous = plan.previous.clone();
-        // Each with the most characters its items may have. The next one to summarize is the last.
-        let whole = (&plan.parts[..], usize::MAX);
-        let mut chunks = vec![whole];
+        let prepare = |chunk: &[Group], max, previous: Option<&str>| {
+            let parts: Vec<Cow<str>> = (chunk.iter()).flat_map(|group| group.lines(max)).collect();
+            let text = compaction::request_text(&parts, previous, &plan.words, info.instructions);
+            let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
+            (text, request)
+        };
+        let resume = || plan.resume(lock(&self.thread.log).history.entries(), prepare);
+        let (mut through, mut previous) = resume();
+        // The next group of items to summarize is last.
+        let mut chunks = vec![(&plan.parts[through..], usize::MAX)];
         let mut started_over = false;
         while let Some((chunk, max)) = chunks.pop() {
-            let parts: Vec<Cow<str>> = (chunk.iter())
-                .map(|part| compaction::cut_middle(part, max))
-                .collect();
-            let text = compaction::request_text(
-                &parts,
-                previous.as_deref(),
-                &plan.words,
-                info.instructions,
-            );
-            let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
+            if chunk.is_empty() {
+                break;
+            }
+            let (text, request) = prepare(chunk, max, previous.as_deref());
             let (sent_before, part) = {
                 let log = lock(&self.thread.log);
                 let attempts = Attempts::read(log.history.entries());
@@ -547,6 +558,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (attempts.requested(&request), part)
             };
             if part.is_some() {
+                through += chunk.len();
                 previous = part;
                 continue;
             }
@@ -583,8 +595,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 };
                 match result {
                     Ok(finished) => {
-                        let usage = requests.usage.get().unwrap_or_default();
-                        requests.usage.set(Some(usage + finished.usage));
+                        if chunks.is_empty() {
+                            requests.usage.set(Some(finished.usage));
+                        } else {
+                            self.summary_usage(finished.usage);
+                        }
                         let summary = match answer_text(&finished) {
                             Ok(summary) => summary,
                             Err(failure) => {
@@ -594,8 +609,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         };
                         if !chunks.is_empty() {
                             let summary = summary.clone();
-                            self.recovery(Recovery::Part { request, summary }).await?;
+                            let span = SummarySpan {
+                                start: through,
+                                end: through + chunk.len(),
+                                limit: (max != usize::MAX).then_some(max),
+                            };
+                            self.recovery(Recovery::Part {
+                                request,
+                                summary,
+                                span: Some(span),
+                            })
+                            .await?;
                         }
+                        through += chunk.len();
                         previous = Some(summary);
                         continue;
                     }
@@ -616,15 +642,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 chunks.extend([(newer, max), (older, max)]);
                 continue;
             }
-            let sent = max.min(chunk[0].chars().count());
+            let sent = max.min(chunk[0].chars());
             if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
                 let can_start_over =
                     Attempts::read(lock(&self.thread.log).history.entries()).can_start_over();
                 if overflow.is_none() && can_start_over && !started_over {
                     self.recovery(Recovery::StartOver).await?;
                     started_over = true;
-                    previous = plan.previous.clone();
-                    chunks = vec![whole];
+                    (through, previous) = resume();
+                    chunks = vec![(&plan.parts[through..], usize::MAX)];
                     continue;
                 }
                 return Err(overflow.map_or_else(already_asked, Failure::from));

@@ -179,8 +179,8 @@ pub struct Size<'a> {
 /// compaction. It is all a turn knows about earlier tries, its own included.
 #[derive(Debug, Default)]
 pub struct Attempts<'a> {
-    /// The model and size of a request the provider refused, until it answers another one.
-    refused: Option<(&'a str, u64)>,
+    /// The smallest request refused on each model, until the provider answers another one.
+    refused: HashMap<&'a str, u64>,
     /// The summary requests that went out since the last `Recovery::StartOver`, and the ones
     /// that never bring a summary.
     requested: HashSet<&'a str>,
@@ -188,8 +188,8 @@ pub struct Attempts<'a> {
     /// The summary each request for a part of the history brought.
     parts: HashMap<&'a str, &'a str>,
     /// Those the provider turned away unpaid in a turn that has not ended.
-    unpaid: Vec<&'a str>,
-    /// The sequence number of the last summary request, and the size of the thread then.
+    unpaid: HashSet<&'a str>,
+    /// The last summary request and the lowest context size since then.
     last: Option<(u64, u64)>,
 }
 
@@ -199,27 +199,42 @@ impl<'a> Attempts<'a> {
         for entry in entries {
             match &entry.record {
                 Record::Recovery(Recovery::Overflow { model, context }) => {
-                    attempts.refused = Some((model, *context));
+                    let smallest = attempts.refused.entry(model).or_insert(*context);
+                    *smallest = (*smallest).min(*context);
                 }
                 Record::Recovery(Recovery::Summary { request, context }) => {
                     attempts.requested.insert(request);
                     attempts.last = Some((entry.seq, *context));
                 }
-                Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::Recovery(Recovery::Lower { context }) => {
+                    if let Some((_, at)) = &mut attempts.last {
+                        *at = (*at).min(*context);
+                    }
+                }
+                Record::Recovery(Recovery::Unpaid { request }) => {
+                    attempts.requested.remove(request.as_str());
+                    attempts.unpaid.insert(request);
+                }
                 Record::Recovery(Recovery::Refused { request }) => {
                     attempts.never.insert(request);
                 }
-                Record::Recovery(Recovery::Part { request, summary }) => {
+                Record::Recovery(Recovery::Part {
+                    request, summary, ..
+                }) => {
                     attempts.parts.insert(request, summary);
                 }
                 Record::Recovery(Recovery::StartOver) => attempts.requested.clear(),
-                Record::TurnEnd(_) => {
-                    for request in attempts.unpaid.drain(..) {
-                        attempts.requested.remove(request);
+                Record::TurnEnd(end) => {
+                    attempts.unpaid.clear();
+                    if let Some((seq, at)) = &mut attempts.last
+                        && end.used_seq.unwrap_or(entry.seq) > *seq
+                        && let Some(used) = end.used.filter(|used| *used > 0)
+                    {
+                        *at = (*at).min(used);
                     }
                 }
                 Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_) => {
-                    attempts.refused = None;
+                    attempts.refused.clear();
                 }
                 _ => {}
             }
@@ -229,7 +244,9 @@ impl<'a> Attempts<'a> {
 
     /// Whether the thread already sent this summary request, so it must ask another way.
     pub fn requested(&self, request: &str) -> bool {
-        self.requested.contains(request) || self.never.contains(request)
+        self.requested.contains(request)
+            || self.never.contains(request)
+            || self.unpaid.contains(request)
     }
 
     /// The summary this request for a part of the history already brought.
@@ -245,7 +262,14 @@ impl<'a> Attempts<'a> {
 
     /// The size of the request to `model` that the provider refused, if it answered none since.
     pub fn refused(&self, model: &str) -> Option<u64> {
-        (self.refused).and_then(|(refused, at)| (refused == model).then_some(at))
+        self.refused.get(model).copied()
+    }
+
+    /// A lower report between tool rounds would otherwise be lost at the next answer.
+    pub fn lower(&self, size: &Size<'_>) -> Option<Recovery> {
+        let (seq, at) = self.last?;
+        (size.used_seq > seq && size.used > 0 && size.used < at)
+            .then_some(Recovery::Lower { context: size.used })
     }
 
     /// Whether to compact before a request of `size`: the provider refused one that was no
@@ -259,11 +283,11 @@ impl<'a> Attempts<'a> {
         };
         self.last.is_none_or(|(seq, at)| {
             // The provider may since have reported that the estimate was too high.
-            let at = match size.used_seq > seq {
+            let at = match size.used_seq > seq && size.used > 0 {
                 true => at.min(size.used),
                 false => at,
             };
-            size.context >= at + growth
+            size.context.saturating_sub(at) >= growth
         })
     }
 }
@@ -307,10 +331,85 @@ pub struct Plan {
     pub cut: usize,
     /// The summary of the thread's last compaction, which the new one updates.
     pub previous: Option<String>,
-    /// The summarized items as text, one per item, oldest first.
-    pub parts: Vec<String>,
+    /// Oldest first, split only where a kept tail could start.
+    pub parts: Vec<Group>,
     /// What the summary request says about the messages before `cut` that `user_words` keeps.
     pub words: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Group {
+    items: Vec<Item>,
+}
+
+#[derive(Debug)]
+struct Item {
+    line: String,
+    /// Keep the call ID and label even when a group alone overflows.
+    heading: usize,
+}
+
+impl Group {
+    pub fn chars(&self) -> usize {
+        self.items
+            .iter()
+            .map(|item| item.line[item.heading..].chars().count())
+            .sum()
+    }
+
+    pub fn lines(&self, max: usize) -> impl Iterator<Item = Cow<'_, str>> {
+        let limit = max / self.items.len();
+        self.items.iter().map(move |item| {
+            let (heading, text) = item.line.split_at(item.heading);
+            if text.len() > limit
+                && let Cow::Owned(short) = cut_middle(text, limit)
+            {
+                return Cow::Owned(format!("{heading}{short}"));
+            }
+            Cow::Borrowed(item.line.as_str())
+        })
+    }
+}
+
+impl Plan {
+    /// Replay the bounds of paid requests even when new messages moved the cut. Only an
+    /// identical request, including the preceding summary, can advance the saved prefix.
+    pub fn resume(
+        &self,
+        entries: &[Entry],
+        prepare: impl Fn(&[Group], usize, Option<&str>) -> (String, String),
+    ) -> (usize, Option<String>) {
+        let mut saved = HashMap::new();
+        let mut through = 0;
+        for entry in entries {
+            let Record::Recovery(Recovery::Part {
+                request,
+                summary,
+                span: Some(span),
+            }) = &entry.record
+            else {
+                continue;
+            };
+            if span.start >= span.end || span.end > self.parts.len() {
+                continue;
+            }
+            let previous = match span.start {
+                0 => self.previous.as_deref(),
+                start => match saved.get(&start) {
+                    Some(&summary) => Some(summary),
+                    None => continue,
+                },
+            };
+            let groups = &self.parts[span.start..span.end];
+            let (_, key) = prepare(groups, span.limit.unwrap_or(usize::MAX), previous);
+            if key == *request {
+                saved.insert(span.end, summary.as_str());
+                through = through.max(span.end);
+            }
+        }
+        let previous = saved.get(&through).copied().or(self.previous.as_deref());
+        (through, previous.map(str::to_owned))
+    }
 }
 
 /// Where to cut `history`, keeping about `keep` tokens. Reads what the summary request holds.
@@ -350,12 +449,19 @@ pub fn plan(history: &History, keep: u64, cancel: &CancelSignal) -> io::Result<O
     let mut found = None;
     for cut in [Some(cut), Some(last), whole].into_iter().flatten() {
         let mut parts = Vec::new();
+        let mut group = Group::default();
         let mut log = history.ahead(&entries[start..cut]);
-        for entry in &entries[start..cut] {
+        for index in start..cut {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            parts.extend(serialize(&log.record(entry)?));
+            if valid[index] && !group.items.is_empty() {
+                parts.push(std::mem::take(&mut group));
+            }
+            group.items.extend(serialize(&log.record(&entries[index])?));
+        }
+        if !group.items.is_empty() {
+            parts.push(group);
         }
         if !parts.is_empty() {
             found = Some((cut, parts));
@@ -366,7 +472,14 @@ pub fn plan(history: &History, keep: u64, cancel: &CancelSignal) -> io::Result<O
         return Ok(None);
     };
     // This compaction may leave some of them out, so the summary has to know them.
-    parts.splice(0..0, kept_words);
+    if let Some(line) = kept_words {
+        parts.insert(
+            0,
+            Group {
+                items: vec![Item { line, heading: 0 }],
+            },
+        );
+    }
     let messages = messages(&entries[..cut]);
     let opening = |tag: &str| tag == OPENING;
     let kept = [
@@ -682,14 +795,14 @@ pub fn request_text(
 
 /// An item as the summary request shows it, or `None` for one the summary leaves out, such as
 /// a developer message or a reasoning item without a summary.
-fn serialize(record: &Record) -> Option<String> {
+fn serialize(record: &Record) -> Option<Item> {
     let (label, text) = match record {
         Record::User(body) => {
             let item: TextItem = serde_json::from_str(body.get()).ok()?;
             if item.role.as_deref() == Some("developer") {
                 return None;
             }
-            let text = join(item.content.unwrap_or_default(), "");
+            let text = join(item.content.unwrap_or_default());
             match background::is_notice(&text) {
                 true => ("Notice from cielR", text),
                 false => ("User", text),
@@ -710,13 +823,27 @@ fn serialize(record: &Record) -> Option<String> {
             _ => return None,
         },
         Record::ToolResult(result) => {
-            let text = output_text(&result.item)?;
+            let mut text = output_text(&result.item)?;
+            if text.is_empty() {
+                text.push_str("[empty]");
+            }
             let text = cut_middle(&text, COMPACTION_SUMMARY_RESULT_MAX_CHARS).into_owned();
             ("Tool result", text)
         }
         _ => return None,
     };
-    (!text.is_empty()).then(|| format!("[{label}]: {text}"))
+    if text.is_empty() {
+        return None;
+    }
+    let mut line = match record {
+        Record::ToolCall(call) => format!("[{}] ", call.call_id),
+        Record::ToolResult(result) => format!("[{}] ", result.call_id),
+        _ => String::new(),
+    };
+    line.push_str(&format!("[{label}]: "));
+    let heading = line.len();
+    line.push_str(&text);
+    Some(Item { line, heading })
 }
 
 /// The text of a tool result's output, its text parts joined.
@@ -735,7 +862,7 @@ fn output_text(item: &RawValue) -> Option<String> {
     let result: Result = serde_json::from_str(item.get()).ok()?;
     Some(match result.output {
         Output::Text(text) => text.into_owned(),
-        Output::Parts(parts) => join(parts, ""),
+        Output::Parts(parts) => join(parts),
     })
 }
 
@@ -752,11 +879,28 @@ struct TextItem<'a> {
 struct TextPart<'a> {
     #[serde(default, borrow)]
     text: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    mime: Option<Cow<'a, str>>,
 }
 
-fn join(parts: Vec<TextPart>, separator: &str) -> String {
-    let texts: Vec<Cow<str>> = parts.into_iter().filter_map(|part| part.text).collect();
-    texts.join(separator)
+fn join(parts: Vec<TextPart>) -> String {
+    let mut images = std::collections::BTreeMap::new();
+    let mut text = String::new();
+    for part in parts {
+        if let Some(mime) = part.mime {
+            *images.entry(mime).or_insert(0) += 1;
+        }
+        if let Some(part) = part.text {
+            text.push_str(&part);
+        }
+    }
+    for (mime, count) in images {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[{count} {mime}]"));
+    }
+    text
 }
 
 /// `text` with at most `max` characters: its first and last `max / 2`, around a line that says
@@ -868,6 +1012,42 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_needs_the_full_growth_since_the_lowest_new_report() {
+        use crate::session::record::{Recovery, TurnEnd};
+
+        let report = |used, seq| {
+            Record::TurnEnd(TurnEnd {
+                turn_id: format!("turn-{seq}"),
+                used: Some(used),
+                used_seq: Some(seq),
+                at: None,
+                claude: None,
+            })
+        };
+        let (_home, history) = history_of(vec![
+            Record::Recovery(Recovery::Summary {
+                request: "failed".into(),
+                context: 275_700,
+            }),
+            report(245_700, 0),
+            report(257_000, 2),
+            report(265_000, 3),
+        ]);
+        let attempts = super::Attempts::read(history.entries());
+        let due = |context| {
+            attempts.due(&super::Size {
+                model: "test",
+                window: 272_000,
+                context,
+                used: 265_000,
+                used_seq: 3,
+            })
+        };
+        assert!(!due(265_191));
+        assert!(due(265_192));
+    }
+
+    #[test]
     fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
         for previous in [None, Some("OLD")] {
             let text = request_text(&["[User]: hi".into()], previous, "", None);
@@ -952,6 +1132,20 @@ mod tests {
     }
 
     #[test]
+    fn an_image_only_result_keeps_its_call_id_and_image_count() {
+        let Record::ToolResult(mut output) = result("pictures", 0) else {
+            unreachable!()
+        };
+        output.item = raw(
+            r#"{"type":"function_call_output","call_id":"pictures","output":[
+            {"type":"input_image","blob":"a.png","mime":"image/png"},
+            {"type":"input_image","blob":"b.png","mime":"image/png"}]}"#,
+        );
+        let item = super::serialize(&Record::ToolResult(output)).unwrap();
+        assert_eq!(item.line, "[pictures] [Tool result]: [2 image/png]");
+    }
+
+    #[test]
     fn a_cut_never_splits_a_call_from_its_result_or_an_answer_from_its_reasoning() {
         let (_home, history) = history_of(vec![
             Record::Prefix(raw("{}")),
@@ -972,7 +1166,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plan.cut, 6);
-        assert_eq!(plan.parts.len(), 5);
+        assert_eq!(plan.parts.len(), 2);
+        assert_eq!(plan.parts[1].items.len(), 4);
         let stopped = CancelSignal::default();
         stopped.cancel();
         assert!(super::plan(&history, 1, &stopped).unwrap().is_none());
@@ -992,7 +1187,10 @@ mod tests {
             .unwrap();
         assert_eq!(plan.cut, 4);
         assert_eq!(
-            plan.parts,
+            plan.parts
+                .iter()
+                .flat_map(|group| group.lines(usize::MAX))
+                .collect::<Vec<_>>(),
             ["[User]: hi", "[Assistant]: hello", "[User]: again"]
         );
         let (_home, unanswered) = history_of(vec![Record::Prefix(raw("{}")), user("hi")]);
