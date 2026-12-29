@@ -1,16 +1,19 @@
 //! `read`: a text file from a line on, or an image as image content.
 //!
-//! Text is read in one pass that keeps only the lines it shows, so a large file costs no more
-//! memory than the result. The pass stops on cancel, so an interrupted read frees its pool
-//! thread. Only regular files are read.
+//! A page needs only the lines through its last one and a look at whether more bytes follow.
+//! Checking for cancellation on each file read also covers skipping to a distant offset.
+
+mod image;
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use memchr::{memchr, memchr_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
+
+use image::IMAGE_TYPE_BYTES;
+pub use image::{has_image_end, image_type};
 
 use super::truncate::format_size;
 use super::{CancelSignal, Content, Private, ToolContext, ToolOutput, count, resolve, text_output};
@@ -27,14 +30,45 @@ pub struct Args {
 
 pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let path = &resolve(&ctx.cwd, &args.path);
-    let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
+    let fail = |e: io::Error| {
+        if cancel.is_cancelled() {
+            "Operation aborted".to_owned()
+        } else {
+            format!("Could not read {}: {e}", args.path)
+        }
+    };
     let (_, file) = Private::of_reader(ctx).open(path, &args.path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file.map_err(fail)?);
+    let file = Cancellable {
+        file: file.map_err(fail)?,
+        cancel,
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mime_type = start_type(&mut reader).map_err(fail)?;
     if let Some(mime_type) = mime_type {
-        return read_image(reader.into_inner(), mime_type, &args.path);
+        let size = reader.get_ref().file.metadata().map_err(fail)?.len();
+        return read_image(reader, size, mime_type, &args.path);
     }
-    read_text(reader, args, cancel)
+    read_text(reader, args).map_err(|e| e.to_string())
+}
+
+struct Cancellable<'a> {
+    file: File,
+    cancel: &'a CancelSignal,
+}
+
+impl Read for Cancellable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other("Operation aborted"));
+        }
+        self.file.read(buf)
+    }
+}
+
+impl Seek for Cancellable<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
 }
 
 /// `image_type` of a file, whose reader stays at the start.
@@ -51,64 +85,29 @@ fn start_type(reader: &mut BufReader<impl Read + Seek>) -> std::io::Result<Optio
     Ok(image_type(&start))
 }
 
-/// How many bytes `image_type` looks at.
-const IMAGE_TYPE_BYTES: usize = 12;
-
-/// The type of an image file by its first bytes, if a provider takes that type.
-pub fn image_type(magic: &[u8]) -> Option<&'static str> {
-    match magic {
-        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
-        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            _,
-            _,
-            _,
-            _,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-            ..,
-        ] => Some("image/webp"),
-        _ => None,
-    }
-}
-
-/// Whether an image reaches the mark its format ends with. A provider refuses a request with an
-/// image that was cut short, and the image stays in every later request of the thread.
-pub fn has_image_end(mime_type: &str, bytes: &[u8]) -> bool {
-    let holds = |mark: &[u8]| bytes.windows(mark.len()).rev().any(|part| part == mark);
-    match mime_type {
-        "image/png" => holds(b"IEND"),
-        "image/jpeg" => holds(&[0xFF, 0xD9]),
-        // Some writers pad the file after its end.
-        "image/gif" => bytes[bytes.len().saturating_sub(16)..].contains(&b';'),
-        _ => match bytes.get(4..8) {
-            Some(&[a, b, c, d]) => bytes.len() - 8 >= u32::from_le_bytes([a, b, c, d]) as usize,
-            _ => false,
-        },
-    }
-}
-
 fn read_image(
-    mut file: File,
+    reader: BufReader<impl Read>,
+    size: u64,
     mime_type: &'static str,
     shown_path: &str,
 ) -> Result<ToolOutput, String> {
-    let size = file.metadata().map_err(|e| e.to_string())?.len() as usize;
-    if size > IMAGE_MAX_BYTES {
+    if size > IMAGE_MAX_BYTES as u64 {
         return Err(format!(
             "Image {shown_path} is {size} bytes, over the limit of {IMAGE_MAX_BYTES} bytes for one image."
         ));
     }
-    let mut bytes = Vec::with_capacity(size);
-    file.rewind().map_err(|e| e.to_string())?;
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    bytes.extend_from_slice(reader.buffer());
+    reader
+        .into_inner()
+        .take((IMAGE_MAX_BYTES + 1).saturating_sub(bytes.len()) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > IMAGE_MAX_BYTES {
+        return Err(format!(
+            "Image {shown_path} exceeds the limit of {IMAGE_MAX_BYTES} bytes for one image."
+        ));
+    }
     if !has_image_end(mime_type, &bytes) {
         return Err(format!(
             "Image {shown_path} is cut short, so it cannot be shown."
@@ -126,172 +125,69 @@ fn read_image(
     })
 }
 
-/// Why `read_text` stopped collecting lines.
-#[derive(PartialEq)]
-enum Stop {
-    End,
-    UserLimit,
-    Lines,
-    Bytes,
-}
-
-fn read_text(
-    reader: BufReader<File>,
-    args: &Args,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
+fn read_text(mut reader: impl BufRead, args: &Args) -> io::Result<ToolOutput> {
     let start = count(args.offset.as_ref()).unwrap_or(1).max(1);
-    let user_limit = count(args.limit.as_ref()).unwrap_or(usize::MAX);
-    let mut lines = Lines::new(reader, cancel);
-    while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
+    let limit = count(args.limit.as_ref())
+        .unwrap_or(usize::MAX)
+        .min(TOOL_RESULT_MAX_LINES);
+    let mut next = 1;
+    while next < start && reader.skip_until(b'\n')? != 0 {
+        next += 1;
+    }
+    if start > 1 && (next < start || reader.fill_buf()?.is_empty()) {
+        return Err(io::Error::other(format!(
+            "Offset {start} is beyond end of file ({} lines total)",
+            next - 1
+        )));
+    }
 
-    let mut shown_text = Vec::new();
+    let mut text = String::new();
     let mut line = Vec::new();
-    let (mut shown, mut stop, mut long_line) = (0, Stop::End, 0);
-    loop {
-        if shown == user_limit {
-            stop = Stop::UserLimit;
+    while !reader.fill_buf()?.is_empty() {
+        let shown = next - start;
+        if shown == limit {
+            if shown == 0 {
+                text.push_str(&format!(
+                    "[More lines in file. Use offset={next} to continue.]"
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n\n[Showing lines {start}-{}. Use offset={next} to continue.]",
+                    next - 1
+                ));
+            }
             break;
         }
-        if shown == TOOL_RESULT_MAX_LINES {
-            stop = Stop::Lines;
-            break;
-        }
-        line.clear();
-        let Some(length) = lines.next(Some(&mut line)).map_err(|e| e.to_string())? else {
-            break;
-        };
-        let separator = usize::from(shown > 0);
-        if shown_text.len() + separator + length > TOOL_RESULT_MAX_BYTES {
-            (stop, long_line) = (Stop::Bytes, length);
-            break;
-        }
-        if separator == 1 {
-            shown_text.push(b'\n');
-        }
-        shown_text.extend_from_slice(&line);
-        shown += 1;
-    }
-    if stop != Stop::End {
-        lines.count_rest().map_err(|e| e.to_string())?;
-    }
-    let total = lines.total();
-    if start > total.max(1) {
-        return Err(format!(
-            "Offset {start} is beyond end of file ({total} lines total)"
-        ));
-    }
 
-    let end = start + shown - 1;
-    // First, because it checks 16 bytes at a time, not 1, and copies nothing.
-    let mut text = String::from_utf8(shown_text)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-    if end < total {
-        let next = end + 1;
-        let limit = format_size(TOOL_RESULT_MAX_BYTES);
-        let notice = match stop {
-            Stop::Bytes if shown == 0 => {
+        line.clear();
+        let used = text.len() + usize::from(shown > 0);
+        let room = TOOL_RESULT_MAX_BYTES.saturating_sub(used);
+        reader
+            .by_ref()
+            .take(room as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        let decoded = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
+        if used + decoded.len() > TOOL_RESULT_MAX_BYTES {
+            let size = format_size(TOOL_RESULT_MAX_BYTES);
+            if shown == 0 {
                 return Ok(text_output(format!(
-                    "[Line {start} is {}, exceeds {limit} limit. Use bash: sed -n '{start}p' {} | head -c {TOOL_RESULT_MAX_BYTES}]",
-                    format_size(long_line),
+                    "[Line {start} exceeds {size} limit. Use bash: sed -n '{start}p' {} | head -c {TOOL_RESULT_MAX_BYTES}]",
                     args.path
                 )));
             }
-            Stop::Bytes => {
-                format!(
-                    "[Showing lines {start}-{end} of {total} ({limit} limit). Use offset={next} to continue.]"
-                )
-            }
-            Stop::UserLimit => {
-                format!(
-                    "[{} more lines in file. Use offset={next} to continue.]",
-                    total - end
-                )
-            }
-            Stop::Lines | Stop::End => {
-                format!("[Showing lines {start}-{end} of {total}. Use offset={next} to continue.]")
-            }
-        };
-        text.push_str("\n\n");
-        text.push_str(&notice);
+            text.push_str(&format!(
+                "\n\n[Showing lines {start}-{} ({size} limit). Use offset={next} to continue.]",
+                next - 1
+            ));
+            break;
+        }
+        if shown > 0 {
+            text.push('\n');
+        }
+        text.push_str(&decoded);
+        next += 1;
     }
     Ok(text_output(text))
-}
-
-/// Reads a file line by line and counts every line, kept or not. Fails with "Operation
-/// aborted" once `cancel` fires.
-struct Lines<'a> {
-    reader: BufReader<File>,
-    cancel: &'a CancelSignal,
-    /// The number of the line the next call to `next` reads, from 1.
-    at: usize,
-    /// Whether the last byte read was a newline, or nothing was read yet.
-    ended_line: bool,
-}
-
-impl<'a> Lines<'a> {
-    fn new(reader: BufReader<File>, cancel: &'a CancelSignal) -> Self {
-        Lines {
-            reader,
-            cancel,
-            at: 1,
-            ended_line: true,
-        }
-    }
-
-    /// Reads one line and returns its length without the newline, or `None` at the end of the
-    /// file. Keeps up to `TOOL_RESULT_MAX_BYTES + 1` bytes of it in `keep`.
-    fn next(&mut self, mut keep: Option<&mut Vec<u8>>) -> std::io::Result<Option<usize>> {
-        let mut length = 0;
-        loop {
-            let buffer = self.buffer()?;
-            if buffer.is_empty() {
-                return Ok((length > 0).then_some(length));
-            }
-            let newline = memchr(b'\n', buffer);
-            let piece = &buffer[..newline.unwrap_or(buffer.len())];
-            if let Some(keep) = keep.as_deref_mut() {
-                let room = (TOOL_RESULT_MAX_BYTES + 1).saturating_sub(keep.len());
-                keep.extend_from_slice(&piece[..piece.len().min(room)]);
-            }
-            length += piece.len();
-            let used = piece.len() + usize::from(newline.is_some());
-            self.ended_line = newline.is_some();
-            self.reader.consume(used);
-            if newline.is_some() {
-                self.at += 1;
-                return Ok(Some(length));
-            }
-        }
-    }
-
-    /// Reads the rest of the file.
-    fn count_rest(&mut self) -> std::io::Result<()> {
-        loop {
-            let buffer = self.buffer()?;
-            let Some(last) = buffer.last() else {
-                return Ok(());
-            };
-            let (used, ended_line) = (buffer.len(), *last == b'\n');
-            self.at += memchr_iter(b'\n', buffer).count();
-            self.ended_line = ended_line;
-            self.reader.consume(used);
-        }
-    }
-
-    /// What was read and not used yet, empty at the end of the file.
-    fn buffer(&mut self) -> std::io::Result<&[u8]> {
-        // Checked once per 64 KiB read from the file, not once per line.
-        if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
-            return Err(std::io::Error::other("Operation aborted"));
-        }
-        self.reader.fill_buf()
-    }
-
-    /// Lines in the file, once it was read to the end.
-    fn total(&self) -> usize {
-        self.at - usize::from(self.ended_line)
-    }
 }
 
 #[cfg(test)]
@@ -302,6 +198,7 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES};
     use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
     use crate::tools::{CancelSignal, Content, has_image_end};
 
@@ -321,16 +218,22 @@ mod tests {
             .await;
             assert_eq!(
                 text(&out),
-                "line 10\nline 11\n\n[2989 more lines in file. Use offset=12 to continue.]"
+                "line 10\nline 11\n\n[Showing lines 10-11. Use offset=12 to continue.]"
             );
 
             let out = call("read", json!({"path": "a.txt"}), &ctx).await;
             assert!(text(&out).starts_with("line 1\n"));
-            assert!(text(&out).ends_with(
-                "line 2000\n\n[Showing lines 1-2000 of 3000. Use offset=2001 to continue.]"
-            ));
+            assert!(
+                text(&out)
+                    .ends_with("line 2000\n\n[Showing lines 1-2000. Use offset=2001 to continue.]")
+            );
 
-            let out = call("read", json!({"path": "a.txt", "offset": 2999}), &ctx).await;
+            let out = call(
+                "read",
+                json!({"path": "a.txt", "offset": 2999, "limit": 2}),
+                &ctx,
+            )
+            .await;
             assert_eq!(text(&out), "line 2999\nline 3000");
 
             let out = call("read", json!({"path": "a.txt", "offset": 3001}), &ctx).await;
@@ -362,14 +265,61 @@ mod tests {
             let out = call("read", json!({"path": "wide.txt"}), &scratch.context()).await;
             // 512 lines of 100 bytes fit in 51,200 bytes; the 513th does not.
             assert!(text(&out).ends_with(
-                "\n\n[Showing lines 1-512 of 1000 (50.0KB limit). Use offset=513 to continue.]"
+                "\n\n[Showing lines 1-512 (50.0KB limit). Use offset=513 to continue.]"
             ));
             assert!(text(&out).len() < crate::limits::TOOL_RESULT_MAX_BYTES + 100);
         });
     }
 
     #[test]
-    fn read_stops_counting_lines_on_cancel() {
+    fn read_budgets_replacement_characters_before_adding_a_line() {
+        let args = super::Args {
+            path: "a.txt".into(),
+            offset: None,
+            limit: None,
+        };
+        let invalid = vec![0xff; TOOL_RESULT_MAX_BYTES];
+        let out = super::read_text(invalid.as_slice(), &args).unwrap();
+        assert!(text(&out).starts_with("[Line 1 exceeds 50.0KB limit."));
+
+        let mut bytes = vec![b'x'; TOOL_RESULT_MAX_BYTES - 3];
+        bytes.extend_from_slice(b"\n\xff\nlast");
+        let out = super::read_text(bytes.as_slice(), &args).unwrap();
+        assert!(
+            text(&out).ends_with("[Showing lines 1-1 (50.0KB limit). Use offset=2 to continue.]")
+        );
+        let args = super::Args {
+            offset: Some(2.into()),
+            ..args
+        };
+        let out = super::read_text(bytes.as_slice(), &args).unwrap();
+        assert_eq!(text(&out), "\u{fffd}\nlast");
+    }
+
+    #[test]
+    fn a_page_does_not_read_the_rest_of_the_file() {
+        let mut bytes = Cursor::new(b"first\nsecond\n".repeat(100_000));
+        for (offset, line) in [(1, "first"), (2, "second")] {
+            bytes.set_position(0);
+            let args = super::Args {
+                path: "a.txt".into(),
+                offset: Some(offset.into()),
+                limit: Some(1.into()),
+            };
+            let out = super::read_text(BufReader::with_capacity(16, &mut bytes), &args).unwrap();
+            assert_eq!(bytes.position(), 16);
+            assert_eq!(
+                text(&out),
+                format!(
+                    "{line}\n\n[Showing lines {offset}-{offset}. Use offset={} to continue.]",
+                    offset + 1
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn read_stops_on_cancel() {
         let scratch = Scratch::new();
         write_file(&scratch.path("a.txt"), "one\ntwo\n");
         let args = super::Args {
@@ -443,19 +393,34 @@ mod tests {
         }
     }
 
+    // A 1-pixel PNG whose title contains IEND and a JPEG with an end marker in its comment.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADHRFWHRUaXRsZQBGUklFTkStQUiDAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+    const JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD//gAE/9n/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP7//2Q==";
+
     #[test]
-    fn read_returns_an_image_as_image_content() {
+    fn read_returns_only_complete_images_as_image_content() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
-            let png = b"\x89PNG\r\n\x1a\nIEND";
-            write_file(&scratch.path("a.png"), png);
+            let png = crate::image::decode(PNG.into()).unwrap();
+            let path = scratch.path("a.png");
+            for cut in [
+                b"\x89PNG\r\n\x1a\nIEND".as_slice(),
+                &png[..png.len() - 12],
+                &png[..png.len() - 1],
+            ] {
+                write_file(&path, cut);
+                let out = call("read", json!({"path": "a.png"}), &scratch.context()).await;
+                assert!(out.is_error);
+                assert!(matches!(out.content.as_slice(), [Content::Text(_)]));
+            }
+            write_file(&path, &png);
             let out = call("read", json!({"path": "a.png"}), &scratch.context()).await;
             assert!(!out.is_error);
             assert_eq!(
                 out.content[1],
                 Content::Image {
                     mime_type: "image/png",
-                    data: Arc::new(b"\x89PNG\r\n\x1a\nIEND".to_vec().into())
+                    data: Arc::new(png.into())
                 }
             );
         });
@@ -463,16 +428,47 @@ mod tests {
 
     #[test]
     fn an_image_that_is_cut_short_has_no_end() {
-        for (mime_type, image) in [
-            ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\0IEND".as_slice()),
-            ("image/jpeg", b"\xff\xd8\xff\xe0\0\x02\xff\xd9"),
-            ("image/gif", b"GIF89a\x01\0\x01\0;"),
-            ("image/webp", b"RIFF\x06\0\0\0WEBPVP"),
+        for (mime_type, data) in [
+            ("image/png", PNG),
+            ("image/jpeg", JPEG),
+            (
+                "image/gif",
+                "R0lGODdhAQABAIEAAAAAAAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+            ),
+            (
+                "image/webp",
+                "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v02aAA=",
+            ),
         ] {
-            assert!(has_image_end(mime_type, image), "{mime_type}");
-            let cut = &image[..image.len() - 1];
-            assert!(!has_image_end(mime_type, cut), "{mime_type}");
+            let image = crate::image::decode(data.into()).unwrap();
+            assert!(has_image_end(mime_type, &image), "{mime_type}");
+            for end in 0..image.len() {
+                assert!(
+                    !has_image_end(mime_type, &image[..end]),
+                    "{mime_type} at {end}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn read_bounds_an_image_that_grew_after_the_size_check() {
+        let scratch = Scratch::new();
+        let path = scratch.path("growing.png");
+        write_file(&path, crate::image::decode(PNG.into()).unwrap());
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut reader = BufReader::new(&mut file);
+        assert_eq!(super::start_type(&mut reader).unwrap(), Some("image/png"));
+        let size = reader.get_ref().metadata().unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(2 * IMAGE_MAX_BYTES as u64)
+            .unwrap();
+        let error = super::read_image(reader, size, "image/png", "growing.png").unwrap_err();
+        assert!(error.contains("exceeds the limit"));
+        assert_eq!(file.stream_position().unwrap(), IMAGE_MAX_BYTES as u64 + 1);
     }
 
     #[test]
