@@ -4166,7 +4166,7 @@ fn model_bodies(server: &FakeServer) -> Vec<String> {
 /// What a case needs beyond its wire lines.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Sidecar {
+pub(super) struct Sidecar {
     /// Files to write before the run, by path under the scratch folder (`home/`, `work/`). One
     /// in `bin/` is a command cielR's shell finds first.
     #[serde(default)]
@@ -4193,9 +4193,9 @@ struct Sidecar {
     #[serde(default)]
     after: BTreeMap<String, String>,
     /// Fixture lines, counted from 1, whose `usage_update` reports cielR's estimate of a
-    /// compacted context. Any number matches their `used`.
+    /// compacted context. A turn marker repeats the summary's estimate.
     #[serde(default)]
-    estimates: Vec<usize>,
+    pub(super) estimates: Vec<usize>,
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
@@ -4320,13 +4320,12 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
                     with_slashes(&mut actual);
                 }
                 let mut message = message.clone();
-                if sidecar.estimates.contains(&number)
-                    && let Some(used) = message.pointer_mut("/params/update/used")
-                    && actual
-                        .pointer("/params/update/used")
-                        .is_some_and(Value::is_u64)
-                {
-                    *used = actual["params"]["update"]["used"].clone();
+                if sidecar.estimates.contains(&number) {
+                    let used = fill
+                        .bindings
+                        .estimate(&actual)
+                        .unwrap_or_else(|error| panic!("line {number}: {error}"));
+                    message["params"]["update"]["used"] = used.into();
                 }
                 let message = &message;
                 if let Err(error) = fill.bindings.check(message, &actual) {

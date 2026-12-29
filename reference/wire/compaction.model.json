@@ -128,7 +128,7 @@
       "index": 6,
       "has": [
         "The user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs.",
-        "src/main.rs.",
+        "\"src/main.rs.\"",
         "Which word did I ask you to remember?"
       ],
       "lacks": [
