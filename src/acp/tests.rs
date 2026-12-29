@@ -3570,6 +3570,83 @@ fn a_server_named_ciel_that_another_client_sends_is_left_out() {
 }
 
 #[test]
+fn invalid_change_paths_fail_before_permission() {
+    let scratch = Scratch::new();
+    scratch.write("work/file", "before");
+    let process = Scratch::new();
+    process.write("work/file", "process");
+    run(LIMIT, async {
+        let mut calls = Vec::new();
+        #[cfg(windows)]
+        {
+            let drive = process.dir.components().next().unwrap().as_os_str();
+            let path = format!("{}file", drive.to_str().unwrap());
+            calls.push(json!({"name": "read", "arguments": {"path": path}}));
+            calls.push(write_call(&path));
+        }
+        let paths = [
+            "./".repeat(2050) + "file",
+            "a/../".repeat(819) + "file",
+            "a/".repeat(2050) + "file",
+            "./".repeat(2045) + "file",
+            "file/".to_owned(),
+            "file/.".to_owned(),
+            #[cfg(windows)]
+            r"file\".to_owned(),
+        ];
+        for path in paths {
+            calls.push(write_call(&path));
+            calls.push(edit_text(&path, "before", "after"));
+        }
+        let server =
+            FakeServer::start(vec![calls_reply(0, json!(calls)), text_reply("Stopped.")]).await;
+        let mut acp = Acp::start(&process, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Change it.")]).await;
+        let lines = acp
+            .lines_until(|line| asks_permission(line) || line["id"] == 3)
+            .await;
+        assert!(!lines.iter().any(asks_permission));
+        let failed = lines
+            .iter()
+            .filter(|line| line["params"]["update"]["status"] == "failed");
+        assert_eq!(failed.count(), calls.len());
+        acp.end().await;
+        assert_eq!(fs::read(scratch.work().join("file")).unwrap(), b"before");
+        assert_eq!(fs::read(process.work().join("file")).unwrap(), b"process");
+    });
+}
+
+#[test]
+fn a_change_uses_the_literal_path_in_the_permission_and_on_disk() {
+    let scratch = Scratch::new();
+    let name = "a\u{a0}b";
+    scratch.write("work/a b", "sibling");
+    run(LIMIT, async {
+        let calls = json!([write_call(name), edit_text(name, "x", "edited")]);
+        let server = FakeServer::start(vec![calls_reply(0, calls), text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.client = "zed";
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Change it.")]).await;
+        let path = scratch.work().join(name);
+        for (verb, old) in [("Write", Value::Null), ("Edit", json!("x\n"))] {
+            let asked = acp.next_where(asks_permission).await;
+            let card = &asked["params"]["toolCall"];
+            assert_eq!(card["title"], format!("{verb} {name}"));
+            assert_eq!(card["locations"][0]["path"], json!(path));
+            assert_eq!(card["content"][0]["path"], json!(path));
+            assert_eq!(card["content"][0]["oldText"], old);
+            acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        }
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert_eq!(fs::read(path).unwrap(), b"edited\n");
+        assert_eq!(fs::read(scratch.work().join("a b")).unwrap(), b"sibling");
+    });
+}
+
+#[test]
 fn a_permission_request_shows_no_private_file() {
     let scratch = Scratch::new();
     run(LIMIT, async {

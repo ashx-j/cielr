@@ -270,6 +270,9 @@ pub fn real(path: &Path) -> Option<PathBuf> {
 /// `path` from the root on. `None` for one that `real` refuses by its text. On Windows this also
 /// applies `..` before any symlink, as Windows does when it opens a path.
 fn absolute(path: &Path) -> Option<PathBuf> {
+    if too_long(path) {
+        return None;
+    }
     std::path::absolute(path)
         .ok()
         .filter(|path| !too_long(path) && !names_stream(path))
@@ -298,7 +301,7 @@ pub fn is_windows_device(path: &Path) -> bool {
             .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
-fn too_long(path: &Path) -> bool {
+pub(super) fn too_long(path: &Path) -> bool {
     path.as_os_str().len() > limits::PATH_MAX_BYTES
 }
 
@@ -426,7 +429,7 @@ fn real_of(file: &File, _: &Path) -> Option<PathBuf> {
 
 /// Whether a part of `path` names an NTFS stream, as in `a.txt:x` and `a.txt::$DATA`. No tool opens
 /// one: it is a second name for a file or holds data no folder listing shows.
-fn names_stream(path: &Path) -> bool {
+pub(super) fn names_stream(path: &Path) -> bool {
     let colon = |part: &OsStr| part.as_encoded_bytes().contains(&b':');
     cfg!(windows)
         && path
@@ -637,10 +640,11 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(real(&path), real(&scratch.0));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        // Parts Windows does not collapse before it looks at the length, as it does with `a/..`.
-        let path = scratch.path(&"abcd/".repeat(limits::PATH_MAX_BYTES / 5));
-        assert_eq!(real(&path), None);
-        assert!(private(&scratch).check(&path, "x").is_err());
+        for part in ["abcd/", "a/../"] {
+            let path = scratch.path(&part.repeat(limits::PATH_MAX_BYTES / 5));
+            assert_eq!(real(&path), None);
+            assert!(private(&scratch).check(&path, "x").is_err());
+        }
     }
 
     /// Every way to name a file on Windows leads to the same path as folder by folder.

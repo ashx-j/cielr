@@ -32,8 +32,8 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, count, open, relative, resolve, text_output,
-    with_notices, with_slashes,
+    CancelSignal, Private, ToolContext, ToolOutput, count, open, relative, resolve, search_path,
+    text_output, with_notices, with_slashes,
 };
 use crate::limits::{
     GREP_DEFAULT_MATCHES, GREP_LINE_MAX_BYTES, GREP_MAX_CONTEXT_LINES, GREP_MAX_LINE_CHARS,
@@ -101,7 +101,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
     let mut buffer = vec![0; READ_BYTES];
     if metadata.is_file() {
         let name = root.file_name().unwrap_or_default();
-        let shown = || name.to_string_lossy().into_owned();
+        let shown = || search_path(name);
         if let Ok(file) = open::read(&real) {
             search.file(file, &shown, &mut buffer, &mut found, cancel)?;
         }

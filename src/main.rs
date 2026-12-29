@@ -48,11 +48,18 @@ const SUBCOMMANDS: [&str; 7] = [
 ];
 
 fn main() -> ExitCode {
-    // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        let arg = match arg.into_string() {
+            Ok(arg) => arg,
+            Err(_) if args.last().map(String::as_str) == Some("--cwd") => {
+                eprintln!("{NAME} {}: --cwd must be a Unicode path", args[0]);
+                return ExitCode::from(2);
+            }
+            Err(arg) => arg.to_string_lossy().into_owned(),
+        };
+        args.push(arg);
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["acp", rest @ ..] => acp::main(rest),

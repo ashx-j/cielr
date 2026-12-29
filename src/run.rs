@@ -206,6 +206,10 @@ fn run(options: Options) -> Result<(), Exit> {
             format!("{} is not a folder", cwd.display()),
         ));
     }
+    let cwd = cwd
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Exit::new(EXIT_USAGE, "The working directory must be a Unicode path"))?;
     let home = identity::home().map_err(internal)?;
     let print_home = match options.print {
         true => Some(PrintHome::take(&home).map_err(internal)?),
@@ -265,7 +269,7 @@ fn read_prompt() -> Result<String, Exit> {
 async fn run_claude(
     options: Options,
     thread_home: PathBuf,
-    cwd: PathBuf,
+    cwd: String,
     prompt: String,
 ) -> Result<(), Exit> {
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
@@ -289,7 +293,7 @@ async fn run_native(
     api: Api,
     home: PathBuf,
     thread_home: PathBuf,
-    cwd: PathBuf,
+    cwd: String,
     prompt: String,
 ) -> Result<(), Exit> {
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
@@ -323,7 +327,7 @@ async fn run_turn(
     engine: &impl Engine,
     options: &Options,
     registration: Option<String>,
-    cwd: PathBuf,
+    cwd: String,
     prompt: String,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Ran, Exit> {
@@ -343,7 +347,7 @@ async fn run_turn(
         None => {
             let thread = NewThread {
                 id: crate::engine::new_id(),
-                cwd: cwd.to_string_lossy().into_owned(),
+                cwd,
                 registration,
                 settings,
             };

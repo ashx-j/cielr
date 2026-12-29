@@ -71,13 +71,47 @@ impl Input {
             Some(ToolId::TodoWrite) => read(arguments, Input::TodoWrite),
             Some(ToolId::ProposePlan) => read(arguments, Input::ProposePlan),
         };
-        parsed.unwrap_or_else(|error| Input::Invalid {
-            text: arguments.to_owned(),
-            error: match tool {
-                Some(tool) => format!("Invalid arguments for {}: {error}", tool.name),
-                None => format!("Invalid arguments: {error}"),
-            },
-        })
+        parsed
+            .and_then(Input::check_path)
+            .unwrap_or_else(|error| Input::Invalid {
+                text: arguments.to_owned(),
+                error: match tool {
+                    Some(tool) => format!("Invalid arguments for {}: {error}", tool.name),
+                    None => format!("Invalid arguments: {error}"),
+                },
+            })
+    }
+
+    fn check_path(self) -> Result<Self, String> {
+        let Some(path) = self.path() else {
+            return Ok(self);
+        };
+        if path.len() > crate::limits::PATH_MAX_BYTES {
+            return Err(super::UNREACHABLE.to_owned());
+        }
+        #[cfg(windows)]
+        {
+            let name = Path::new(path);
+            if !name.has_root()
+                && matches!(
+                    name.components().next(),
+                    Some(std::path::Component::Prefix(_))
+                )
+            {
+                return Err(
+                    "Use an absolute drive path or a path relative to the workspace".into(),
+                );
+            }
+            if super::private::names_stream(name) {
+                return Err(super::UNREACHABLE.to_owned());
+            }
+        }
+        if matches!(self, Input::Write(_) | Input::Edit(_))
+            && matches!(path.rsplit(std::path::is_separator).next(), Some("" | "."))
+        {
+            return Err("A file change needs a file name, not a directory".into());
+        }
+        Ok(self)
     }
 
     /// Whether the call is a `bash` call that starts a background command.

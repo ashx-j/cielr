@@ -67,6 +67,64 @@ fn skills_prints_the_contract_json() {
 }
 
 #[test]
+fn a_non_unicode_cwd_never_selects_the_replacement_character_folder() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+    use std::process::Stdio;
+
+    let tmp = std::env::temp_dir().join(format!("cielr-cli-cwd-{}", std::process::id()));
+    #[cfg(unix)]
+    let name = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let name = OsString::from_wide(&[0xd800]);
+    let cwd = tmp.join(name);
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(tmp.join("\u{fffd}")).unwrap();
+    let command = || {
+        let mut cmd = Command::new(BIN);
+        cmd.env("CIELR_HOME", tmp.join("home"))
+            .env("USERPROFILE", &tmp)
+            .env("HOME", &tmp);
+        cmd
+    };
+    let skills = command()
+        .args(["skills", "--json", "--route", "chatgpt", "--cwd"])
+        .arg(&cwd)
+        .output()
+        .unwrap();
+    let mut run = command()
+        .args([
+            "run",
+            "--route",
+            "chatgpt",
+            "--model",
+            "test",
+            "--read-only",
+        ])
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    run.stdin.take().unwrap().write_all(b"Read it.").unwrap();
+    let run = run.wait_with_output().unwrap();
+    std::fs::remove_dir_all(tmp).unwrap();
+    for out in [skills, run] {
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{error}");
+        assert!(
+            out.stdout.is_empty() && error.contains("Unicode"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn skills_rejects_an_unknown_route_and_a_missing_folder() {
     let run = |route: &str, cwd: &str| {
         Command::new(BIN)
