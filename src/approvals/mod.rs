@@ -155,13 +155,18 @@ pub struct Rejections(Vec<Rejection>);
 
 impl Rejections {
     pub fn read<B>(entries: &[Entry<B>]) -> Rejections {
-        let mut rejections = Rejections::default();
-        for entry in entries {
-            if let Record::Rejection(rejection) = &entry.record {
-                rejections.apply(rejection);
+        let mut seen = HashSet::new();
+        let mut active = Vec::new();
+        for entry in entries.iter().rev() {
+            if let Record::Rejection(rejection) = &entry.record
+                && seen.insert(&rejection.subject)
+                && !rejection.ended
+            {
+                active.push(rejection.clone());
             }
         }
-        rejections
+        active.reverse();
+        Rejections(active)
     }
 
     pub fn apply(&mut self, rejection: &Rejection) {
@@ -557,7 +562,26 @@ pub struct Action {
 
 /// The arguments of another call of the turn, as the reviewer sees them.
 pub fn action_arguments(input: &Input) -> String {
-    shown_arguments(&input.json())
+    let Input::AskUser(form) = input else {
+        return shown_arguments(&input.json());
+    };
+    let questions: Vec<_> = form
+        .questions
+        .iter()
+        .map(|question| {
+            let labels: Vec<_> = question
+                .options
+                .iter()
+                .map(|choice| &choice.label)
+                .collect();
+            serde_json::json!({
+                "header": question.header,
+                "question": question.question,
+                "options": labels,
+            })
+        })
+        .collect();
+    shown_arguments(&serde_json::json!({"questions": questions}).to_string())
 }
 
 /// `text` cut and escaped as the reviewer sees another action.

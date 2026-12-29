@@ -620,6 +620,57 @@ fn compaction(start: Vec<Record>) -> Record {
     })
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_rejection_keeps_the_native_target_across_reload_compaction_and_fork() {
+    use crate::approvals::Rejections;
+    use crate::tools;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let target = home.join(OsStr::from_bytes(b"notes-\xff"));
+    let sibling = home.join("notes-\u{fffd}");
+    let link = home.join("link");
+    fs::write(&target, "").unwrap();
+    fs::write(&sibling, "").unwrap();
+    symlink(target, &link).unwrap();
+    let subject = |path| Subject::File(tools::file_key(&tools::real(path).unwrap()));
+    let rejected = Rejection {
+        subject: subject(&link),
+        ended: false,
+        allowed_once: false,
+    };
+    let (mut history, mut writer) = session(&home, "s1", vec![Record::Rejection(rejected)]);
+    let check = |history: &History| {
+        let active = Rejections::read(history.entries());
+        assert!(active.contains(&subject(&link)));
+        assert!(!active.contains(&subject(&sibling)));
+        active
+            .into_records()
+            .into_iter()
+            .map(Record::Rejection)
+            .collect()
+    };
+    let start = check(&load(&home, "s1").unwrap());
+    writer.append(&mut history, compaction(start)).unwrap();
+    writer.append(&mut history, turn_end("t1")).unwrap();
+    drop(writer);
+    check(&load(&home, "s1").unwrap());
+    fork(
+        &home,
+        "s1",
+        header("fk"),
+        None,
+        ForkCopy::History,
+        interrupted,
+    )
+    .unwrap();
+    check(&load(&home, "fk").unwrap());
+}
+
 #[test]
 fn a_compaction_line_holds_the_whole_new_start() {
     within(LIMIT, || {

@@ -40,6 +40,7 @@ use self::compaction::log_path;
 
 mod background;
 mod compaction;
+mod decisions;
 mod ending;
 mod mcp;
 mod recovery;

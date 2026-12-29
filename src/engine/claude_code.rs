@@ -160,7 +160,8 @@ impl ClaudeCode {
             want,
             logged: Logged::read(&history),
             latest: record::held(&history),
-            rejections: Rejections::read(history.entries()),
+            rejections: Rejections::default(),
+            rejection_generation: 0,
             writes: Writes::default(),
             used: record::used(&history),
             in_step: false,
@@ -187,6 +188,8 @@ impl ClaudeCode {
                 writer: None,
                 order_base: 0,
                 moved: false,
+                generation: 0,
+                answers: Vec::new(),
                 closed: Ok(()),
             })),
             log_order: Arc::default(),
@@ -344,6 +347,7 @@ struct State {
     latest: Latest,
     /// From the `Rejection` records.
     rejections: Rejections,
+    rejection_generation: u64,
     writes: Writes,
     /// The tokens in the context window after the last model request or compaction.
     used: u64,
@@ -397,8 +401,9 @@ impl Inner {
 
     /// Takes the session lock at the thread's first prompt, and reads the log's settings again.
     async fn lock_log(&self) -> Result<(), Failure> {
+        let generation = self.state.borrow().rejection_generation;
         let (logged, latest, offers, rejections, used, moved) = self
-            .with_log(|log| {
+            .with_log(move |log| {
                 log.lock()?;
                 let moved = mem::take(&mut log.moved);
                 let history = &log.history;
@@ -406,7 +411,8 @@ impl Inner {
                     Logged::read(history),
                     record::held(history),
                     record::offers(history),
-                    Rejections::read(history.entries()),
+                    (generation != log.generation)
+                        .then(|| (log.generation, Rejections::read(history.entries()))),
                     record::used(history),
                     moved,
                 ))
@@ -415,7 +421,10 @@ impl Inner {
         self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         (state.logged, state.latest) = (logged, latest);
-        state.rejections = rejections;
+        if let Some((generation, rejections)) = rejections {
+            state.rejection_generation = generation;
+            state.rejections = rejections;
+        }
         if moved {
             (state.used, state.moved) = (used, true);
         }

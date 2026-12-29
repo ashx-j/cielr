@@ -229,7 +229,6 @@ impl<C: Credentials> Native<C> {
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let latest = held_blocks(&history);
-        let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -247,6 +246,8 @@ impl<C: Credentials> Native<C> {
                 writer: None,
                 order_base: 0,
                 moved: false,
+                generation: 0,
+                answers: Vec::new(),
                 closed: Ok(()),
             })),
             log_order: Arc::default(),
@@ -263,7 +264,8 @@ impl<C: Credentials> Native<C> {
                 changes_logged: 0,
                 logged,
                 latest,
-                rejections,
+                rejections: Rejections::default(),
+                rejection_generation: 0,
                 used: last.used,
                 used_seq: last.used_seq,
                 turn: None,
@@ -469,6 +471,7 @@ struct State {
     latest: Latest,
     /// From the `Rejection` records.
     rejections: Rejections,
+    rejection_generation: u64,
     /// The tokens in the context window after the last model request.
     used: u64,
     /// The sequence number of the last record `used` counts. Compaction estimates the records
@@ -839,6 +842,7 @@ impl<C: Credentials> NativeThread<C> {
     /// to set `used`.
     async fn lock_log(&self) -> Result<(bool, bool), Failure> {
         let known = self.state.borrow().logged.prefix.clone();
+        let generation = self.state.borrow().rejection_generation;
         let resumed = self.resumed.take();
         let (logged, latest, rejections, reported, end, replaced) = self
             .with_log(move |log| {
@@ -850,7 +854,8 @@ impl<C: Credentials> NativeThread<C> {
                 Ok::<_, Failure>((
                     Logged::read(history, known).map_err(read_failure)?,
                     held_blocks(history),
-                    Rejections::read(history.entries()),
+                    (generation != log.generation)
+                        .then(|| (log.generation, Rejections::read(history.entries()))),
                     LastUsed::reported(history),
                     LastUsed::end(history),
                     (log.writer.as_ref()).is_some_and(|writer| history.is_replaced(writer)),
@@ -863,7 +868,10 @@ impl<C: Credentials> NativeThread<C> {
         }
         state.logged = logged;
         state.latest = latest;
-        state.rejections = rejections;
+        if let Some((generation, rejections)) = rejections {
+            state.rejection_generation = generation;
+            state.rejections = rejections;
+        }
         let is_estimate = reported.is_none() && end > state.used_seq;
         if let Some(last) = reported.filter(|last| last.at > state.used_seq) {
             (state.used, state.used_seq) = (last.used, last.used_seq);
@@ -1003,6 +1011,8 @@ impl<C: Credentials> NativeThread<C> {
             shown: Cell::new(false),
             ended: Cell::new(None),
             proposed: Cell::new(false),
+            calls: Cell::new(0),
+            failed: RefCell::new(None),
             closed: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
@@ -1088,6 +1098,11 @@ impl<C: Credentials> NativeThread<C> {
     #[cfg(all(test, unix))]
     pub(super) fn read_log_again(&self) {
         lock(&self.log).read_again().expect("the log reads");
+    }
+
+    #[cfg(test)]
+    pub(super) fn tear_next_append(&self) {
+        lock(&self.log).writer().unwrap().tear_next = true;
     }
 
     /// Makes every log write after the next `writes` fail, the way a full disk does.
@@ -1385,6 +1400,10 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// How many calls belong to this turn, even when the previous turn has no end marker.
+    calls: Cell<usize>,
+    /// The first failure to save a tool result or a decision.
+    failed: RefCell<Option<Failure>>,
     /// The turn's last event is out, so an exit that comes now waits for the next turn.
     closed: Cell<bool>,
 }
@@ -1433,6 +1452,7 @@ struct ResultOf {
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
     calls: Vec<ResultOf>,
+    decisions: tokio::sync::Mutex<()>,
     outputs: RefCell<Vec<Option<CallEnd>>>,
     appended: Cell<usize>,
     /// Read right after the last result was appended.
@@ -2441,20 +2461,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             namespace: call.namespace.clone(),
             name: call.name.clone(),
         };
+        self.calls.set(self.calls.get() + calls.len());
         let round = Round {
+            decisions: tokio::sync::Mutex::new(()),
             calls: calls.iter().map(of).collect(),
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
             sign_in: Cell::new(None),
         };
-        let failed = RefCell::new(None);
         let runs = calls
             .into_iter()
             .zip(&callees)
             .enumerate()
             .map(|(index, (call, callee))| {
                 let lane = callee.lane();
-                let (round, failed) = (&round, &failed);
+                let round = &round;
                 let run = async move {
                     let place = Place { round, index };
                     let (end, logged) = self.run_call(call, callee, place).await;
@@ -2471,8 +2492,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     };
                     if let Err(failure) = logged {
                         // The turn fails: the later calls end as "Operation aborted" unrun.
-                        self.thread.interrupt();
-                        failed.borrow_mut().get_or_insert(failure);
+                        self.fail_tools(failure);
                     }
                 };
                 (lane, on_heap(run))
@@ -2480,8 +2500,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         self.thread.shared.scheduler.run_in_order(runs).await;
         let rest = self.append_results(&round).await;
-        failed.into_inner().map_or(rest, Err)?;
+        self.failed.take().map_or(rest, Err)?;
         Ok(round.sign_in.take())
+    }
+
+    fn fail_tools(&self, failure: Failure) {
+        self.thread.interrupt();
+        self.failed.borrow_mut().get_or_insert(failure);
     }
 
     /// Appends the results of the round's ended calls after the last appended one, in the
@@ -2552,7 +2577,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
             Callee::Mcp(found) if !found.connected => toolbox::not_connected(&call.name),
-            _ => match self.permitted(&call, callee).await {
+            _ => match self.permitted(&call, callee, place.round).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
                     if !call.input.is_background() {
@@ -2661,12 +2686,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let mode = self.thread.state.borrow().want.mode;
         let (id, input) = (&call.call_id, &call.input);
-        let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
+        let (output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
-            && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
+            && let Err(message) = self.save_answer(Record::Asked(asked)).await
         {
-            output = error_output(failure.message);
+            return (error_output(message), None);
         }
         if tool.id == ToolId::ProposePlan && !output.is_error {
             self.proposed.set(true);
@@ -2687,6 +2712,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
+    async fn save_answer(&self, answer: Record) -> Result<(), String> {
+        let saved = self.thread.with_log(move |log| log.answer(answer)).await;
+        saved.map_err(|error| {
+            let failure = log_failure(error);
+            let message = failure.message.clone();
+            self.fail_tools(failure);
+            message
+        })
+    }
+
     /// Acts on what the user answered about a call. An answer that rejects it, or allows one they
     /// rejected before (`rejected`), is remembered, in the log too. `cited` are the files the request
     /// named, which the user accepts with the call.
@@ -2695,12 +2730,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         answer: Rejection,
         rejected: bool,
         cited: Vec<approvals::files::Content>,
-    ) {
+    ) -> Result<(), String> {
         let allowed = answer.ended || answer.allowed_once;
         if rejected || !allowed {
             self.thread.state.borrow_mut().rejections.apply(&answer);
-            // A log that takes no more lines fails the turn at the call's result.
-            let _ = self.append(vec![Record::Rejection(answer)], false).await;
+            self.save_answer(Record::Rejection(answer)).await?;
         }
         if allowed {
             self.accept(cited).await;
@@ -2708,11 +2742,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // would wait for a prompt that waits for this turn's end.
             self.uninterrupted(self.sink.delivered()).await;
         }
+        Ok(())
     }
 
     /// Asks about the project's server a call needs, and then whether the call may run
     /// (`granted`), so the mode that holds after the form decides.
-    async fn permitted(&self, call: &Call, callee: &Callee) -> Result<Granted, String> {
+    async fn permitted(
+        &self,
+        call: &Call,
+        callee: &Callee,
+        round: &Round,
+    ) -> Result<Granted, String> {
+        // Remote calls first poll in model order. Release the FIFO lock before the reads run.
+        let _decision;
+        if let Callee::Mcp(found) = callee
+            && matches!(found.owner, Owner::UserMcp | Owner::ProjectMcp)
+        {
+            _decision = round.decisions.lock().await;
+            if self.cancel.is_cancelled() {
+                return Err(CANCELLED.to_owned());
+            }
+        }
         if matches!(callee, Callee::Mcp(_)) && self.thread.state.borrow().want.mode != Mode::Plan {
             let namespace = call.namespace.as_deref().unwrap_or_default();
             let ask = async |question: &user::Question| {
@@ -2801,7 +2851,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 ended,
                 allowed_once,
             };
-            on_heap(self.answered(answer, asked.rejected, cited.take())).await;
+            on_heap(self.answered(answer, asked.rejected, cited.take())).await?;
         }
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
@@ -2829,8 +2879,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(Box::new(review::acted(call, true)));
-                // A log that takes no more lines fails the turn at the call's result.
-                let _ = self.append(vec![refused], false).await;
+                if let Err(failure) = self.append(vec![refused], false).await {
+                    self.fail_tools(failure);
+                }
                 Err(reason)
             }
             Permission::Cancel => {

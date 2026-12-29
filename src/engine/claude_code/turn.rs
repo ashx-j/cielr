@@ -634,6 +634,16 @@ impl<S: Sink> Turn<'_, S> {
         self.thread.with_log(write).await.map_err(log_failure)
     }
 
+    async fn save_answer(&self, answer: Record) -> Result<(), String> {
+        let saved = self.thread.with_log(move |log| log.answer(answer)).await;
+        saved.map_err(|error| {
+            let broken = log_failure(error);
+            let message = broken.message.clone();
+            *self.broken.borrow_mut() = Some(broken);
+            message
+        })
+    }
+
     /// Logs text of the model's.
     async fn log_text(&self, text: String) -> Result<(), Failure> {
         match text.is_empty() {
@@ -1547,11 +1557,12 @@ impl<S: Sink> Turn<'_, S> {
                 if tool.id == ToolId::ProposePlan && !output.is_error {
                     self.proposed.set(true);
                 }
-                let asked = asked.map(Record::Asked).into_iter().collect();
-                match self.append(asked, false).await {
-                    Ok(()) => output,
-                    Err(broken) => failure(broken.message),
+                if let Some(asked) = asked
+                    && let Err(message) = self.save_answer(Record::Asked(asked)).await
+                {
+                    return failure(message);
                 }
+                output
             } else {
                 let context = &self.thread.context;
                 let call_id = call.call_id;
@@ -1766,8 +1777,7 @@ impl<S: Sink> Turn<'_, S> {
                 allowed_once,
             };
             self.thread.state.borrow_mut().rejections.apply(&rejection);
-            // A log that takes no more lines fails the turn at the call's result.
-            let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+            self.save_answer(Record::Rejection(rejection)).await?;
         }
         if by_user {
             self.accept(cited.take()).await;

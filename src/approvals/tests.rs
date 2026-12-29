@@ -13,6 +13,35 @@ use crate::tools::find;
 use crate::tools::test_support::link_folder;
 use crate::tools::user::{self, Given};
 
+#[test]
+fn replay_keeps_latest_active_rejections_in_order() {
+    let entry = |name: &str, ended, allowed_once| Entry::<()> {
+        seq: 1,
+        record: Record::Rejection(Rejection {
+            subject: Subject::Command(name.to_owned()),
+            ended,
+            allowed_once,
+        }),
+    };
+    let active = Rejections::read(&[
+        entry("a", false, false),
+        entry("b", false, false),
+        entry("c", false, false),
+        entry("d", false, false),
+        entry("a", false, false),
+        entry("b", true, false),
+        entry("c", false, true),
+    ]);
+    let command = |name: &str| Subject::Command(name.to_owned());
+    assert_eq!(active.latest(10), [command("d"), command("a")]);
+    let all: Vec<_> = active
+        .into_records()
+        .into_iter()
+        .map(|r| r.subject)
+        .collect();
+    assert_eq!(all, [command("d"), command("a"), command("c")]);
+}
+
 /// A workspace folder inside a scratch folder of its own, removed when dropped.
 struct Scratch(PathBuf);
 

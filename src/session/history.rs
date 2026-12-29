@@ -692,6 +692,8 @@ impl<B: Body> History<B> {
             synced: 0,
             #[cfg(test)]
             appends_left: usize::MAX,
+            #[cfg(test)]
+            tear_next: false,
             lock,
         })
     }
@@ -881,6 +883,8 @@ pub struct LogWriter {
     /// How many more times `append` works.
     #[cfg(test)]
     appends_left: usize,
+    #[cfg(test)]
+    pub(crate) tear_next: bool,
     lock: SessionLock,
 }
 
@@ -905,6 +909,10 @@ impl LogWriter {
         history: &mut History<B>,
         records: Vec<Record>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        if mem::take(&mut self.tear_next) {
+            return self.append_torn(history, records, 8);
+        }
         self.append_with(history, records, LogFile::write_all_at)
     }
 
