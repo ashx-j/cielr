@@ -7,7 +7,8 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, count, resolve, text_output, with_notices,
+    CancelSignal, Private, ToolContext, ToolOutput, count, resolve, search_path, text_output,
+    with_notices,
 };
 use crate::limits::{LS_DEFAULT_ENTRIES, TOOL_RESULT_MAX_BYTES};
 
@@ -36,7 +37,7 @@ pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<Tool
 
     let mut entries: Vec<_> = walk
         .map(|entry| {
-            let name = entry.name.to_string_lossy().into_owned();
+            let name = search_path(&entry.name);
             (name, entry.path)
         })
         .collect();

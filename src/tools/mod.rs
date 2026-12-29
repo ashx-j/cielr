@@ -274,19 +274,8 @@ pub fn text_output(text: String) -> ToolOutput {
     }
 }
 
-/// Resolves a path from the model against `cwd`, as lunR does: a leading `@` is dropped, `~`
-/// is the home folder, and Unicode spaces become plain spaces. On Windows it takes a path as Git
-/// Bash prints it too.
+/// Resolves a literal path against `cwd`, with `~` for home and Git Bash paths on Windows.
 fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let path: String = path
-        .strip_prefix('@')
-        .unwrap_or(path)
-        .chars()
-        .map(|c| match c {
-            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            c => c,
-        })
-        .collect();
     let home = || std::env::home_dir().unwrap_or_default();
     if path == "~" {
         return home();
@@ -296,14 +285,33 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
         rest.filter(|_| cfg!(windows))
     });
     if let Some(rest) = in_home {
-        return home().join(rest);
+        return join(&home(), Path::new(rest));
     }
-    let path = match from_git_bash(&path) {
+    let path = match from_git_bash(path) {
         Some(path) if cfg!(windows) => path,
-        _ => path.into(),
+        _ => join(cwd, Path::new(path)),
     };
+    // Keep an overlong spelling intact for the check in `private::absolute`.
+    if private::too_long(&path) {
+        return path;
+    }
     // `components` drops `.` parts, so "." resolves to the cwd itself.
-    cwd.join(path).components().collect()
+    path.components().collect()
+}
+
+fn join(base: &Path, path: &Path) -> PathBuf {
+    // Joining onto a verbatim Windows base can drop parts before the length check.
+    if cfg!(windows)
+        && !path.has_root()
+        && base.as_os_str().len() + path.as_os_str().len() >= crate::limits::PATH_MAX_BYTES
+    {
+        let mut joined = base.join("");
+        joined.as_mut_os_string().push(path);
+        if private::too_long(&joined) {
+            return joined;
+        }
+    }
+    base.join(path)
 }
 
 /// `C:\x` for Git Bash's `/c/x`, and the temp folder for its `/tmp`. Windows would read `/c/x` as
@@ -318,18 +326,29 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
             let drive = drive.to_ascii_uppercase() as char;
             Some(format!("{drive}:\\{rest}").into())
         }
-        b"tmp" => Some(std::env::temp_dir().join(rest)),
+        b"tmp" => Some(join(&std::env::temp_dir(), Path::new(rest))),
         _ => None,
     }
 }
 
 /// A path under `root` as the search tools print it: relative, with `/` between parts.
 fn relative(root: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    // First, because it checks 16 bytes at a time and `to_string_lossy` 1.
-    match relative.to_str() {
-        Some(text) => text.replace('\\', "/"),
-        None => relative.to_string_lossy().replace('\\', "/"),
+    search_path(path.strip_prefix(root).unwrap_or(path).as_os_str())
+}
+
+fn search_path(path: &std::ffi::OsStr) -> String {
+    let Some(text) = path.to_str() else {
+        return format!("[non-Unicode path: {path:?}]");
+    };
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.to_owned()
+    };
+    if text == "~" || text.starts_with("~/") {
+        format!("./{text}")
+    } else {
+        text
     }
 }
 
@@ -390,7 +409,89 @@ fn count(value: Option<&Number>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{Scratch, call, run_test, text, write_file};
     use super::{from_git_bash, windows_glob_with_slashes};
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn listed_paths_read_the_entry_with_that_name() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let names = [
+                "a b",
+                "a\u{a0}b",
+                "notes",
+                "@notes",
+                #[cfg(unix)]
+                r"trailing\",
+            ];
+            for name in names {
+                write_file(&scratch.path(name), name);
+            }
+            let listed = call("ls", json!({}), &ctx).await;
+            for name in names {
+                assert!(text(&listed).lines().any(|entry| entry == name));
+                let read = call("read", json!({"path": name}), &ctx).await;
+                assert_eq!(text(&read), name);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_keeps_a_literal_backslash_in_a_unix_path() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            std::fs::create_dir(scratch.path("a")).unwrap();
+            write_file(&scratch.path("a/b.txt"), "nested");
+            write_file(&scratch.path(r"a\b.txt"), "needle");
+            let found = call("find", json!({"pattern": "*.txt"}), &ctx).await;
+            let mut paths: Vec<_> = text(&found).lines().collect();
+            paths.sort();
+            assert_eq!(paths, ["a/b.txt", r"a\b.txt"]);
+            let hit = call("grep", json!({"pattern": "needle"}), &ctx).await;
+            let path = text(&hit).split_once(':').unwrap().0;
+            assert_eq!(path, r"a\b.txt");
+            let read = call("read", json!({"path": path}), &ctx).await;
+            assert_eq!(text(&read), "needle");
+        });
+    }
+
+    #[test]
+    fn search_marks_a_path_that_is_not_unicode() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt;
+
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            #[cfg(unix)]
+            let name = OsString::from_vec(vec![0xff]);
+            #[cfg(windows)]
+            let name = OsString::from_wide(&[0xd800]);
+            write_file(&scratch.0.join(name), "needle");
+            write_file(&scratch.path("\u{fffd}"), "sibling");
+            for (tool, args) in [
+                ("ls", json!({})),
+                ("find", json!({"pattern": "*"})),
+                ("grep", json!({"pattern": "needle"})),
+            ] {
+                let out = call(tool, args, &ctx).await;
+                let result = text(&out);
+                assert!(result.contains("non-Unicode path"), "{tool}: {result}");
+                assert_eq!(
+                    result.matches('\u{fffd}').count(),
+                    usize::from(tool != "grep")
+                );
+            }
+        });
+    }
 
     #[test]
     fn a_backslash_in_a_windows_glob_is_a_slash_unless_it_escapes_a_bracket() {
@@ -442,6 +543,13 @@ mod tests {
         }
         let home = std::env::home_dir().unwrap();
         assert_eq!(resolve(cwd, r"~\a"), home.join("a"));
+
+        let verbatim = Path::new(r"\\?\C:\work");
+        let room = crate::limits::PATH_MAX_BYTES - verbatim.as_os_str().len() - 1;
+        let name = "./".repeat((room - 1) / 2) + &"x".repeat(1 + (room - 1) % 2);
+        assert_eq!(name.len(), room);
+        assert!(!super::private::too_long(&resolve(verbatim, &name)));
+        assert!(super::private::too_long(&resolve(verbatim, &(name + "x"))));
     }
 }
 
