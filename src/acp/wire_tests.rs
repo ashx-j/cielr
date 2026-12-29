@@ -10,11 +10,12 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
+use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use super::agent::{
     AgentNotification, AgentRequest, ConfigOptionsResponse, InitializeResponse,
@@ -28,6 +29,7 @@ use super::json;
 use super::jsonrpc::{
     Envelope, ErrorResponse, Notification, Request, RequestId, Response, Version,
 };
+use super::tests::Sidecar;
 use super::wire_match::{self, Bindings};
 
 type Check<T = ()> = Result<T, Box<dyn Error>>;
@@ -72,6 +74,22 @@ enum Side {
     Agent,
 }
 
+// A client's error codes and data are its own, unlike cielR's RpcError.
+#[derive(Deserialize, Serialize)]
+struct ClientErrorResponse {
+    jsonrpc: Version,
+    id: RequestId,
+    error: ClientError,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ClientError {
+    code: i64,
+    message: String,
+    #[serde(default)]
+    data: Value,
+}
+
 #[test]
 fn wire_fixtures_replay() {
     let fixtures = |dir, first_id| {
@@ -91,18 +109,153 @@ fn wire_fixtures_replay() {
     let mut failures = Vec::new();
     for (path, first_id) in &paths {
         let name = path.file_name().unwrap().to_string_lossy();
-        let mut bindings = Bindings::default();
-        let mut exchange = Exchange {
-            first_id: *first_id,
-            ..Exchange::default()
-        };
-        for (index, line) in fs::read_to_string(path).unwrap().lines().enumerate() {
-            let errors = replay(line, &mut exchange, &mut bindings);
-            failures.extend(errors.map(|error| format!("{name}:{}: {error}", index + 1)));
-        }
-        failures.extend(exchange.finish().map(|error| format!("{name}: {error}")));
+        let lines = fs::read_to_string(path).unwrap();
+        let errors = validate(path, &lines, *first_id);
+        failures.extend(errors.into_iter().map(|error| format!("{name}:{error}")));
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+fn validate(path: &Path, lines: &str, first_id: Option<i64>) -> Vec<String> {
+    let sidecar = match fs::read_to_string(path.with_extension("model.json")) {
+        Ok(json) => serde_json::from_str::<Sidecar>(&json).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Sidecar::default(),
+        Err(error) => panic!("{}: {error}", path.display()),
+    };
+    let mut bindings = Bindings::default();
+    let mut exchange = Exchange {
+        first_id,
+        ..Exchange::default()
+    };
+    let mut failures = Vec::new();
+    for (index, line) in lines.lines().enumerate() {
+        let number = index + 1;
+        let errors = replay(
+            line,
+            &mut exchange,
+            &mut bindings,
+            sidecar.estimates.contains(&number),
+        );
+        failures.extend(errors.map(|error| format!("{number}: {error}")));
+    }
+    failures.extend(exchange.finish());
+    failures
+}
+
+fn modified(case: &str, edit: impl FnOnce(&mut Vec<Value>)) -> Vec<String> {
+    let path = Path::new(WIRE_DIR).join(format!("{case}.ndjson"));
+    let mut lines: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    edit(&mut lines);
+    let lines = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    validate(&path, &lines, Some(CIEL_FIRST_ID))
+}
+
+#[test]
+fn reviewer_text_and_request_can_be_omitted() {
+    let check = |meta: Value| {
+        modified("set-config-option", |lines| {
+            lines[11]["message"]["params"]["_meta"]["cielr"] = meta;
+        })
+    };
+    for meta in [
+        json!({}),
+        json!({"request": null}),
+        json!({"request":{"from":"other"}}),
+        json!({"request":{"from":"other","text":""}}),
+        json!({"request":{"from":"user","text":"Hi"}}),
+    ] {
+        let errors = check(meta);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert!(!check(json!({"request":{"from":"other","text":42}})).is_empty());
+    assert!(!check(json!({"request":{"from":"other","typo":true}})).is_empty());
+}
+
+#[test]
+fn the_first_thought_and_wake_exit_need_turn_ids() {
+    for (case, line) in [("new-and-prompt", 7), ("background-wake", 15)] {
+        let errors = modified(case, |lines| {
+            lines[line - 1]["message"]["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("_meta");
+        });
+        assert!(
+            errors.iter().any(|e| e.contains("without a turn id")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn each_background_task_exits_once_on_its_own_tool_before_close() {
+    let wrong_tool = modified("background", |lines| {
+        lines[37]["message"]["params"]["update"]["toolCallId"] = json!("<tool:watch>");
+    });
+    let wrong_task = modified("background-wake", |lines| {
+        lines[14]["message"]["params"]["update"]["rawOutput"]["taskId"] = json!("<task:unknown>");
+    });
+    let duplicate = modified("background", |lines| lines.insert(38, lines[37].clone()));
+    for errors in [wrong_tool, wrong_task, duplicate] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("no matching background start")),
+            "{errors:?}"
+        );
+    }
+    let errors = modified("background", |lines| {
+        lines.remove(43);
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("closed with running tasks")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_estimated_turn_marker_repeats_the_summary_usage() {
+    for (case, line) in [("compaction", 29), ("repeated-instructions", 48)] {
+        for field in ["used", "size"] {
+            let errors = modified(case, |lines| {
+                lines[line - 1]["message"]["params"]["update"][field] = json!(0);
+            });
+            assert!(
+                errors.iter().any(|e| e.contains("ended with")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_client_error_answers_only_an_open_request_and_has_no_result() {
+    let check = |answer: Value| {
+        modified("permission-rejected", |lines| {
+            lines[9]["message"] = answer;
+            lines[10]["message"]["params"]["update"]["content"][0]["content"]["text"] =
+                json!("The permission request failed, so the call did not run.");
+        })
+    };
+    let mut answer =
+        json!({"jsonrpc":"2.0", "id":0, "error":{"code":-32603, "message":"The window closed."}});
+    let errors = check(answer.clone());
+    assert!(errors.is_empty(), "{errors:?}");
+    answer["id"] = json!(1);
+    assert!(!check(answer.clone()).is_empty());
+    answer["id"] = json!(0);
+    answer["result"] = json!({});
+    assert!(!check(answer).is_empty());
 }
 
 /// Checks one fixture line: its types and placeholders, then its place in the exchange. The
@@ -112,11 +265,17 @@ fn replay(
     line: &str,
     exchange: &mut Exchange,
     bindings: &mut Bindings,
+    estimate: bool,
 ) -> impl Iterator<Item = String> {
     let checks = match serde_json::from_str::<Line>(line) {
         Ok(line) => {
             let message: Value = serde_json::from_str(line.message.get()).unwrap_or_default();
-            let typed = check_types(&line, &message, exchange, bindings);
+            let typed = check_types(&line, &message, exchange, bindings).and_then(|()| {
+                if estimate {
+                    bindings.estimate(&message)?;
+                }
+                Ok(())
+            });
             [typed, exchange.track(line.from, &message)]
         }
         Err(error) => [Err(error.into()), Ok(())],
@@ -149,6 +308,12 @@ fn check_types(
                     }
                 }
             }
+            if method == "session/prompt"
+                && let Some(Value::Object(meta)) = pattern.pointer_mut("/params/_meta/cielr")
+                && let Value::Object(request) = meta.entry("request").or_insert(Value::Null)
+            {
+                request.entry("text").or_insert_with(|| Value::from(""));
+            }
             let call = ClientRequest::parse(method, params(&envelope, method)?)?
                 .ok_or(format!("cielR implements no method {method}"))?;
             written(&Request {
@@ -168,7 +333,12 @@ fn check_types(
         (Side::Client, None, Some(id)) => match exchange.open_method(Side::Agent, &id) {
             // `Exchange::track` reports an answer to a request that is not open.
             None => return Ok(()),
-            _ if envelope.error.is_some() => return Err("the client answered with an error".into()),
+            _ if envelope.error.is_some() => {
+                if let Value::Object(error) = &mut pattern["error"] {
+                    error.entry("data").or_insert(Value::Null);
+                }
+                rewrite::<ClientErrorResponse>(raw)?
+            }
             Some("session/request_permission") => {
                 rewrite::<Response<RequestPermissionResponse>>(raw)?
             }
@@ -243,6 +413,64 @@ struct Process {
     sessions: HashSet<String>,
     /// Each open prompt's turn, as known when it arrived.
     prompts: HashMap<RequestId, PromptTurn>,
+    tasks: HashMap<String, HashMap<String, String>>,
+    stops: HashMap<RequestId, String>,
+    opening_usage: HashSet<String>,
+}
+
+impl Process {
+    // History replay describes old calls and must not register them as running again.
+    fn track_update(
+        &mut self,
+        session: &str,
+        update: &Value,
+        kind: &str,
+        plain: bool,
+    ) -> Check<bool> {
+        let pending = |method: &str, task: Option<&str>| {
+            self.client.open.iter().any(|(id, (name, target))| {
+                name == method
+                    && target.as_deref() == Some(session)
+                    && task.is_none_or(|task| self.stops.get(id).is_some_and(|stop| stop == task))
+            })
+        };
+        if pending("session/load", None) {
+            return Ok(true);
+        }
+        let raw = &update["rawOutput"];
+        match raw["type"].as_str() {
+            Some(action @ ("background_started" | "background_exited")) => {
+                let task = raw["taskId"].as_str().ok_or("missing background task id")?;
+                let tool = update["toolCallId"]
+                    .as_str()
+                    .ok_or("missing background tool id")?;
+                if task == "<any>" || tool == "<any>" {
+                    return Err("background updates need named task and tool ids".into());
+                }
+                let tasks = self.tasks.entry(session.to_owned()).or_default();
+                if action == "background_started" {
+                    if tasks.contains_key(task) || tasks.values().any(|id| id == tool) {
+                        return Err(
+                            format!("duplicate background start for {task} or {tool}").into()
+                        );
+                    }
+                    tasks.insert(task.to_owned(), tool.to_owned());
+                    return Ok(false);
+                }
+                if tasks.get(task).is_none_or(|id| id != tool) {
+                    return Err(format!("no matching background start for {task} on {tool}").into());
+                }
+                tasks.remove(task);
+                Ok(pending("session/close", None) || pending("_cielr/background_stop", Some(task)))
+            }
+            _ => Ok(match kind {
+                "available_commands_update" => true,
+                "config_option_update" | "current_mode_update" => plain,
+                "usage_update" => self.opening_usage.remove(session),
+                _ => false,
+            }),
+        }
+    }
 }
 
 /// Where an open prompt meets its turn.
@@ -335,6 +563,9 @@ impl Exchange {
         match (from, method, id) {
             (Side::Client, Some(method), Some(id)) => {
                 if method == "session/prompt" {
+                    if let Some(session) = &session {
+                        process.opening_usage.remove(session);
+                    }
                     let turn = match session.as_ref().and_then(|s| self.open_turns.get(s)) {
                         Some(open) => PromptTurn::Joined(open.clone()),
                         None => PromptTurn::After(self.turns.len()),
@@ -344,6 +575,10 @@ impl Exchange {
                 // The thread's history comes before the answer.
                 if method == "session/load" {
                     process.sessions.extend(session.clone());
+                }
+                if method == "_cielr/background_stop" {
+                    let task = text("/params/taskId").ok_or("a stop without a task")?;
+                    process.stops.insert(id.clone(), task.to_owned());
                 }
                 process.client.open(self.first_id, id, method, session)?;
             }
@@ -362,14 +597,42 @@ impl Exchange {
             (Side::Agent, None, Some(id)) => {
                 let (method, session) = process.client.answer(&id)?;
                 let failed = message.get("error").is_some();
+                if let Some(task) = process.stops.remove(&id)
+                    && !failed
+                    && session
+                        .as_ref()
+                        .and_then(|s| process.tasks.get(s))
+                        .is_some_and(|tasks| tasks.contains_key(&task))
+                {
+                    return Err(format!("stop answered before {task} exited").into());
+                }
                 match method.as_str() {
                     _ if failed => {}
                     "session/new" | "session/fork" => {
                         let new = text("/result/sessionId").ok_or("an answer without sessionId")?;
                         process.sessions.insert(new.to_owned());
+                        if self.first_id.is_none() && method == "session/fork" {
+                            process.opening_usage.insert(new.to_owned());
+                        }
                     }
-                    "session/resume" => process.sessions.extend(session.clone()),
-                    "session/close" => process.sessions.retain(|s| Some(s) != session.as_ref()),
+                    "session/resume" | "session/load" => {
+                        process.sessions.extend(session.clone());
+                        if self.first_id.is_none() {
+                            process.opening_usage.extend(session.clone());
+                        }
+                    }
+                    "session/close" => {
+                        let session = session.as_ref().ok_or("close without a session")?;
+                        process.sessions.remove(session);
+                        process.opening_usage.remove(session);
+                        if let Some(tasks) = process.tasks.remove(session)
+                            && !tasks.is_empty()
+                        {
+                            return Err(
+                                format!("{session} closed with running tasks {tasks:?}").into()
+                            );
+                        }
+                    }
                     _ => {}
                 }
                 let kept = message.pointer("/error/data/kept");
@@ -460,11 +723,20 @@ impl Exchange {
         if !end && meta.is_some_and(|meta| meta.get("error").is_some()) {
             return Err("an error on an update that does not end its turn".into());
         }
-        let kind = message.pointer("/params/update/sessionUpdate");
+        let update = &message["params"]["update"];
+        let kind = update["sessionUpdate"]
+            .as_str()
+            .ok_or("missing sessionUpdate")?;
+        let process = self
+            .processes
+            .last_mut()
+            .ok_or("update before initialize")?;
+        let outside = process.track_update(&session, update, kind, self.first_id.is_none())?;
         let Some(turn) = turn else {
             return match self.open_turns.get(&session) {
                 Some(open) => Err(format!("an update without a turn id inside turn {open}").into()),
-                None => Ok(()),
+                None if outside => Ok(()),
+                None => Err(format!("{kind} without a turn id").into()),
             };
         };
         match self.open_turns.get(&session) {
@@ -486,8 +758,8 @@ impl Exchange {
             }
         }
         if end {
-            if kind != Some(&Value::from("usage_update")) {
-                return Err(format!("turnEnd on {}", kind.unwrap_or(&Value::Null)).into());
+            if kind != "usage_update" {
+                return Err(format!("turnEnd on {kind}").into());
             }
             self.open_turns.remove(&session);
         }

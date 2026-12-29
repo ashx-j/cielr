@@ -22,9 +22,31 @@ pub struct Bindings {
     values: HashMap<String, Value>,
     /// `kind` and a value's JSON text to the label bound to it, so 2 labels of a kind differ.
     labels: HashMap<(String, String), String>,
+    estimates: HashMap<String, (u64, u64)>,
 }
 
 impl Bindings {
+    // The summary's estimate varies per run, but its turn marker must repeat both counts.
+    pub(super) fn estimate(&mut self, message: &Value) -> Result<u64, String> {
+        let params = &message["params"];
+        let meta = &params["_meta"]["cielr"];
+        let update = &params["update"];
+        let turn = meta["turnId"].as_str().ok_or("estimate without a turn")?;
+        let used = update["used"].as_u64().ok_or("estimate without used")?;
+        let size = update["size"].as_u64().ok_or("estimate without size")?;
+        if meta["turnEnd"] == true {
+            let previous = self.estimates.remove(turn);
+            if previous != Some((used, size)) {
+                return Err(format!(
+                    "{turn} ended with ({used}, {size}), expected {previous:?}"
+                ));
+            }
+        } else {
+            self.estimates.insert(turn.to_owned(), (used, size));
+        }
+        Ok(used)
+    }
+
     /// The value `<kind:label>` is bound to, by its `kind:label`.
     pub fn value(&self, name: &str) -> Option<&Value> {
         self.values.get(name)
@@ -132,7 +154,16 @@ impl Bindings {
         let splits = text.char_indices().map(|(i, _)| i).chain([text.len()]);
         for split in splits {
             if let Some(label) = label {
-                captured.push((label, &text[..split]));
+                let candidate = &text[..split];
+                if captured.iter().any(|(_, value)| *value == candidate)
+                    || self
+                        .values
+                        .iter()
+                        .any(|(name, value)| name.starts_with("text:") && value == candidate)
+                {
+                    continue;
+                }
+                captured.push((label, candidate));
             }
             if self.match_text(rest, &text[split..], captured) {
                 return true;
@@ -222,6 +253,29 @@ mod tests {
         let notes = json!("<a>\n<text:notes>\n</a>");
         assert!(bindings.check(&notes, &json!("<a>\nx y\n</a>")).is_ok());
         assert!(bindings.check(&notes, &json!("<a>\nx z\n</a>")).is_err());
+    }
+
+    #[test]
+    fn text_splits_skip_values_of_earlier_and_pending_labels() {
+        let mut bindings = Bindings::default();
+        bindings
+            .check(&json!("<text:first>"), &json!("one"))
+            .unwrap();
+        let pattern = json!("file <text:second> / <any>");
+        assert!(bindings.check(&pattern, &json!("file one / tail")).is_err());
+        bindings
+            .check(&pattern, &json!("file one / two / tail"))
+            .unwrap();
+        assert_eq!(bindings.value("text:second"), Some(&json!("one / two")));
+
+        let mut bindings = Bindings::default();
+        bindings
+            .check(
+                &json!("<text:a> | <text:b> / <any>"),
+                &json!("x | x / y / z"),
+            )
+            .unwrap();
+        assert_eq!(bindings.value("text:b"), Some(&json!("x / y")));
     }
 
     #[test]

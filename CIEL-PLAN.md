@@ -118,7 +118,7 @@ And:
 ## Phase C: replay fixtures
 
 1. Copy Ciel's Grok recorder for cielR, per "Replay fixtures" in `reference/ciel-adapter.md`.
-2. Against the stub agent, record a fixture for each remaining case in `reference/wire/`: `permission-rejected`, `cancel`, `set-config-option`, `close-and-resume`, `fork`, `compaction`, `repeated-instructions`, `background` and `background-wake`. Start as soon as the wire files exist. The 2 background cases show whether Ciel's hooks can follow cielR's updates long before cielR's phase 6 exists. Put what does not fit in `reference/ciel-requests.md`.
+2. Against the stub agent, record every top-level `.ndjson` exchange in `reference/wire/` that phase A did not cover. These are `permission-rejected`, `cancel`, `set-config-option`, `close-and-resume`, `fork`, `fork-failed`, `question-stop`, `compaction`, `repeated-instructions`, `background`, `background-wake`, `background-stop` and `background-wake-error`. The 4 background cases show whether Ciel's hooks can follow cielR's updates. Put what does not fit in `reference/ciel-requests.md`.
 3. When harness phase 2 is done, record a turn with a tool call and an approval, and a turn with a steering prompt, from the real binary. Use Antigravity's `message_steering` scenario as the template for the second. Remove tokens, the MCP authorization header and home paths.
 
 Done when:
