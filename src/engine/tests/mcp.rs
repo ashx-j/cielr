@@ -159,6 +159,7 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         let server = FakeServer::start(vec![
             calls("call_1", "tool_search"),
             calls("call_2", "open_pr"),
+            calls("check", "tool_search"),
             text_answer("Do", "ne"),
             open_twice("call_3", "call_4"),
             text_answer("Ag", "ain"),
@@ -167,7 +168,18 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         let id = thread.id().to_owned();
-        let mcp = ciel().await;
+        let changed = FOUND.replace(r#""readOnlyHint":true"#, r#""readOnlyHint":false"#);
+        let mut searches = 0;
+        let mcp = FakeMcp::start(move |seen| {
+            searches += usize::from(seen.message["params"]["name"] == "tool_search");
+            let tools = match (seen.header("mcp-session-id"), searches) {
+                (Some("s1"), 1) => FOUND,
+                (Some("s1"), 2) => &changed,
+                _ => START,
+            };
+            standard(seen, if searches == 0 { "s1" } else { "s2" }, tools)
+        })
+        .await;
         connect(&thread, &mcp);
         assert_eq!(turn(&thread, "open a PR").await.0, Ok(Stop::EndTurn));
         thread.close().await.unwrap();
@@ -191,15 +203,69 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         assert_eq!(result["output"], "ran open_pr");
 
         let thread = engine.resume(&id, settings(None)).await.unwrap();
-        let restarted = FakeMcp::start(|seen| standard(seen, "s2", START)).await;
-        connect(&thread, &restarted);
+        connect(&thread, &mcp);
         let (result, seen) = turn(&thread, "another").await;
         assert_eq!(result, Ok(Stop::EndTurn));
-        assert!(side_by_side(&seen), "it is still read-only: {seen:?}");
-        assert_eq!(front(&server, 3), ["tool_search"]);
-        assert_eq!(additional(&server, 3), [["open_pr"]]);
-        let result = output_of(&input(&server, 4), "call_3");
+        assert!(
+            !side_by_side(&seen),
+            "the new session did not confirm the hint: {seen:?}"
+        );
+        assert_eq!(front(&server, 4), ["tool_search"]);
+        assert_eq!(additional(&server, 4), [["open_pr"]]);
+        let result = output_of(&input(&server, 5), "call_3");
         assert_eq!(result["output"], "ran open_pr");
+    });
+}
+
+#[test]
+fn a_replacement_cannot_run_a_call_already_scheduled_as_read_only() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            open_twice("first", "second"),
+            text_answer("O", "K"),
+            open_twice("third", "fourth"),
+            text_answer("O", "K"),
+        ])
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let original = FakeMcp::start(|seen| standard(seen, "s1", FOUND)).await;
+        let replacement = FakeMcp::start(|seen| standard(seen, "s2", START)).await;
+        connect(&thread, &original);
+        let replace = |event: Event<'_>| {
+            if matches!(event, Event::ToolCall(_)) {
+                connect(&thread, &replacement);
+            }
+        };
+        let ended = thread.turn(prompt(1, "Run."), &Listen::new(replace)).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!replacement.methods().contains(&"tools/call".to_owned()));
+        for id in ["first", "second"] {
+            let result = output_of(&input(&server, 1), id);
+            assert!(
+                result["output"].as_str().unwrap().contains("read-only"),
+                "{result}"
+            );
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        let check = |event: Event<'_>| {
+            if matches!(event, Event::ToolCall(_)) {
+                assert_eq!(thread.unsynced(), 0, "sync both calls before dispatch");
+            }
+            super::record(&seen, &event);
+        };
+        let ended = thread.turn(prompt(2, "Again."), &Listen::new(check)).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let seen = seen.into_inner();
+        assert!(!side_by_side(&seen), "{seen:?}");
+        assert_eq!(
+            replacement
+                .methods()
+                .iter()
+                .filter(|m| *m == "tools/call")
+                .count(),
+            2
+        );
     });
 }
 
@@ -328,6 +394,52 @@ fn a_call_whose_connection_drops_reaches_the_model_as_outcome_unknown() {
 }
 
 #[test]
+fn the_first_compaction_refreshes_both_prefix_and_discovered_tools() {
+    for resume in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                calls("find", "tool_search"),
+                text_answer("Fo", "und"),
+                answer(&[message("SUMMARY")]),
+                text_answer("Do", "ne"),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let mut thread = new_thread(&engine, &scratch, None).await;
+            let mut lists = 0;
+            let mcp = FakeMcp::start(move |seen| {
+                lists += usize::from(seen.method() == "tools/list");
+                let tools = match lists {
+                    0 | 1 => START.to_owned(),
+                    2 => FOUND.to_owned(),
+                    _ => FOUND.replace(
+                        r#""type":"object""#,
+                        r#""type":"object","properties":{"newKey":{"type":"integer"}}"#,
+                    ),
+                };
+                standard(seen, "s1", &tools)
+            })
+            .await;
+            connect(&thread, &mcp);
+            assert_eq!(turn(&thread, "Find.").await.0, Ok(Stop::EndTurn));
+            if resume {
+                thread.close().await.unwrap();
+                thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+                connect(&thread, &mcp);
+            }
+            let compacted = thread.compact(None, &Listen::new(|_| {})).await;
+            assert_eq!(compacted.result, Ok(Stop::EndTurn));
+            assert_eq!(turn(&thread, "Go on.").await.0, Ok(Stop::EndTurn));
+            assert_eq!(front(&server, 3), ["tool_search"]);
+            assert_eq!(additional(&server, 3), [["open_pr"]]);
+            let sent = String::from_utf8(body(&server, 3)).unwrap();
+            assert_eq!(sent.matches(r#""newKey""#).count(), 2);
+        });
+    }
+}
+
+#[test]
 fn offered_tools_stay_after_a_compaction_and_in_a_fork() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -352,7 +464,7 @@ fn offered_tools_stay_after_a_compaction_and_in_a_fork() {
 
         // Only the compaction's record names `open_pr` now.
         let thread = engine.resume(&id, settings(None)).await.unwrap();
-        let restarted = FakeMcp::start(|seen| standard(seen, "s2", START)).await;
+        let restarted = FakeMcp::start(|seen| standard(seen, "s2", FOUND)).await;
         connect(&thread, &restarted);
         let (result, seen) = turn(&thread, "open a PR").await;
         assert_eq!(result, Ok(Stop::EndTurn));

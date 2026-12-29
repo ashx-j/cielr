@@ -18,7 +18,7 @@
 //! - An `initialize` or `tools/list` lost its answer. Neither changes anything on the server,
 //!   so it goes again at once, with a new id. A `tools/call` never does.
 //! - A `tools/list` got a 404, which means the session ended. The client starts a new session
-//!   and sends it again. A `tools/call` never goes again: Ciel's server answers 404 for an
+//!   and lists again from the first page. A `tools/call` never goes again: Ciel's server answers 404 for an
 //!   unknown session before it runs anything, but also for a call that ran while its session
 //!   ended.
 //!
@@ -45,6 +45,7 @@
 //! the credentials.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -257,6 +258,8 @@ pub struct Client {
     /// handshake, and lets only the first of them that hit an expired session start anew.
     session: Mutex<Option<u64>>,
     sessions: Cell<u64>,
+    /// Only the current session's complete list can authorize concurrent calls.
+    read_only: RefCell<HashSet<String>>,
     next_id: Cell<u64>,
 }
 
@@ -325,6 +328,7 @@ impl Client {
             timing,
             session: Mutex::new(None),
             sessions: Cell::new(0),
+            read_only: RefCell::default(),
             next_id: Cell::new(1),
         }
     }
@@ -332,6 +336,19 @@ impl Client {
     /// The server's name in the activation or the user's file.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn same_server(&self, other: &Self) -> bool {
+        match (&self.transport, &other.transport) {
+            (Transport::Http(a), Transport::Http(b)) => {
+                self.name == other.name && a.url == b.url && a.headers == b.headers
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn read_only(&self, name: &str) -> bool {
+        self.transport.keeps_session() && self.read_only.borrow().contains(name)
     }
 
     pub fn timing(&self) -> &Timing {
@@ -352,6 +369,7 @@ impl Client {
     /// stopping the child. The task ends with the server's answer, or with the child and all it
     /// started. Call it when no request runs. A later one starts a new session.
     pub fn end_session(&self) -> Option<JoinHandle<()>> {
+        self.read_only.borrow_mut().clear();
         match &self.transport {
             Transport::Http(http) => http.end_session(),
             Transport::Stdio(stdio) => stdio.stop(),
@@ -361,6 +379,26 @@ impl Client {
     /// Every tool the server lists now, in its order, following `nextCursor` for up to
     /// `MCP_LIST_MAX_PAGES` pages and `MCP_LIST_MAX_BYTES`. A tool cielR cannot read is left out with a warning.
     pub async fn list_tools(&self) -> Result<Vec<Tool>, Error> {
+        self.read_only.borrow_mut().clear();
+        let session = self.session().await?;
+        let tools = match self.list_pages(session).await {
+            Err(Failure::SessionEnded) => self.list_pages(self.session().await?).await,
+            result => result,
+        }
+        .map_err(|failure| self.error(Kind::List, failure))?;
+        let mut read_only = self.read_only.borrow_mut();
+        read_only.clear();
+        for tool in &tools {
+            if tool.annotations.read_only_hint {
+                read_only.insert(tool.name.clone());
+            } else {
+                read_only.remove(&tool.name);
+            }
+        }
+        Ok(tools)
+    }
+
+    async fn list_pages(&self, session: u64) -> Result<Vec<Tool>, Failure> {
         #[derive(Serialize)]
         struct Params<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,7 +418,13 @@ impl Client {
                 cursor: cursor.as_deref(),
             };
             let page: Page = self
-                .request(Kind::List, "tools/list", &params, self.timing.request)
+                .request(
+                    session,
+                    Kind::List,
+                    "tools/list",
+                    &params,
+                    self.timing.request,
+                )
                 .await?;
             bytes += page
                 .tools
@@ -388,9 +432,8 @@ impl Client {
                 .map(|tool| tool.get().len())
                 .sum::<usize>();
             if bytes > MCP_LIST_MAX_BYTES {
-                return Err(Error::Failed(format!(
-                    "MCP server {} listed more than {MCP_LIST_MAX_BYTES} bytes of tools",
-                    self.name
+                return Err(Failure::Refused(format!(
+                    "listed more than {MCP_LIST_MAX_BYTES} bytes of tools"
                 )));
             }
             let credentials = self.secrets.credentials();
@@ -420,9 +463,8 @@ impl Client {
                 return Ok(tools);
             }
         }
-        Err(Error::Failed(format!(
-            "MCP server {} listed more than {MCP_LIST_MAX_PAGES} pages of tools",
-            self.name
+        Err(Failure::Refused(format!(
+            "listed more than {MCP_LIST_MAX_PAGES} pages of tools"
         )))
     }
 
@@ -432,6 +474,7 @@ impl Client {
         &self,
         name: &str,
         arguments: &RawValue,
+        read_only: bool,
         sent: &Cell<bool>,
     ) -> Result<CallResult, Error> {
         #[derive(Serialize)]
@@ -440,9 +483,22 @@ impl Client {
             arguments: &'a RawValue,
         }
         let params = Params { name, arguments };
+        let session = if read_only {
+            let ready = self.session.try_lock().ok().and_then(|current| *current);
+            ready.filter(|_| self.read_only(name)).ok_or_else(|| {
+                Error::Failed(format!(
+                    "MCP server {} no longer confirms that {name} is read-only. The call did not run. Try it again.",
+                    self.name
+                ))
+            })?
+        } else {
+            self.session().await?
+        };
+        let kind = Kind::Call(sent);
         let result: CallResult = self
-            .request(Kind::Call(sent), "tools/call", &params, self.timing.call)
-            .await?;
+            .request(session, kind, "tools/call", &params, self.timing.call)
+            .await
+            .map_err(|failure| self.error(kind, failure))?;
         let credentials = self.secrets.credentials();
         let content = result.content.into_iter().map(|content| match content {
             Content::Text(text) => Content::Text(credentials.hide(text)),
@@ -456,44 +512,31 @@ impl Client {
         })
     }
 
-    /// Sends one request in the current session, starting one first if none is ready, and
-    /// reads its `result` as `T`.
+    /// Sends one request and invalidates only the session that answered 404.
     async fn request<T: DeserializeOwned>(
         &self,
+        session: u64,
         kind: Kind<'_>,
         method: &str,
         params: &impl Serialize,
         limit: Duration,
-    ) -> Result<T, Error> {
-        let mut renewed = false;
-        loop {
-            let session = self.session().await?;
-            match self.exchange(kind, method, params, limit).await {
-                Ok(result) => {
-                    let result = result.expect("a request has an answer");
-                    return serde_json::from_str(result.get()).map_err(|error| {
-                        self.error(
-                            kind,
-                            Failure::Unknown(format!(
-                                "sent a {method} answer cielR cannot read: {error}"
-                            )),
-                        )
-                    });
-                }
-                Err(Failure::SessionEnded) => {
-                    let mut current = self.session.lock().await;
-                    if *current == Some(session) {
-                        *current = None;
-                        self.transport.session_ended();
-                    }
-                    if renewed || !kind.can_resend() {
-                        return Err(self.error(kind, Failure::SessionEnded));
-                    }
-                    renewed = true;
-                }
-                Err(failure) => return Err(self.error(kind, failure)),
+    ) -> Result<T, Failure> {
+        let result = self.exchange(kind, method, params, limit).await;
+        if matches!(result, Err(Failure::SessionEnded)) || kind == Kind::List {
+            let mut current = self.session.lock().await;
+            if *current != Some(session) {
+                return Err(Failure::SessionEnded);
+            }
+            if matches!(result, Err(Failure::SessionEnded)) {
+                *current = None;
+                self.read_only.borrow_mut().clear();
+                self.transport.session_ended();
             }
         }
+        let result = result?.expect("a request has an answer");
+        serde_json::from_str(result.get()).map_err(|error| {
+            Failure::Unknown(format!("sent a {method} answer cielR cannot read: {error}"))
+        })
     }
 
     /// The number of the ready session, after a handshake when there is none. A failed
@@ -506,6 +549,7 @@ impl Client {
             return Ok(number);
         }
         *session = None;
+        self.read_only.borrow_mut().clear();
         self.handshake().await.map_err(|failure| {
             Error::Failed(format!(
                 "{} (while starting a session)",
@@ -539,7 +583,13 @@ impl Client {
             protocol_version: String,
         }
 
-        self.transport.forget_session();
+        struct Unfinished<'a>(&'a Transport);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                self.0.forget_session();
+            }
+        }
+        let unfinished = Unfinished(&self.transport);
         let params = Params {
             protocol_version: PROTOCOL_VERSION,
             capabilities: self.transport.capabilities(),
@@ -574,6 +624,7 @@ impl Client {
         let method = "notifications/initialized";
         self.exchange(Kind::Notification, method, &Empty {}, limit)
             .await?;
+        std::mem::forget(unfinished);
         Ok(())
     }
 
@@ -615,6 +666,9 @@ impl Client {
         let (mut id, mut body) = encode();
         let mut resent = false;
         loop {
+            if kind == Kind::Initialize {
+                self.transport.forget_session();
+            }
             let result = self.transport.send(&body, id, kind, deadline).await;
             if resent || Instant::now() >= deadline {
                 return result;
@@ -933,12 +987,7 @@ impl Http {
             return Err(Failure::SessionEnded);
         }
         if !response.is_success() {
-            let words = error_words(response, deadline, &self.secrets).await;
-            let why = format!("answered HTTP {status} {}{words}", http::reason(status));
-            return Err(match (500..600).contains(&status) {
-                true => Failure::Broke(why),
-                false => Failure::Refused(why),
-            });
+            return Err(http_failure(response, id, deadline, &self.secrets).await);
         }
         if kind == Kind::Initialize {
             let session = response.headers().get(SESSION_ID).map(<[u8]>::to_vec);
@@ -1149,9 +1198,13 @@ pub(super) fn incoming(message: &str) -> Incoming {
     }
 }
 
-/// `": <the start of the body>"` of an error answer, or nothing when it is empty or does
-/// not arrive in time.
-async fn error_words(mut response: Answer, deadline: Instant, secrets: &Secrets) -> String {
+async fn http_failure(
+    mut response: Answer,
+    id: Option<u64>,
+    deadline: Instant,
+    secrets: &Secrets,
+) -> Failure {
+    let status = response.status();
     let mut body = Vec::new();
     while body.len() < ERROR_BODY_MAX_BYTES {
         match timeout_at(deadline, response.chunk()).await {
@@ -1161,9 +1214,21 @@ async fn error_words(mut response: Answer, deadline: Instant, secrets: &Secrets)
     }
     body.truncate(ERROR_BODY_MAX_BYTES);
     let text = String::from_utf8_lossy(&body);
-    match text.trim() {
+    if (400..500).contains(&status)
+        && let Incoming::Answer(to, Err(error)) = incoming(&text)
+        && Some(to) == id
+    {
+        return error.failure(secrets);
+    }
+    let words = match text.trim() {
         "" => String::new(),
         text => format!(": {}", words(&secrets.hide(text), PROVIDER_WORDS_MAX_CHARS)),
+    };
+    let why = format!("answered HTTP {status} {}{words}", http::reason(status));
+    if (500..600).contains(&status) {
+        Failure::Broke(why)
+    } else {
+        Failure::Refused(why)
     }
 }
 

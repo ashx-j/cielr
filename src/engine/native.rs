@@ -1636,7 +1636,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 status,
             } = finished;
             let used = usage.uncached_input + usage.cached_input + usage.output;
-            let calls = match status {
+            let (calls, callees) = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
@@ -1647,12 +1647,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     self.drop_pending().await;
                     // No prompt brought it, and a steering prompt that waits needs it.
                     self.pending.borrow_mut().extend(environment);
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
-                Status::Mismatched => Vec::new(),
+                Status::Mismatched => (Vec::new(), Vec::new()),
                 _ => {
                     let finished = status == Status::Completed;
-                    self.log_answer(items, finished.then_some(used)).await?
+                    self.log_answer(items, finished.then_some(used), &front.offered)
+                        .await?
                 }
             };
             // How often in a row the turn asks for the rest of such an answer, or for a new one.
@@ -1665,10 +1666,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let complete = again.is_some() || status == Status::Completed;
             let ends =
                 again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
-            let callees = match complete {
-                true => self.announce(&calls, &front.offered),
-                false => Vec::new(),
-            };
+            if complete {
+                for (call, callee) in calls.iter().zip(&callees) {
+                    self.emit(Event::ToolCall(event_call(call, callee)));
+                }
+            }
             let ended = self.ended.get();
             let used_seq = ended.unwrap_or_else(|| last_seq(&lock(&thread.log).history));
             {
@@ -2331,7 +2333,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         &self,
         items: Vec<Box<RawValue>>,
         used: Option<u64>,
-    ) -> Result<Vec<Call>, Failure> {
+        offered: &[&'static Tool],
+    ) -> Result<(Vec<Call>, Vec<Callee>), Failure> {
         enum Kind {
             Call(Call),
             Reasoning,
@@ -2380,13 +2383,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         while matches!(records.last(), Some(Record::Thinking(_))) {
             records.pop();
         }
-        let sync = calls.iter().any(|call| match self.thread.found(call) {
-            Some(found) => !found.read_only,
-            None => !call.tool().is_some_and(|tool| tool.read_only),
+        // An activation during the commit must not change which calls needed the sync.
+        let callees = self.callees(&calls, offered);
+        let sync = callees.iter().any(|callee| {
+            matches!(callee, Callee::Unknown) || matches!(callee.lane(), Lane::Alone)
         });
         let last = used.filter(|_| calls.is_empty() && self.close_if_no_steering());
         self.commit(records, sync, last).await?;
-        Ok(calls)
+        Ok((calls, callees))
     }
 
     /// Answers each call of a cut-off answer with a failure, without running it.
@@ -2403,11 +2407,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(results, false).await
     }
 
-    /// Finds the tool of each of an answer's calls, and reports each call with
-    /// `Event::ToolCall`.
-    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Callee> {
+    fn callees(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Callee> {
         let cwd = &self.thread.context.cwd;
-        let callees: Vec<Callee> = calls
+        calls
             .iter()
             .map(
                 |call| match (resolve(call, offered), self.thread.found(call)) {
@@ -2419,11 +2421,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     (None, None) => Callee::Unknown,
                 },
             )
-            .collect();
-        for (call, callee) in calls.iter().zip(&callees) {
-            self.emit(Event::ToolCall(event_call(call, callee)));
-        }
-        callees
+            .collect()
     }
 
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's

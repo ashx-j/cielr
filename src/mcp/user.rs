@@ -304,6 +304,10 @@ impl UserServer {
         )))
     }
 
+    pub(super) fn read_only(&self, name: &str) -> bool {
+        self.client.read_only(name)
+    }
+
     /// Runs a tool, with `sent` as in `Client::call_tool`. A child that does not run starts first.
     pub async fn call(
         &self,
@@ -332,7 +336,9 @@ impl UserServer {
                 self.namespace, call.name
             )));
         }
-        self.client.call_tool(call.name, arguments, sent).await
+        self.client
+            .call_tool(call.name, arguments, call.found.read_only, sent)
+            .await
     }
 
     /// See `Toolbox::grant`. `offered` is the tool as the thread has it.

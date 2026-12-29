@@ -385,6 +385,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
+        if self.uninterrupted(thread.mcp.refresh()).await.is_none() {
+            return Ok(None);
+        }
         let (prefix, found) = {
             let in_prefix =
                 |namespace: &str, name: &str| rest.in_prefix.get(namespace, name).is_some();

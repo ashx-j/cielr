@@ -188,6 +188,8 @@ pub struct Toolbox {
     reach: Reach,
     /// Replaced as a whole by an activation, while a call may still use the earlier ones.
     servers: RefCell<Rc<[Server]>>,
+    /// A search can add tools only to the session that ran it.
+    searched: RefCell<Option<Rc<[Server]>>>,
     /// Every tool the thread is offered, with the latest definition a server gave.
     offers: RefCell<Offers>,
     /// Where the user's servers are read from.
@@ -214,6 +216,7 @@ impl Toolbox {
             api: Api::ChatGpt,
             reach: Reach::Call,
             servers: RefCell::new(Rc::new([])),
+            searched: RefCell::default(),
             offers: RefCell::default(),
             folders: RefCell::default(),
             sent: RefCell::default(),
@@ -272,9 +275,8 @@ impl Toolbox {
     }
 
     /// Replaces the servers Ciel sent. Sends nothing to those. A server whose name,
-    /// URL or headers cannot be used is left out with a warning. The session of a replaced
-    /// server ends with its last running call. Its new list is still due after a `tool_search`
-    /// that ran before.
+    /// URL or headers cannot be used is left out with a warning. A replaced session ends
+    /// after its last running call and the list that follows a successful search.
     pub fn set_servers(&self, servers: Vec<HttpServer>) {
         let old = self.servers.borrow().clone();
         let servers = servers.iter().filter_map(|server| {
@@ -302,7 +304,21 @@ impl Toolbox {
                 }
             }
         });
-        let servers = servers.collect();
+        let servers: Rc<[Server]> = servers.collect();
+        if old.len() == servers.len()
+            && old
+                .iter()
+                .zip(servers.iter())
+                .all(|(a, b)| a.client.same_server(&b.client))
+        {
+            for server in old.iter() {
+                server.stale.set(true);
+            }
+            return;
+        }
+        if !servers.iter().any(Server::is_ciels) {
+            self.searched.take();
+        }
         *self.servers.borrow_mut() = servers;
     }
 
@@ -357,6 +373,11 @@ impl Toolbox {
         self.with_found(new.await)
     }
 
+    /// Refresh existing definitions. New names still need a logged offer on the next turn.
+    pub async fn refresh(&self) {
+        self.list(|_| true).await;
+    }
+
     /// Adds what the searches found to `new`. As with a list, a tool the thread has only takes
     /// the newer definition, and one with the full name of another is left out.
     fn with_found(&self, mut new: Offers) -> Offers {
@@ -395,11 +416,12 @@ impl Toolbox {
     /// The tool a call names, if the thread is offered it.
     pub fn find(&self, namespace: &str, name: &str) -> Option<Found> {
         let offers = self.offers.borrow();
-        let tool = offers.get(namespace, name)?;
+        offers.get(namespace, name)?;
         let user = self.user.borrow();
         let mut projects = user.iter().filter(|server| server.is_projects());
         let servers = self.servers.borrow();
         let server = pick(&servers, namespace, name);
+        let own = user.iter().find(|s| s.namespace == namespace);
         Some(Found {
             owner: match namespace {
                 SEARCH => Owner::Cielr,
@@ -407,10 +429,11 @@ impl Toolbox {
                 _ if server.is_some_and(Server::is_ciels) => Owner::Ciel,
                 _ => Owner::UserMcp,
             },
-            read_only: tool.annotations.read_only_hint,
-            connected: namespace == SEARCH
-                || server.is_some()
-                || user.iter().any(|server| server.namespace == namespace),
+            read_only: match own {
+                Some(own) => own.read_only(name),
+                None => server.is_some_and(|s| !s.stale.get() && s.client.read_only(name)),
+            },
+            connected: namespace == SEARCH || server.is_some() || own.is_some(),
         })
     }
 
@@ -496,10 +519,18 @@ impl Toolbox {
             else {
                 return Err(not_connected(call.name));
             };
-            if call.namespace == CIEL && call.name == TOOL_SEARCH {
+            let search = call.namespace == CIEL && call.name == TOOL_SEARCH;
+            if search {
                 server.tries.set(MCP_LIST_TRIES);
             }
-            Ok(server.client.call_tool(call.name, arguments, &sent).await)
+            let result = server
+                .client
+                .call_tool(call.name, arguments, call.found.read_only, &sent)
+                .await;
+            if search && result.is_ok() && self.servers.borrow().iter().any(Server::is_ciels) {
+                self.searched.replace(Some(servers.clone()));
+            }
+            Ok(result)
         };
         let result = tokio::select! {
             result = work => match result {
@@ -523,6 +554,7 @@ impl Toolbox {
     /// Ends the servers' sessions, for at most `MCP_CLOSE_TIMEOUT`. Call it when the thread
     /// closes and none of its calls runs. The toolbox has no servers afterwards.
     pub async fn close(&self) {
+        self.searched.take();
         let servers = self.servers.replace(Rc::new([]));
         let user = self.user.replace(Rc::new([]));
         // Each task runs on its own, so a server that hangs does not keep the others waiting.
@@ -544,10 +576,23 @@ impl Toolbox {
     async fn list(&self, due: impl Fn(&Server) -> bool) -> Offers {
         let servers = self.servers.borrow().clone();
         let mut new = Offers::default();
-        let due: Vec<&Server> = servers.iter().filter(|server| due(server)).collect();
-        let lists = due.iter().map(|server| server.client.list_tools());
+        let searched = self
+            .searched
+            .take()
+            .filter(|old| !Rc::ptr_eq(old, &servers));
+        let previous = searched.as_deref().unwrap_or_default();
+        let searches = previous
+            .iter()
+            .filter(|s| s.tries.get() > 0)
+            .map(|s| (s, true));
+        let current = servers
+            .iter()
+            .filter(|server| due(server))
+            .map(|s| (s, false));
+        let due: Vec<_> = searches.chain(current).collect();
+        let lists = due.iter().map(|(server, _)| server.client.list_tools());
         let listed = join_all(lists.map(|list| timeout(self.timing.list, list))).await;
-        for (server, listed) in due.into_iter().zip(listed) {
+        for ((server, retired), listed) in due.into_iter().zip(listed) {
             self.unoffered.set(true);
             let name = server.client.name();
             server.stale.set(!matches!(listed, Ok(Ok(_))));
@@ -575,7 +620,8 @@ impl Toolbox {
                     ));
                     continue;
                 }
-                if let Some(owner) = owner(&servers, &server.namespace, &tool.name)
+                if !retired
+                    && let Some(owner) = owner(&servers, &server.namespace, &tool.name)
                     && !std::ptr::eq(owner, server)
                 {
                     warn(&format!(
@@ -602,7 +648,8 @@ impl Toolbox {
                 let mut offers = self.offers.borrow_mut();
                 match offers.get(&server.namespace, &tool.name) {
                     None => new.put(&server.namespace, tool),
-                    Some(_) => offers.put(&server.namespace, tool),
+                    Some(_) if !retired => offers.put(&server.namespace, tool),
+                    Some(_) => {}
                 }
             }
         }
